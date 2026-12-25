@@ -1,0 +1,334 @@
+using System;
+using System.Collections.Generic;
+using Zan.Cube;
+using Zan.Json;
+
+namespace Zan.Cube.Search;
+
+// Fail-closed 标识符与租户边界校验器：
+// 严格拦截空值、路径穿越（.. / \）、通配符与 NUL 字节，绝不静默回退到公共默认租户。
+public class TenantSearchIdGuard {
+    public const int MAX_ID_LEN = 64;
+    public const int MAX_SCOPE_LEN = 128;
+
+    public static bool IsSafeId(string id) {
+        if (id == null || id.Length == 0 || id.Length > TenantSearchIdGuard.MAX_ID_LEN) {
+            return false;
+        }
+        for (int i = 0; i < id.Length; i = i + 1) {
+            int c = id[i] & 255;
+            bool ok = (c >= 48 && c <= 57)     // 0-9
+                || (c >= 65 && c <= 90)        // A-Z
+                || (c >= 97 && c <= 122)       // a-z
+                || c == 45                     // -
+                || c == 95;                    // _
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    public static string RequireSafeId(string id, string label) {
+        if (!TenantSearchIdGuard.IsSafeId(id)) {
+            throw new ArgumentException("TenantSearch: invalid " + label + " (must match [a-zA-Z0-9_-]{1,64})");
+        }
+        return id;
+    }
+
+    public static string ValidateScope(string scope) {
+        if (scope == null || scope.Length == 0) { return ""; }
+        if (scope.Length > TenantSearchIdGuard.MAX_SCOPE_LEN) {
+            throw new ArgumentException("TenantSearch: scopeKey exceeds max length");
+        }
+        for (int i = 0; i < scope.Length; i = i + 1) {
+            int c = scope[i] & 255;
+            if (c < 32 || c == 127) {
+                throw new ArgumentException("TenantSearch: scopeKey contains control character");
+            }
+        }
+        return scope;
+    }
+
+    public static string RequireDocId(string docId) {
+        if (docId == null || docId.Length == 0 || docId.Length > 256) {
+            throw new ArgumentException("TenantSearch: docId must be 1..256 chars");
+        }
+        for (int i = 0; i < docId.Length; i = i + 1) {
+            int c = docId[i] & 255;
+            if (c < 32 || c == 127) {
+                throw new ArgumentException("TenantSearch: docId contains control character");
+            }
+        }
+        return docId;
+    }
+}
+
+// 多租户检索中心配置。
+public class TenantSearchConfig {
+    public string rootDir;
+    public string indexName;
+    public List<string> textFields;
+    public List<double> textWeights;
+    public List<string> filterFields;
+    public string vectorField;
+    public int vectorDimensions;
+    public int vectorMetric;
+    public bool vectorQuantize;
+    public int maxOpenTenants;
+    public int durability;
+    public bool readOnly;
+    public List<string> customWords;
+
+    public TenantSearchConfig(string rootDir, string indexName) {
+        this.rootDir = rootDir != null ? rootDir : "";
+        this.indexName = TenantSearchIdGuard.RequireSafeId(indexName, "indexName");
+        this.textFields = new List<string>();
+        this.textWeights = new List<double>();
+        this.filterFields = new List<string>();
+        this.vectorField = "";
+        this.vectorDimensions = 0;
+        this.vectorMetric = 0;
+        this.vectorQuantize = false;
+        this.maxOpenTenants = 64;
+        this.durability = ZanStore.DUR_GROUP;
+        this.readOnly = false;
+        this.customWords = new List<string>();
+    }
+
+    public TenantSearchConfig AddTextField(string field, double weight = 1.0) {
+        if (field == null || field.Length == 0) {
+            throw new ArgumentException("TenantSearchConfig: text field cannot be empty");
+        }
+        double w = weight > 0.0 ? weight : 1.0;
+        for (int i = 0; i < this.textFields.Count; i = i + 1) {
+            if (this.textFields[i] == field) {
+                this.textWeights[i] = w;
+                return this;
+            }
+        }
+        this.textFields.Add(field);
+        this.textWeights.Add(w);
+        return this;
+    }
+
+    public TenantSearchConfig AddFilterField(string field) {
+        if (field == null || field.Length == 0) {
+            throw new ArgumentException("TenantSearchConfig: filter field cannot be empty");
+        }
+        for (int i = 0; i < this.filterFields.Count; i = i + 1) {
+            if (this.filterFields[i] == field) { return this; }
+        }
+        this.filterFields.Add(field);
+        return this;
+    }
+
+    public TenantSearchConfig EnableVector(string field, int dimensions, int metric = 0, bool quantize = false) {
+        if (field == null || field.Length == 0) {
+            throw new ArgumentException("TenantSearchConfig: vector field cannot be empty");
+        }
+        if (dimensions <= 0 || dimensions > 65536) {
+            throw new ArgumentException("TenantSearchConfig: invalid vector dimensions");
+        }
+        this.vectorField = field;
+        this.vectorDimensions = dimensions;
+        this.vectorMetric = metric;
+        this.vectorQuantize = quantize;
+        return this;
+    }
+
+    public TenantSearchConfig AddDictWord(string word) {
+        if (word != null && word.Length > 0) {
+            this.customWords.Add(word);
+        }
+        return this;
+    }
+
+    public TenantSearchConfig WithMaxOpenTenants(int maxOpen) {
+        this.maxOpenTenants = maxOpen > 0 ? maxOpen : 1;
+        return this;
+    }
+
+    public TenantSearchConfig WithDurability(int durability) {
+        this.durability = durability;
+        return this;
+    }
+
+    public TenantSearchConfig AsReadOnly(bool readOnly = true) {
+        this.readOnly = readOnly;
+        return this;
+    }
+}
+
+// 待索引文档（绑定外部业务主键 docId 与可选次级隔离域 scopeKey）。
+public class TenantSearchDoc {
+    public string docId;
+    public string scopeKey;
+    public List<string> fieldKeys;
+    public List<string> fieldVals;
+    public float[] vector;
+    public JsonValue payload;
+
+    public TenantSearchDoc(string docId, string scopeKey = "") {
+        this.docId = TenantSearchIdGuard.RequireDocId(docId);
+        this.scopeKey = TenantSearchIdGuard.ValidateScope(scopeKey);
+        this.fieldKeys = new List<string>();
+        this.fieldVals = new List<string>();
+        this.vector = null;
+        this.payload = null;
+    }
+
+    public TenantSearchDoc SetField(string key, string val) {
+        if (key == null || key.Length == 0) { return this; }
+        string safeVal = val != null ? val : "";
+        for (int i = 0; i < this.fieldKeys.Count; i = i + 1) {
+            if (this.fieldKeys[i] == key) {
+                this.fieldVals[i] = safeVal;
+                return this;
+            }
+        }
+        this.fieldKeys.Add(key);
+        this.fieldVals.Add(safeVal);
+        return this;
+    }
+
+    public string GetField(string key) {
+        for (int i = 0; i < this.fieldKeys.Count; i = i + 1) {
+            if (this.fieldKeys[i] == key) { return this.fieldVals[i]; }
+        }
+        return "";
+    }
+
+    public TenantSearchDoc WithVector(float[] vec) {
+        this.vector = vec;
+        return this;
+    }
+
+    public TenantSearchDoc WithPayload(JsonValue payload) {
+        this.payload = payload;
+        return this;
+    }
+}
+
+// 租户内检索请求：支持纯全文、纯向量、混合 RRF、次级隔离域 scopeKey、过滤、分面计数与高亮。
+public class TenantSearchQuery {
+    public string text;
+    public float[] vector;
+    public string scopeKey;
+    public List<string> filterKeys;
+    public List<string> filterVals;
+    public List<string> facetFields;
+    public string highlightField;
+    public int highlightMaxChars;
+    public int topK;
+    public int efSearch;
+
+    public TenantSearchQuery(string text = "", int topK = 20) {
+        this.text = text != null ? text : "";
+        this.vector = null;
+        this.scopeKey = "";
+        this.filterKeys = new List<string>();
+        this.filterVals = new List<string>();
+        this.facetFields = new List<string>();
+        this.highlightField = "";
+        this.highlightMaxChars = 160;
+        this.topK = topK > 0 ? topK : 20;
+        this.efSearch = 64;
+    }
+
+    public TenantSearchQuery WithScope(string scopeKey) {
+        this.scopeKey = TenantSearchIdGuard.ValidateScope(scopeKey);
+        return this;
+    }
+
+    public TenantSearchQuery WithVector(float[] vec, int efSearch = 64) {
+        this.vector = vec;
+        this.efSearch = efSearch > 0 ? efSearch : 64;
+        return this;
+    }
+
+    public TenantSearchQuery AddFilter(string field, string value) {
+        if (field == null || field.Length == 0) { return this; }
+        string safeVal = value != null ? value : "";
+        for (int i = 0; i < this.filterKeys.Count; i = i + 1) {
+            if (this.filterKeys[i] == field) {
+                this.filterVals[i] = safeVal;
+                return this;
+            }
+        }
+        this.filterKeys.Add(field);
+        this.filterVals.Add(safeVal);
+        return this;
+    }
+
+    public TenantSearchQuery AddFacet(string field) {
+        if (field == null || field.Length == 0) { return this; }
+        for (int i = 0; i < this.facetFields.Count; i = i + 1) {
+            if (this.facetFields[i] == field) { return this; }
+        }
+        this.facetFields.Add(field);
+        return this;
+    }
+
+    public TenantSearchQuery WithHighlight(string field, int maxChars = 160) {
+        this.highlightField = field != null ? field : "";
+        this.highlightMaxChars = maxChars > 16 ? maxChars : 160;
+        return this;
+    }
+}
+
+public class TenantSearchHit {
+    public string docId;
+    public string scopeKey;
+    public double score;
+    public string snippet;
+    public JsonValue doc;
+
+    public TenantSearchHit(string docId, string scopeKey, double score, string snippet, JsonValue doc) {
+        this.docId = docId;
+        this.scopeKey = scopeKey;
+        this.score = score;
+        this.snippet = snippet;
+        this.doc = doc;
+    }
+}
+
+public class TenantSearchResult {
+    public string tenantId;
+    public int totalMatched;
+    public List<TenantSearchHit> hits;
+    public Dict<string, Dict<string, int>> facets;
+    public long watermark;
+    public string generation;
+
+    public TenantSearchResult(string tenantId) {
+        this.tenantId = tenantId;
+        this.totalMatched = 0;
+        this.hits = new List<TenantSearchHit>();
+        this.facets = new Dict<string, Dict<string, int>>();
+        this.watermark = 0L;
+        this.generation = "";
+    }
+
+    public int GetFacetCount(string field, string value) {
+        Dict<string, int> bucket = null;
+        if (!this.facets.TryGetValue(field, out bucket) || bucket == null) { return 0; }
+        int cnt = 0;
+        if (bucket.TryGetValue(value, out cnt)) { return cnt; }
+        return 0;
+    }
+}
+
+public class TenantSearchStats {
+    public string tenantId;
+    public int docCount;
+    public long watermark;
+    public string generation;
+    public bool readOnly;
+
+    public TenantSearchStats(string tenantId, int docCount, long watermark, string generation, bool readOnly) {
+        this.tenantId = tenantId;
+        this.docCount = docCount;
+        this.watermark = watermark;
+        this.generation = generation;
+        this.readOnly = readOnly;
+    }
+}

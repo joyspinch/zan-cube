@@ -1,0 +1,217 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Cube;
+using Zan.Cube.Search;
+using Zan.Json;
+
+class CubeTenantSearchTest {
+    static int checks;
+    static int failures;
+
+    static void Ok(bool cond, string msg) {
+        checks = checks + 1;
+        if (!cond) {
+            failures = failures + 1;
+            Console.WriteLine("FAIL " + Convert.ToString(checks) + " - " + msg);
+        } else {
+            Console.WriteLine("ok " + Convert.ToString(checks) + " - " + msg);
+        }
+    }
+
+    static float[] Vec(float a, float b) {
+        float[] v = new float[2];
+        v[0] = a;
+        v[1] = b;
+        return v;
+    }
+
+    static TenantSearchConfig MakeConfig(string root, bool readOnly = false) {
+        TenantSearchConfig cfg = new TenantSearchConfig(root, "saas_products")
+            .AddTextField("title", 2.0)
+            .AddTextField("body", 1.0)
+            .AddFilterField("category")
+            .AddFilterField("status")
+            .EnableVector("embedding", 2, 0, false)
+            .AddDictWord("比赞电商")
+            .AddDictWord("爆款选品")
+            .WithMaxOpenTenants(2)
+            .WithDurability(ZanStore.DUR_SYNC)
+            .AsReadOnly(readOnly);
+        return cfg;
+    }
+
+    static void TestFailClosedIdGuard(TenantSearchHub hub) {
+        string[] badIds = new string[6];
+        badIds[0] = "";
+        badIds[1] = "../other";
+        badIds[2] = "tenant/a";
+        badIds[3] = "tenant\\a";
+        badIds[4] = "*";
+        badIds[5] = "bad tenant";
+        for (int i = 0; i < 6; i = i + 1) {
+            bool rejected = false;
+            try {
+                hub.Search(badIds[i], new TenantSearchQuery("测试", 5));
+            } catch {
+                rejected = true;
+            }
+            Ok(rejected, "fail-closed rejects invalid tenantId #" + Convert.ToString(i));
+        }
+    }
+
+    static void Main() {
+        string root = "_scratch/cube_tenant_search_test";
+        if (Directory.Exists(root)) { Directory.DeleteRecursive(root); }
+        Directory.CreateDirectory(root);
+
+        TenantSearchHub hub = new TenantSearchHub(MakeConfig(root, false));
+
+        // 1. Fail-closed 租户 ID 拦截
+        TestFailClosedIdGuard(hub);
+
+        // 2. 物理分仓写入：租户 A 与租户 B 各自写入重叠关键词与重叠向量
+        TenantSearchDoc a1 = new TenantSearchDoc("sku-1001", "shop:1")
+            .SetField("title", "比赞电商 无线降噪耳机 旗舰版")
+            .SetField("body", "支持主动降噪与超长续航，适合直播间爆款选品")
+            .SetField("category", "audio")
+            .SetField("status", "active")
+            .WithVector(Vec(1.0f, 0.0f));
+        TenantSearchDoc a2 = new TenantSearchDoc("sku-1002", "shop:2")
+            .SetField("title", "比赞电商 蓝牙降噪耳机 青春版")
+            .SetField("body", "高性价比入耳式耳机 <script>alert(1)</script>")
+            .SetField("category", "audio")
+            .SetField("status", "draft")
+            .WithVector(Vec(0.9f, 0.1f));
+        TenantSearchDoc a3 = new TenantSearchDoc("sku-1003", "shop:1")
+            .SetField("title", "办公实木桌垫")
+            .SetField("body", "加厚防滑桌面垫")
+            .SetField("category", "desk")
+            .SetField("status", "active")
+            .WithVector(Vec(0.0f, 1.0f));
+
+        List<TenantSearchDoc> batchA = new List<TenantSearchDoc>();
+        batchA.Add(a1);
+        batchA.Add(a2);
+        batchA.Add(a3);
+        hub.UpsertBatch("tenant_alpha", batchA, 1735100001L);
+
+        // 租户 B 写入大量同向向量，检验不会对租户 A 产生 HNSW Top-K 饥饿或跨租户泄漏
+        List<TenantSearchDoc> batchB = new List<TenantSearchDoc>();
+        for (int i = 0; i < 15; i = i + 1) {
+            TenantSearchDoc bd = new TenantSearchDoc("b-sku-" + Convert.ToString(i), "shop:99")
+                .SetField("title", "竞品机密 无线降噪耳机 内部价 " + Convert.ToString(i))
+                .SetField("body", "仅租户B可见的内部报价单")
+                .SetField("category", "secret")
+                .SetField("status", "active")
+                .WithVector(Vec(1.0f, 0.0f));
+            batchB.Add(bd);
+        }
+        hub.UpsertBatch("tenant_beta", batchB, 1735100099L);
+
+        // 3. 强隔离校验：租户 A 全文 / 向量 / 混合检索绝不出现租户 B 数据
+        TenantSearchQuery qA = new TenantSearchQuery("降噪耳机", 10)
+            .AddFacet("category")
+            .AddFacet("status")
+            .WithHighlight("body", 120);
+        TenantSearchResult resA = hub.Search("tenant_alpha", qA);
+        Ok(resA.tenantId == "tenant_alpha" && resA.hits.Count == 2, "tenant_alpha text search returns only its 2 matching docs");
+        bool leakedToA = false;
+        for (int i = 0; i < resA.hits.Count; i = i + 1) {
+            if (resA.hits[i].docId.StartsWith("b-sku-")) { leakedToA = true; }
+        }
+        Ok(!leakedToA, "zero cross-tenant text leakage from tenant_beta to tenant_alpha");
+        Ok(resA.GetFacetCount("category", "audio") == 2 && resA.GetFacetCount("category", "secret") == 0, "facets strictly isolated per tenant");
+        Ok(resA.GetFacetCount("status", "active") == 1 && resA.GetFacetCount("status", "draft") == 1, "status facet accurate within tenant");
+
+        // 4. HTML 安全高亮校验（防 XSS）
+        bool xssEscaped = false;
+        bool hasMark = false;
+        for (int i = 0; i < resA.hits.Count; i = i + 1) {
+            if (resA.hits[i].docId == "sku-1002") {
+                string sn = resA.hits[i].snippet;
+                xssEscaped = sn.Contains("&lt;script&gt;") && !sn.Contains("<script>");
+                hasMark = sn.Contains("<mark>") && sn.Contains("</mark>");
+            }
+        }
+        Ok(xssEscaped && hasMark, "highlight escapes HTML tags and wraps matched terms in <mark>");
+
+        // 5. 次级隔离域 scopeKey（门店/知识库级）+ 精确过滤校验
+        TenantSearchQuery qScoped = new TenantSearchQuery("降噪耳机", 10).WithScope("shop:1");
+        TenantSearchResult resScoped = hub.Search("tenant_alpha", qScoped);
+        Ok(resScoped.hits.Count == 1 && resScoped.hits[0].docId == "sku-1001", "sub-tenant scopeKey isolates shop:1 from shop:2");
+
+        // 6. 向量 & 混合 RRF 检索隔离（租户 B 有 15 个完全重合向量，绝不影响租户 A Top-K）
+        TenantSearchQuery qHybrid = new TenantSearchQuery("爆款选品", 5).WithVector(Vec(1.0f, 0.0f), 32);
+        TenantSearchResult resHybrid = hub.Search("tenant_alpha", qHybrid);
+        Ok(resHybrid.hits.Count >= 1 && resHybrid.hits[0].docId == "sku-1001", "hybrid RRF search ranks tenant_alpha top hit without tenant_beta starvation");
+
+        // 7. 有界 LRU 句柄池淘汰测试（maxOpenTenants=2，打开第 3 个租户自动淘汰最老分仓）
+        TenantSearchDoc c1 = new TenantSearchDoc("c-1", "shop:c")
+            .SetField("title", "第三方租户专属商品")
+            .SetField("body", "用于验证 LRU 句柄上限")
+            .SetField("category", "misc")
+            .SetField("status", "active")
+            .WithVector(Vec(0.5f, 0.5f));
+        hub.Upsert("tenant_gamma", c1);
+        Ok(hub.OpenTenantCount() == 2, "bounded LRU handle pool caps open tenants at maxOpenTenants=2");
+
+        // 8. 幂等更新与外部 docId 删除
+        TenantSearchDoc a1Updated = new TenantSearchDoc("sku-1001", "shop:1")
+            .SetField("title", "比赞电商 超轻降噪耳机 升级款")
+            .SetField("body", "全新升级版本")
+            .SetField("category", "audio")
+            .SetField("status", "active")
+            .WithVector(Vec(1.0f, 0.0f));
+        hub.Upsert("tenant_alpha", a1Updated);
+        Ok(hub.Delete("tenant_alpha", "sku-1002"), "delete by external docId succeeds");
+        Ok(!hub.Delete("tenant_alpha", "sku-1002"), "second delete is idempotent false");
+        TenantSearchResult afterEdit = hub.Search("tenant_alpha", new TenantSearchQuery("升级款", 5));
+        Ok(afterEdit.hits.Count == 1 && afterEdit.hits[0].docId == "sku-1001", "idempotent upsert updates search index cleanly");
+
+        // 9. 服务重启零损恢复（Checkpoint + Close -> 重新打开校验数据与 Watermark）
+        hub.CheckpointAll();
+        hub.Close();
+
+        TenantSearchHub reopened = new TenantSearchHub(MakeConfig(root, false));
+        Ok(reopened.GetWatermark("tenant_alpha") == 1735100001L, "tenant_alpha watermark survives restart");
+        Ok(reopened.GetWatermark("tenant_beta") == 1735100099L, "tenant_beta watermark survives restart");
+        TenantSearchResult afterRestart = reopened.Search("tenant_alpha", new TenantSearchQuery("升级款", 5));
+        Ok(afterRestart.hits.Count == 1 && afterRestart.hits[0].docId == "sku-1001", "tenant_alpha index survives restart with zero rebuild");
+        TenantSearchResult emptyGhost = reopened.Search("tenant_nonexistent", new TenantSearchQuery("任意", 5));
+        Ok(emptyGhost.hits.Count == 0 && !Directory.Exists(root + "/saas_products/tenants/tenant_nonexistent"), "read on nonexistent tenant returns empty without creating directory");
+
+        // 10. 多 Worker 只读打开 + 原子代际 RebuildTenant 自动感知切换
+        TenantSearchHub roWorker = new TenantSearchHub(MakeConfig(root, true));
+        TenantSearchResult roBefore = roWorker.Search("tenant_alpha", new TenantSearchQuery("升级款", 5));
+        Ok(roBefore.hits.Count == 1 && roBefore.generation == "gen_1", "read-only worker reads gen_1 concurrently");
+
+        List<TenantSearchDoc> rebuiltDocs = new List<TenantSearchDoc>();
+        rebuiltDocs.Add(new TenantSearchDoc("sku-2001", "shop:1")
+            .SetField("title", "全量重建后的新爆品耳机")
+            .SetField("body", "从 Postgres 增量快照原子重建")
+            .SetField("category", "audio")
+            .SetField("status", "active")
+            .WithVector(Vec(1.0f, 0.0f)));
+        string newGen = reopened.RebuildTenant("tenant_alpha", rebuiltDocs, 1735200000L);
+        Ok(newGen == "gen_2", "atomic RebuildTenant advances generation to gen_2");
+        Ok(reopened.GetWatermark("tenant_alpha") == 1735200000L, "rebuilt watermark updated");
+
+        TenantSearchResult roAfter = roWorker.Search("tenant_alpha", new TenantSearchQuery("新爆品耳机", 5));
+        Ok(roAfter.hits.Count == 1 && roAfter.hits[0].docId == "sku-2001" && roAfter.generation == "gen_2", "read-only worker auto-switches to gen_2 after atomic rebuild");
+        roWorker.Close();
+
+        // 11. O(1) 物理销户 DropTenant（仅清除目标租户，不影响其他租户）
+        Ok(reopened.DropTenant("tenant_beta"), "DropTenant physically removes tenant_beta");
+        Ok(!Directory.Exists(root + "/saas_products/tenants/tenant_beta"), "tenant_beta directory completely removed");
+        Ok(reopened.Search("tenant_alpha", new TenantSearchQuery("新爆品耳机", 5)).hits.Count == 1, "DropTenant does not affect tenant_alpha");
+
+        reopened.Close();
+        Directory.DeleteRecursive(root);
+
+        Console.WriteLine("done " + Convert.ToString(checks) + " checks, failures=" + Convert.ToString(failures));
+        if (failures > 0) {
+            Environment.Exit(1);
+        }
+    }
+}

@@ -1,0 +1,367 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using Zan.Cube;
+
+namespace Zan.Cube.Search;
+
+// 多租户物理分仓检索引擎（重启零损 + 强数据隔离 + 有界 LRU 句柄池 + 原子代际重建）。
+// 磁盘布局：
+//   <rootDir>/<indexName>/tenants/<tenantId>/CURRENT          -> "gen_<N>"
+//   <rootDir>/<indexName>/tenants/<tenantId>/gen_<N>/store.*  -> 该租户独立 ZanDatabase
+public class TenantSearchHub : IDisposable {
+    public TenantSearchConfig config;
+    public string tenantsRoot;
+    private Dict<string, TenantSearchPartition> pool;
+    private LinkedList<string> lruOrder;
+    private Dict<string, LinkedListNode<string>> lruNodes;
+    private nint mtx;
+    private bool closed;
+
+    public TenantSearchHub(TenantSearchConfig config) {
+        if (config == null) { throw new ArgumentNullException("config"); }
+        if (config.rootDir == null || config.rootDir.Length == 0) {
+            throw new ArgumentException("TenantSearchHub: rootDir is required");
+        }
+        TenantSearchIdGuard.RequireSafeId(config.indexName, "indexName");
+        this.config = config;
+        string normRoot = Path.Normalize(config.rootDir);
+        this.tenantsRoot = normRoot + "/" + config.indexName + "/tenants";
+        if (!config.readOnly) {
+            Directory.CreateDirectory(this.tenantsRoot);
+        }
+        this.pool = new Dict<string, TenantSearchPartition>();
+        this.lruOrder = new LinkedList<string>();
+        this.lruNodes = new Dict<string, LinkedListNode<string>>();
+        this.mtx = Mutex.Create();
+        this.closed = false;
+    }
+
+    private string TenantDir(string tenantId) {
+        return this.tenantsRoot + "/" + tenantId;
+    }
+
+    private string CurrentFile(string tenantId) {
+        return this.TenantDir(tenantId) + "/CURRENT";
+    }
+
+    private string ReadCurrentGenLocked(string tenantId) {
+        string curFile = this.CurrentFile(tenantId);
+        if (!File.Exists(curFile)) { return ""; }
+        string raw = File.ReadAllText(curFile);
+        if (raw == null) { return ""; }
+        string trimmed = raw.Trim();
+        if (!TenantSearchIdGuard.IsSafeId(trimmed)) { return ""; }
+        return trimmed;
+    }
+
+    private void WriteCurrentGenAtomicLocked(string tenantId, string genName) {
+        string dir = this.TenantDir(tenantId);
+        Directory.CreateDirectory(dir);
+        string tmp = dir + "/CURRENT.tmp";
+        string dst = dir + "/CURRENT";
+        File.WriteAllText(tmp, genName);
+        File.Move(tmp, dst, true);
+        Directory.FlushToDisk(dir);
+    }
+
+    private static int ParseGenNumber(string genName) {
+        if (genName == null || !genName.StartsWith("gen_")) { return 0; }
+        string tail = genName.Substring(4, genName.Length - 4);
+        if (tail.Length == 0) { return 0; }
+        return Convert.ToInt(tail);
+    }
+
+    private void TouchLruLocked(string tenantId) {
+        LinkedListNode<string> node = null;
+        if (this.lruNodes.TryGetValue(tenantId, out node) && node != null) {
+            this.lruOrder.MoveToLast(node);
+        }
+    }
+
+    private void EvictTenantLocked(string tenantId, bool checkpointFirst) {
+        TenantSearchPartition part = null;
+        if (this.pool.TryGetValue(tenantId, out part) && part != null) {
+            if (checkpointFirst && !part.readOnly) {
+                try { part.Checkpoint(); } catch { }
+            }
+            part.Close();
+            this.pool.Remove(tenantId);
+        }
+        LinkedListNode<string> node = null;
+        if (this.lruNodes.TryGetValue(tenantId, out node)) {
+            this.lruNodes.Remove(tenantId);
+            if (node != null) { this.lruOrder.RemoveNode(node); }
+        }
+    }
+
+    private void EnforcePoolCapLocked() {
+        int cap = this.config.maxOpenTenants > 0 ? this.config.maxOpenTenants : 64;
+        while (this.lruOrder.Count() >= cap && this.lruOrder.Count() > 0) {
+            string oldest = this.lruOrder.RemoveFirst();
+            this.lruNodes.Remove(oldest);
+            TenantSearchPartition part = null;
+            if (this.pool.TryGetValue(oldest, out part) && part != null) {
+                if (!part.readOnly) {
+                    try { part.Checkpoint(); } catch { }
+                }
+                part.Close();
+                this.pool.Remove(oldest);
+            }
+        }
+    }
+
+    // 获取租户分仓；createIfMissing=false 时若磁盘无分仓则返回 null（读请求不落空目录）。
+    private TenantSearchPartition GetPartitionLocked(string tenantId, bool createIfMissing) {
+        if (this.closed) { throw new InvalidOperationException("TenantSearchHub is closed"); }
+        string diskGen = this.ReadCurrentGenLocked(tenantId);
+        TenantSearchPartition existing = null;
+        if (this.pool.TryGetValue(tenantId, out existing) && existing != null) {
+            // 只读多 Worker 场景下自动感知写侧 RebuildTenant 发布的新代际。
+            if (this.config.readOnly && diskGen.Length > 0 && diskGen != existing.generation) {
+                this.EvictTenantLocked(tenantId, false);
+            } else {
+                this.TouchLruLocked(tenantId);
+                return existing;
+            }
+        }
+        if (diskGen.Length == 0) {
+            if (!createIfMissing || this.config.readOnly) {
+                return null;
+            }
+            diskGen = "gen_1";
+            string genDir = this.TenantDir(tenantId) + "/" + diskGen;
+            Directory.CreateDirectory(genDir);
+            this.WriteCurrentGenAtomicLocked(tenantId, diskGen);
+        }
+        string storePath = this.TenantDir(tenantId) + "/" + diskGen + "/store";
+        if (this.config.readOnly && !File.Exists(storePath + ".m0") && !File.Exists(storePath + ".m1") && !File.Exists(storePath)) {
+            return null;
+        }
+        this.EnforcePoolCapLocked();
+        TenantSearchPartition part = new TenantSearchPartition(tenantId, diskGen, storePath, this.config, this.config.readOnly);
+        this.pool[tenantId] = part;
+        this.lruNodes[tenantId] = this.lruOrder.AddLastNode(tenantId);
+        return part;
+    }
+
+    public int Upsert(string tenantId, TenantSearchDoc doc) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        if (this.config.readOnly) { throw new InvalidOperationException("TenantSearchHub is read-only"); }
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = this.GetPartitionLocked(tenantId, true);
+            return p.UpsertDoc(doc);
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public int UpsertBatch(string tenantId, List<TenantSearchDoc> docs, long newWatermark = -1L) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        if (this.config.readOnly) { throw new InvalidOperationException("TenantSearchHub is read-only"); }
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = this.GetPartitionLocked(tenantId, true);
+            int n = p.UpsertBatch(docs);
+            if (newWatermark >= 0L) {
+                p.SetWatermark(newWatermark);
+            }
+            return n;
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public bool Delete(string tenantId, string docId) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        if (this.config.readOnly) { throw new InvalidOperationException("TenantSearchHub is read-only"); }
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = this.GetPartitionLocked(tenantId, false);
+            if (p == null) { return false; }
+            return p.DeleteDoc(docId);
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public TenantSearchResult Search(string tenantId, TenantSearchQuery query) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = this.GetPartitionLocked(tenantId, false);
+            if (p == null) { return new TenantSearchResult(tenantId); }
+            return p.Search(query);
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public long GetWatermark(string tenantId) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = this.GetPartitionLocked(tenantId, false);
+            if (p == null) { return 0L; }
+            return p.GetWatermark();
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public void SetWatermark(string tenantId, long watermark) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        if (this.config.readOnly) { throw new InvalidOperationException("TenantSearchHub is read-only"); }
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = this.GetPartitionLocked(tenantId, true);
+            p.SetWatermark(watermark);
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public void CheckpointTenant(string tenantId) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        if (this.config.readOnly) { return; }
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = null;
+            if (this.pool.TryGetValue(tenantId, out p) && p != null) {
+                p.Checkpoint();
+            }
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public void CheckpointAll() {
+        if (this.config.readOnly) { return; }
+        Mutex.Lock(this.mtx);
+        try {
+            string[] openIds = this.lruOrder.ToArray();
+            for (int i = 0; i < openIds.Length; i = i + 1) {
+                TenantSearchPartition p = null;
+                if (this.pool.TryGetValue(openIds[i], out p) && p != null) {
+                    p.Checkpoint();
+                }
+            }
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    // 显式重开某租户分仓（多 Worker 只读进程收到刷新通知时可立即看到新提交）。
+    public void ReloadTenant(string tenantId) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        Mutex.Lock(this.mtx);
+        try {
+            this.EvictTenantLocked(tenantId, !this.config.readOnly);
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    // 原子代际全量重建（从 Postgres 回放快照时使用）：
+    // 在新目录 gen_<N+1> 构建并落盘，再原子切换 CURRENT 指针并回收旧代际；
+    // 中途任意时刻崩溃都不会破坏旧代际，零停机、零脏读。
+    public string RebuildTenant(string tenantId, List<TenantSearchDoc> docs, long newWatermark) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        if (this.config.readOnly) { throw new InvalidOperationException("TenantSearchHub is read-only"); }
+        Mutex.Lock(this.mtx);
+        try {
+            string oldGen = this.ReadCurrentGenLocked(tenantId);
+            int nextNum = TenantSearchHub.ParseGenNumber(oldGen) + 1;
+            string newGen = "gen_" + Convert.ToString(nextNum);
+            string newDir = this.TenantDir(tenantId) + "/" + newGen;
+            if (Directory.Exists(newDir)) {
+                Directory.DeleteRecursive(newDir);
+            }
+            Directory.CreateDirectory(newDir);
+            string newStore = newDir + "/store";
+            TenantSearchPartition staging = new TenantSearchPartition(tenantId, newGen, newStore, this.config, false);
+            try {
+                if (docs != null && docs.Count > 0) {
+                    staging.UpsertBatch(docs);
+                }
+                staging.SetWatermark(newWatermark);
+                staging.Checkpoint();
+            } catch (Exception _ex) {
+                staging.Close();
+                Directory.DeleteRecursive(newDir);
+                throw;
+            }
+            staging.Close();
+
+            // 原子切换 CURRENT 指针，释放旧句柄并清理旧代际目录。
+            this.WriteCurrentGenAtomicLocked(tenantId, newGen);
+            this.EvictTenantLocked(tenantId, false);
+            if (oldGen.Length > 0 && oldGen != newGen) {
+                string oldDir = this.TenantDir(tenantId) + "/" + oldGen;
+                if (Directory.Exists(oldDir)) {
+                    Directory.DeleteRecursive(oldDir);
+                }
+            }
+            return newGen;
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    // O(1) 物理销毁整个租户分仓（租户注销 / GDPR 删除专用）。
+    public bool DropTenant(string tenantId) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        if (this.config.readOnly) { throw new InvalidOperationException("TenantSearchHub is read-only"); }
+        Mutex.Lock(this.mtx);
+        try {
+            this.EvictTenantLocked(tenantId, false);
+            string tdir = this.TenantDir(tenantId);
+            if (!Directory.Exists(tdir)) { return false; }
+            return Directory.DeleteRecursive(tdir);
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public List<string> ListTenants() {
+        List<string> outp = new List<string>();
+        Mutex.Lock(this.mtx);
+        try {
+            if (!Directory.Exists(this.tenantsRoot)) { return outp; }
+            List<string> dirs = Directory.GetDirectories(this.tenantsRoot);
+            for (int i = 0; i < dirs.Count; i = i + 1) {
+                if (TenantSearchIdGuard.IsSafeId(dirs[i])) {
+                    outp.Add(dirs[i]);
+                }
+            }
+            return outp;
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public int OpenTenantCount() {
+        Mutex.Lock(this.mtx);
+        try { return this.pool.Count; }
+        finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public TenantSearchStats Stats(string tenantId) {
+        TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        Mutex.Lock(this.mtx);
+        try {
+            TenantSearchPartition p = this.GetPartitionLocked(tenantId, false);
+            if (p == null) {
+                return new TenantSearchStats(tenantId, 0, 0L, "", this.config.readOnly);
+            }
+            return p.Stats();
+        } finally { Mutex.Unlock(this.mtx); }
+    }
+
+    public void Close() {
+        if (this.mtx == 0) { return; }
+        Mutex.Lock(this.mtx);
+        try {
+            if (this.closed) { return; }
+            this.closed = true;
+            while (this.lruOrder.Count() > 0) {
+                string tid = this.lruOrder.RemoveFirst();
+                this.lruNodes.Remove(tid);
+                TenantSearchPartition p = null;
+                if (this.pool.TryGetValue(tid, out p) && p != null) {
+                    if (!p.readOnly) {
+                        try { p.Checkpoint(); } catch { }
+                    }
+                    p.Close();
+                    this.pool.Remove(tid);
+                }
+            }
+        } finally {
+            Mutex.Unlock(this.mtx);
+            Mutex.Destroy(this.mtx);
+            this.mtx = 0;
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}

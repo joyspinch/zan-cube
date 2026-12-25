@@ -1,0 +1,141 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data.Search;
+
+namespace Zan.Cube.Search;
+
+// HTML 安全的摘要截断与命中词高亮工具（防 XSS 注入）。
+public class TenantSearchHighlighter {
+    public static string EscapeHtml(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 38) { sb.Append("&amp;"); }
+            else if (c == 60) { sb.Append("&lt;"); }
+            else if (c == 62) { sb.Append("&gt;"); }
+            else if (c == 34) { sb.Append("&quot;"); }
+            else if (c == 39) { sb.Append("&#39;"); }
+            else { sb.Append(s.Substring(i, 1)); }
+        }
+        return sb.ToString();
+    }
+
+    public static List<string> ExtractQueryTerms(string query, TextTokenizer tokenizer) {
+        List<string> terms = new List<string>();
+        if (query == null || query.Length == 0) { return terms; }
+        HashSet<string> seen = new HashSet<string>();
+        if (tokenizer != null) {
+            List<TextToken> tokens = tokenizer.Tokenize(query);
+            for (int i = 0; i < tokens.Count; i = i + 1) {
+                string t = tokens[i].text;
+                if (t != null && t.Length > 0 && seen.Add(t)) {
+                    terms.Add(t);
+                }
+            }
+        }
+        // 按长度降序排列，避免短词抢先截断长词匹配。
+        for (int i = 1; i < terms.Count; i = i + 1) {
+            string cur = terms[i];
+            int j = i - 1;
+            while (j >= 0 && terms[j].Length < cur.Length) {
+                terms[j + 1] = terms[j];
+                j = j - 1;
+            }
+            terms[j + 1] = cur;
+        }
+        return terms;
+    }
+
+    private static bool IsUtf8Continuation(int b) {
+        return (b & 192) == 128;
+    }
+
+    private static int SnapUtf8Start(string s, int pos) {
+        if (pos <= 0) { return 0; }
+        if (pos >= s.Length) { return s.Length; }
+        while (pos > 0 && TenantSearchHighlighter.IsUtf8Continuation(s[pos] & 255)) {
+            pos = pos - 1;
+        }
+        return pos;
+    }
+
+    private static int SnapUtf8End(string s, int pos) {
+        if (pos <= 0) { return 0; }
+        if (pos >= s.Length) { return s.Length; }
+        while (pos < s.Length && TenantSearchHighlighter.IsUtf8Continuation(s[pos] & 255)) {
+            pos = pos + 1;
+        }
+        return pos;
+    }
+
+    private static bool MatchIgnoreAsciiCase(string text, int pos, string term) {
+        int tlen = term.Length;
+        if (pos + tlen > text.Length) { return false; }
+        for (int i = 0; i < tlen; i = i + 1) {
+            int a = text[pos + i] & 255;
+            int b = term[i] & 255;
+            if (a >= 65 && a <= 90) { a = a + 32; }
+            if (b >= 65 && b <= 90) { b = b + 32; }
+            if (a != b) { return false; }
+        }
+        return true;
+    }
+
+    public static string BuildSnippet(string rawText, List<string> terms, int maxBytes) {
+        if (rawText == null || rawText.Length == 0) { return ""; }
+        int limit = maxBytes > 16 ? maxBytes : 160;
+        int firstPos = -1;
+        if (terms != null && terms.Count > 0) {
+            for (int i = 0; i < rawText.Length && firstPos < 0; i = i + 1) {
+                if (TenantSearchHighlighter.IsUtf8Continuation(rawText[i] & 255)) { continue; }
+                for (int k = 0; k < terms.Count; k = k + 1) {
+                    if (TenantSearchHighlighter.MatchIgnoreAsciiCase(rawText, i, terms[k])) {
+                        firstPos = i;
+                        break;
+                    }
+                }
+            }
+        }
+        int start = 0;
+        if (firstPos > limit / 3) {
+            start = TenantSearchHighlighter.SnapUtf8Start(rawText, firstPos - limit / 4);
+        }
+        int end = start + limit;
+        if (end > rawText.Length) { end = rawText.Length; }
+        else { end = TenantSearchHighlighter.SnapUtf8End(rawText, end); }
+        string slice = rawText.Substring(start, end - start);
+
+        StringBuilder sb = new StringBuilder();
+        if (start > 0) { sb.Append("..."); }
+        int pos = 0;
+        while (pos < slice.Length) {
+            int matchedLen = 0;
+            if (terms != null && !TenantSearchHighlighter.IsUtf8Continuation(slice[pos] & 255)) {
+                for (int k = 0; k < terms.Count; k = k + 1) {
+                    string t = terms[k];
+                    if (t.Length > 0 && TenantSearchHighlighter.MatchIgnoreAsciiCase(slice, pos, t)) {
+                        matchedLen = t.Length;
+                        break;
+                    }
+                }
+            }
+            if (matchedLen > 0) {
+                sb.Append("<mark>");
+                sb.Append(TenantSearchHighlighter.EscapeHtml(slice.Substring(pos, matchedLen)));
+                sb.Append("</mark>");
+                pos = pos + matchedLen;
+            } else {
+                int next = pos + 1;
+                while (next < slice.Length && TenantSearchHighlighter.IsUtf8Continuation(slice[next] & 255)) {
+                    next = next + 1;
+                }
+                sb.Append(TenantSearchHighlighter.EscapeHtml(slice.Substring(pos, next - pos)));
+                pos = next;
+            }
+        }
+        if (end < rawText.Length) { sb.Append("..."); }
+        return sb.ToString();
+    }
+}

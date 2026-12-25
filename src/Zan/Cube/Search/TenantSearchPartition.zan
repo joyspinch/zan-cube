@@ -1,0 +1,403 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Cube;
+using Zan.Data.Search;
+using Zan.Json;
+
+namespace Zan.Cube.Search;
+
+internal class ScoredDocEntry {
+    public int internalId;
+    public string docId;
+    public string scopeKey;
+    public double score;
+    public JsonValue doc;
+
+    public ScoredDocEntry(int internalId, string docId, string scopeKey, double score, JsonValue doc) {
+        this.internalId = internalId;
+        this.docId = docId;
+        this.scopeKey = scopeKey;
+        this.score = score;
+        this.doc = doc;
+    }
+}
+
+// 单租户物理隔离分仓：独占独立的 ZanDatabase + Collection + BM25 + HNSW + Watermark。
+// 任意查询/写入都在该租户独立库内完成，杜绝跨租户数据泄漏、BM25 IDF 统计污染与 HNSW Top-K 饥饿。
+public class TenantSearchPartition : IDisposable {
+    public const string META_TENANT_KEY = "_meta:tenant_id";
+    public const string META_WATERMARK_KEY = "_meta:watermark";
+    public const string EXT_PREFIX = "ext:";
+    public const string DOCS_COLLECTION = "docs";
+
+    public string tenantId;
+    public string generation;
+    public string storePath;
+    public TenantSearchConfig config;
+    public ZanDatabase db;
+    public Collection docs;
+    public TextTokenizer tokenizer;
+    public bool readOnly;
+
+    public TenantSearchPartition(string tenantId, string generation, string storePath, TenantSearchConfig config, bool readOnly) {
+        this.tenantId = TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
+        this.generation = generation != null ? generation : "gen_1";
+        this.storePath = storePath;
+        this.config = config;
+        this.readOnly = readOnly;
+        this.tokenizer = TenantSearchPartition.BuildTokenizer(config);
+        this.db = readOnly
+            ? ZanDatabase.OpenReadOnly(storePath)
+            : ZanDatabase.Open(storePath, config.durability);
+        if (!this.db.IsOpen()) {
+            string err = this.db.GetError();
+            this.db.Close();
+            throw new IOException("TenantSearchPartition open failed for tenant " + this.tenantId + ": " + err);
+        }
+        // 纵深防御：校验物理库内置租户印记，防止目录误指导致跨租户混读。
+        string stamped = this.db.Kv().Get(TenantSearchPartition.META_TENANT_KEY);
+        if (stamped.Length == 0) {
+            if (!readOnly) {
+                this.db.Kv().Put(TenantSearchPartition.META_TENANT_KEY, this.tenantId);
+            }
+        } else if (stamped != this.tenantId) {
+            this.db.Close();
+            throw new InvalidOperationException("TenantSearchPartition tenant isolation mismatch: expected " + this.tenantId + ", found " + stamped);
+        }
+        this.docs = this.db.GetCollection(TenantSearchPartition.DOCS_COLLECTION);
+        if (!readOnly) {
+            this.EnsureIndexes();
+        }
+    }
+
+    private static TextTokenizer BuildTokenizer(TenantSearchConfig cfg) {
+        TextTokenizer tok = new TextTokenizer();
+        if (cfg != null && cfg.customWords != null) {
+            for (int i = 0; i < cfg.customWords.Count; i = i + 1) {
+                tok.AddWord(cfg.customWords[i]);
+            }
+        }
+        return tok;
+    }
+
+    private void EnsureIndexes() {
+        for (int i = 0; i < this.config.textFields.Count; i = i + 1) {
+            this.docs.EnsureFullTextIndex(this.config.textFields[i], this.tokenizer);
+        }
+        this.docs.EnsureIndex("_scope");
+        for (int i = 0; i < this.config.filterFields.Count; i = i + 1) {
+            this.docs.EnsureIndex(this.config.filterFields[i]);
+        }
+        if (this.config.vectorDimensions > 0 && this.config.vectorField.Length > 0) {
+            VectorIndexOptions opts = new VectorIndexOptions(
+                this.config.vectorDimensions,
+                this.config.vectorMetric,
+                this.config.vectorQuantize
+            );
+            this.docs.EnsureVectorIndex(this.config.vectorField, opts);
+        }
+    }
+
+    private static string FieldStr(JsonValue doc, string key) {
+        if (doc == null || key == null || key.Length == 0) { return ""; }
+        JsonValue v = doc.Get(key);
+        return v != null ? v.AsString("") : "";
+    }
+
+    private JsonValue EncodeDoc(TenantSearchDoc doc) {
+        JsonValue j = JsonValue.NewObject();
+        j.PutStr("_ext_id", doc.docId);
+        j.PutStr("_tenant", this.tenantId);
+        j.PutStr("_scope", doc.scopeKey);
+        for (int i = 0; i < doc.fieldKeys.Count; i = i + 1) {
+            j.PutStr(doc.fieldKeys[i], doc.fieldVals[i]);
+        }
+        // 确保所有已配置文本字段存在（空串兜底，避免全文索引类型校验失败）。
+        for (int i = 0; i < this.config.textFields.Count; i = i + 1) {
+            string tf = this.config.textFields[i];
+            if (j.Get(tf) == null) { j.PutStr(tf, ""); }
+        }
+        if (doc.payload != null) {
+            j.Put("_payload", doc.payload.Clone());
+        }
+        if (this.config.vectorDimensions > 0 && this.config.vectorField.Length > 0 && doc.vector != null) {
+            if (doc.vector.Length != this.config.vectorDimensions) {
+                throw new ArgumentException("TenantSearch: vector dimensions mismatch");
+            }
+            double[] dv = new double[doc.vector.Length];
+            for (int i = 0; i < doc.vector.Length; i = i + 1) {
+                dv[i] = doc.vector[i];
+            }
+            j.Put(this.config.vectorField, JsonValue.NewDoubleArray(dv));
+        }
+        return j;
+    }
+
+    public int UpsertDoc(TenantSearchDoc doc) {
+        if (this.readOnly) { throw new InvalidOperationException("TenantSearchPartition is read-only"); }
+        if (doc == null) { throw new ArgumentNullException("doc"); }
+        TenantSearchIdGuard.RequireDocId(doc.docId);
+        string extKey = TenantSearchPartition.EXT_PREFIX + doc.docId;
+        JsonValue jdoc = this.EncodeDoc(doc);
+        string existing = this.db.Kv().Get(extKey);
+        if (existing.Length > 0) {
+            int oldId = Convert.ToInt(existing);
+            if (oldId > 0 && this.docs.Update(oldId, jdoc)) {
+                return oldId;
+            }
+        }
+        int newId = this.docs.Insert(jdoc);
+        this.db.Kv().Put(extKey, Convert.ToString(newId));
+        return newId;
+    }
+
+    public int UpsertBatch(List<TenantSearchDoc> batch) {
+        if (this.readOnly) { throw new InvalidOperationException("TenantSearchPartition is read-only"); }
+        if (batch == null || batch.Count == 0) { return 0; }
+        int count = 0;
+        for (int i = 0; i < batch.Count; i = i + 1) {
+            this.UpsertDoc(batch[i]);
+            count = count + 1;
+        }
+        return count;
+    }
+
+    public bool DeleteDoc(string docId) {
+        if (this.readOnly) { throw new InvalidOperationException("TenantSearchPartition is read-only"); }
+        TenantSearchIdGuard.RequireDocId(docId);
+        string extKey = TenantSearchPartition.EXT_PREFIX + docId;
+        string existing = this.db.Kv().Get(extKey);
+        if (existing.Length == 0) { return false; }
+        int id = Convert.ToInt(existing);
+        bool removed = id > 0 ? this.docs.DeleteById(id) : false;
+        this.db.Kv().Delete(extKey);
+        return removed;
+    }
+
+    public long GetWatermark() {
+        string raw = this.db.Kv().Get(TenantSearchPartition.META_WATERMARK_KEY);
+        if (raw.Length == 0) { return 0L; }
+        return Convert.ToLong(raw);
+    }
+
+    public void SetWatermark(long watermark) {
+        if (this.readOnly) { throw new InvalidOperationException("TenantSearchPartition is read-only"); }
+        this.db.Kv().Put(TenantSearchPartition.META_WATERMARK_KEY, Convert.ToString(watermark));
+    }
+
+    public void Checkpoint() {
+        if (this.readOnly) { return; }
+        this.docs.CheckpointSearchIndexes();
+        this.db.Checkpoint();
+    }
+
+    private bool MatchesFilter(JsonValue doc, TenantSearchQuery q) {
+        if (doc == null) { return false; }
+        // 纵深防御：文档级租户归属强校验，哪怕底层出现异常也绝不返回非本租户文档。
+        if (TenantSearchPartition.FieldStr(doc, "_tenant") != this.tenantId) {
+            return false;
+        }
+        if (q.scopeKey != null && q.scopeKey.Length > 0) {
+            if (TenantSearchPartition.FieldStr(doc, "_scope") != q.scopeKey) {
+                return false;
+            }
+        }
+        for (int i = 0; i < q.filterKeys.Count; i = i + 1) {
+            if (TenantSearchPartition.FieldStr(doc, q.filterKeys[i]) != q.filterVals[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool MatchesById(int id, TenantSearchQuery q) {
+        JsonValue d = this.docs.FindById(id);
+        return this.MatchesFilter(d, q);
+    }
+
+    private static void SortScoredDesc(List<ScoredDocEntry> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            ScoredDocEntry cur = list[i];
+            int j = i - 1;
+            while (j >= 0 && (list[j].score < cur.score
+                || (list[j].score == cur.score && String.CompareOrdinal(list[j].docId, cur.docId) > 0))) {
+                list[j + 1] = list[j];
+                j = j - 1;
+            }
+            list[j + 1] = cur;
+        }
+    }
+
+    private static void SortIntByScoreDesc(List<int> ids, Dict<int, double> scores) {
+        for (int i = 1; i < ids.Count; i = i + 1) {
+            int curId = ids[i];
+            double curScore = scores[curId];
+            int j = i - 1;
+            while (j >= 0 && scores[ids[j]] < curScore) {
+                ids[j + 1] = ids[j];
+                j = j - 1;
+            }
+            ids[j + 1] = curId;
+        }
+    }
+
+    public TenantSearchResult Search(TenantSearchQuery q) {
+        if (q == null) { throw new ArgumentNullException("query"); }
+        TenantSearchIdGuard.ValidateScope(q.scopeKey);
+        TenantSearchResult result = new TenantSearchResult(this.tenantId);
+        result.watermark = this.GetWatermark();
+        result.generation = this.generation;
+
+        bool hasText = q.text != null && q.text.Length > 0 && this.config.textFields.Count > 0;
+        bool hasVec = q.vector != null && this.config.vectorDimensions > 0 && this.config.vectorField.Length > 0;
+        if (!hasText && !hasVec) {
+            return result;
+        }
+
+        int fetchK = q.topK * 4;
+        if (fetchK < 64) { fetchK = 64; }
+        if (q.facetFields.Count > 0 && fetchK < 512) { fetchK = 512; }
+
+        Dict<int, double> textScores = new Dict<int, double>();
+        List<int> textIds = new List<int>();
+        if (hasText) {
+            for (int f = 0; f < this.config.textFields.Count; f = f + 1) {
+                string tf = this.config.textFields[f];
+                double weight = this.config.textWeights[f];
+                List<Bm25Hit> fieldHits = this.docs.SearchTextFiltered(
+                    tf, q.text, fetchK, (int id) => this.MatchesById(id, q)
+                );
+                for (int i = 0; i < fieldHits.Count; i = i + 1) {
+                    int hid = fieldHits[i].id;
+                    double add = fieldHits[i].score * weight;
+                    double prev = 0.0;
+                    if (textScores.TryGetValue(hid, out prev)) {
+                        textScores[hid] = prev + add;
+                    } else {
+                        textScores[hid] = add;
+                        textIds.Add(hid);
+                    }
+                }
+            }
+            TenantSearchPartition.SortIntByScoreDesc(textIds, textScores);
+        }
+
+        List<VectorHit> vecHits = new List<VectorHit>();
+        if (hasVec) {
+            if (q.vector.Length != this.config.vectorDimensions) {
+                throw new ArgumentException("TenantSearch: query vector dimensions mismatch");
+            }
+            vecHits = this.docs.SearchVectorFiltered(
+                this.config.vectorField, q.vector, fetchK, q.efSearch, (int id) => this.MatchesById(id, q)
+            );
+        }
+
+        Dict<int, double> finalScores = new Dict<int, double>();
+        List<int> finalIds = new List<int>();
+        if (hasText && hasVec) {
+            // 倒数排名融合 RRF (k = 60)
+            for (int i = 0; i < textIds.Count; i = i + 1) {
+                int id = textIds[i];
+                finalScores[id] = 1.0 / (60.0 + (double)(i + 1));
+                finalIds.Add(id);
+            }
+            for (int i = 0; i < vecHits.Count; i = i + 1) {
+                int id = vecHits[i].id;
+                double rrf = 1.0 / (60.0 + (double)(i + 1));
+                double prev = 0.0;
+                if (finalScores.TryGetValue(id, out prev)) {
+                    finalScores[id] = prev + rrf;
+                } else {
+                    finalScores[id] = rrf;
+                    finalIds.Add(id);
+                }
+            }
+        } else if (hasText) {
+            for (int i = 0; i < textIds.Count; i = i + 1) {
+                int id = textIds[i];
+                finalScores[id] = textScores[id];
+                finalIds.Add(id);
+            }
+        } else {
+            for (int i = 0; i < vecHits.Count; i = i + 1) {
+                int id = vecHits[i].id;
+                double d = vecHits[i].distance;
+                if (d < 0.0) { d = 0.0; }
+                finalScores[id] = 1.0 / (1.0 + d);
+                finalIds.Add(id);
+            }
+        }
+
+        List<ScoredDocEntry> entries = new List<ScoredDocEntry>();
+        for (int i = 0; i < finalIds.Count; i = i + 1) {
+            int id = finalIds[i];
+            JsonValue d = this.docs.FindById(id);
+            if (!this.MatchesFilter(d, q)) { continue; }
+            string extId = TenantSearchPartition.FieldStr(d, "_ext_id");
+            string scope = TenantSearchPartition.FieldStr(d, "_scope");
+            entries.Add(new ScoredDocEntry(id, extId, scope, finalScores[id], d));
+        }
+
+        TenantSearchPartition.SortScoredDesc(entries);
+        result.totalMatched = entries.Count;
+
+        // 分面聚合仅统计当前租户 + scopeKey + filter 命中集，零跨租户统计泄漏。
+        if (q.facetFields.Count > 0) {
+            for (int fi = 0; fi < q.facetFields.Count; fi = fi + 1) {
+                string ff = q.facetFields[fi];
+                Dict<string, int> bucket = new Dict<string, int>();
+                for (int i = 0; i < entries.Count; i = i + 1) {
+                    string val = TenantSearchPartition.FieldStr(entries[i].doc, ff);
+                    if (val.Length == 0) { continue; }
+                    int cnt = 0;
+                    if (bucket.TryGetValue(val, out cnt)) {
+                        bucket[val] = cnt + 1;
+                    } else {
+                        bucket[val] = 1;
+                    }
+                }
+                result.facets[ff] = bucket;
+            }
+        }
+
+        List<string> hlTerms = null;
+        if (q.highlightField != null && q.highlightField.Length > 0 && hasText) {
+            hlTerms = TenantSearchHighlighter.ExtractQueryTerms(q.text, this.tokenizer);
+        }
+
+        int outLimit = q.topK < entries.Count ? q.topK : entries.Count;
+        for (int i = 0; i < outLimit; i = i + 1) {
+            ScoredDocEntry e = entries[i];
+            string snippet = "";
+            if (hlTerms != null) {
+                string raw = TenantSearchPartition.FieldStr(e.doc, q.highlightField);
+                snippet = TenantSearchHighlighter.BuildSnippet(raw, hlTerms, q.highlightMaxChars);
+            }
+            result.hits.Add(new TenantSearchHit(e.docId, e.scopeKey, e.score, snippet, e.doc));
+        }
+        return result;
+    }
+
+    public TenantSearchStats Stats() {
+        return new TenantSearchStats(
+            this.tenantId,
+            this.docs.Count(),
+            this.GetWatermark(),
+            this.generation,
+            this.readOnly
+        );
+    }
+
+    public void Close() {
+        if (this.db != null) {
+            this.db.Close();
+            this.db = null;
+            this.docs = null;
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}
