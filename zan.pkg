@@ -1,0 +1,14 @@
+name = "Zan.Cube"
+namespace_root = "Zan.Cube"
+version = "1.0.0"
+description = "Native multi-model embedded & server data acceleration engine for Zan: high-speed records, B-Tree/sorted indexes, BM25 full-text search, HNSW vector indexing, in-memory cache/structures, and standalone server mode"
+author = "Zan Team"
+license = "LicenseRef-Zan-MIT-Custom"
+capabilities = ["File", "Native", "Net"]
+
+[dependencies]
+Zan.Data = { version = "^1.0.0", source = "github:joyspinch/zan-data#main" }
+Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
+Zan.Linq = { version = "^1.0.0", source = "github:joyspinch/zan-linq#main" }
+Zan.Net = { version = "^1.0.0", source = "github:joyspinch/zan-net#main" }
+Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }
