@@ -237,9 +237,7 @@ public class SegmentFile {
             return null;
         }
         for (int i = fromBlock; i < toBlock; i = i + 1) {
-            int ver;
-            lock (this.syncLock) { ver = this.entries[i].verified; }
-            if (ver == 0) {
+            if (this.entries[i].verified.Load() == 0) {
                 int blen = this.BlockLen(i);
                 long boffL = this.entries[i].offset - start;
                 if (blen <= 0 || boffL < 0L || boffL + (long)blen > (long)len) {
@@ -252,7 +250,7 @@ public class SegmentFile {
                     if (reuse == null) { b.Free(); }
                     return null;
                 }
-                lock (this.syncLock) { this.entries[i].verified = 1; }
+                this.entries[i].verified.Store(1);
             }
         }
         b.SeekRead(0);
@@ -297,15 +295,13 @@ public class SegmentFile {
             if (reuse == null) { b.Free(); }
             return null;
         }
-        int ver;
-        lock (this.syncLock) { ver = this.entries[i].verified; }
-        if (ver == 0) {
+        if (this.entries[i].verified.Load() == 0) {
             if (b.Crc32(len) != this.entries[i].crc) {
                 lock (this.syncLock) { this.lastError = "segment block corrupt"; }
                 if (reuse == null) { b.Free(); }
                 return null;
             }
-            lock (this.syncLock) { this.entries[i].verified = 1; }
+            this.entries[i].verified.Store(1);
         }
         b.SeekRead(0);
         return b;
@@ -339,14 +335,14 @@ public class SegmentFile {
         int pos = b.rpos;
         int lim = b.length;
         if (pos >= lim) { return false; }
-        Span<byte> sp = new Span<byte>(b.data, lim);
-        int rop = sp[pos] & 255;
+        nint bufPtr = b.data;
+        int rop = NativeMemory.At<byte>(bufPtr, pos) & 255;
         pos = pos + 1;
         b.rpos = pos;
         op = rop;
         if (rop != 1 && rop != 2) { return false; }
         if (pos >= lim) { return false; }
-        int b0 = sp[pos] & 255;
+        int b0 = NativeMemory.At<byte>(bufPtr, pos) & 255;
         pos = pos + 1;
         long klen = (long)b0;
         if (b0 >= 128) {
@@ -354,7 +350,7 @@ public class SegmentFile {
             int shift = 7;
             while (true) {
                 if (pos >= lim || shift > 63) { b.rpos = pos; return false; }
-                int bx = sp[pos] & 255;
+                int bx = NativeMemory.At<byte>(bufPtr, pos) & 255;
                 pos = pos + 1;
                 klen = klen + ((long)(bx & 127) << shift);
                 if (bx < 128) { break; }
@@ -369,7 +365,7 @@ public class SegmentFile {
         b.rpos = pos;
         if (rop == 2) { return true; }
         if (pos >= lim) { return false; }
-        int vb0 = sp[pos] & 255;
+        int vb0 = NativeMemory.At<byte>(bufPtr, pos) & 255;
         pos = pos + 1;
         long vlen = (long)vb0;
         if (vb0 >= 128) {
@@ -377,7 +373,7 @@ public class SegmentFile {
             int shift = 7;
             while (true) {
                 if (pos >= lim || shift > 63) { b.rpos = pos; return false; }
-                int bx = sp[pos] & 255;
+                int bx = NativeMemory.At<byte>(bufPtr, pos) & 255;
                 pos = pos + 1;
                 vlen = vlen + ((long)(bx & 127) << shift);
                 if (bx < 128) { break; }
@@ -393,23 +389,23 @@ public class SegmentFile {
     }
 
     // 块内顺序查找 key：1=命中（val 为值）、2=墓碑、
-    // 0=不存在（含越过 key 的位置）。直接内联块字节游标 + 1 字节 VarInt 快路径 + 首字节过滤 + memcmp，
-    // 零抛异常调用、零跳过记录堆分配，退出时同步回写 b.rpos。
+    // 0=不存在（含越过 key 的位置）。直接内联原生指针 + 1 字节 VarInt 快路径 + 首字节过滤，
+    // 零抛异常调用、零越界检查、零跳过记录堆分配，退出时同步回写 b.rpos。
     public static int ScanBlock(ByteBuffer b, string key, out string val) {
         val = "";
         nint bufPtr = b.data;
         int lim = b.length;
         int pos = b.rpos;
         if (pos >= lim) { return 0; }
-        Span<byte> sp = new Span<byte>(bufPtr, lim);
         int kLen = key.Length;
-        int keyFirst = kLen > 0 ? (key[0] & 255) : -1;
+        nint keyPtr = (nint)key;
+        int keyFirst = kLen > 0 ? (NativeMemory.At<byte>(keyPtr, 0) & 255) : -1;
         while (pos < lim) {
-            int rop = sp[pos] & 255;
+            int rop = NativeMemory.At<byte>(bufPtr, pos) & 255;
             pos = pos + 1;
             if (rop != 1 && rop != 2) { b.rpos = pos; return 0; }
             if (pos >= lim) { b.rpos = pos; return 0; }
-            int b0 = sp[pos] & 255;
+            int b0 = NativeMemory.At<byte>(bufPtr, pos) & 255;
             pos = pos + 1;
             int keyLen = b0;
             if (b0 >= 128) {
@@ -417,7 +413,7 @@ public class SegmentFile {
                 int shift = 7;
                 while (true) {
                     if (pos >= lim || shift > 63) { b.rpos = pos; return 0; }
-                    int bx = sp[pos] & 255;
+                    int bx = NativeMemory.At<byte>(bufPtr, pos) & 255;
                     pos = pos + 1;
                     kl = kl + ((long)(bx & 127) << shift);
                     if (bx < 128) { break; }
@@ -435,14 +431,14 @@ public class SegmentFile {
             int valLen = 0;
             if (rop == 1) {
                 if (pos >= lim) { b.rpos = pos; return 0; }
-                int vb0 = sp[pos] & 255;
+                int vb0 = NativeMemory.At<byte>(bufPtr, pos) & 255;
                 pos = pos + 1;
                 if (vb0 >= 128) {
                     long vl = (long)(vb0 & 127);
                     int shift = 7;
                     while (true) {
                         if (pos >= lim || shift > 63) { b.rpos = pos; return 0; }
-                        int bx = sp[pos] & 255;
+                        int bx = NativeMemory.At<byte>(bufPtr, pos) & 255;
                         pos = pos + 1;
                         vl = vl + ((long)(bx & 127) << shift);
                         if (bx < 128) { break; }
@@ -460,12 +456,13 @@ public class SegmentFile {
             int minLen = keyLen < kLen ? keyLen : kLen;
             int cmp = 0;
             if (minLen > 0) {
-                int r0 = sp[keyOff] & 255;
+                int r0 = NativeMemory.At<byte>(bufPtr, keyOff) & 255;
                 if (r0 != keyFirst) {
                     cmp = r0 - keyFirst;
                 } else if (minLen > 1) {
+                    nint recKeyPtr = bufPtr + (nint)keyOff;
                     for (int j = 1; j < minLen; j = j + 1) {
-                        int diff = (sp[keyOff + j] & 255) - (key[j] & 255);
+                        int diff = (NativeMemory.At<byte>(recKeyPtr, j) & 255) - (NativeMemory.At<byte>(keyPtr, j) & 255);
                         if (diff != 0) { cmp = diff; break; }
                     }
                 }
@@ -495,15 +492,15 @@ public class SegmentFile {
         int lim = b.length;
         int pos = 0;
         if (lim <= 0) { return 0; }
-        Span<byte> sp = new Span<byte>(bufPtr, lim);
         int kLen = key.Length;
-        int keyFirst = kLen > 0 ? (key[0] & 255) : -1;
+        nint keyPtr = (nint)key;
+        int keyFirst = kLen > 0 ? (NativeMemory.At<byte>(keyPtr, 0) & 255) : -1;
         while (pos < lim) {
-            int rop = sp[pos] & 255;
+            int rop = NativeMemory.At<byte>(bufPtr, pos) & 255;
             pos = pos + 1;
             if (rop != 1 && rop != 2) { return 0; }
             if (pos >= lim) { return 0; }
-            int b0 = sp[pos] & 255;
+            int b0 = NativeMemory.At<byte>(bufPtr, pos) & 255;
             pos = pos + 1;
             int keyLen = b0;
             if (b0 >= 128) {
@@ -511,7 +508,7 @@ public class SegmentFile {
                 int shift = 7;
                 while (true) {
                     if (pos >= lim || shift > 63) { return 0; }
-                    int bx = sp[pos] & 255;
+                    int bx = NativeMemory.At<byte>(bufPtr, pos) & 255;
                     pos = pos + 1;
                     kl = kl + ((long)(bx & 127) << shift);
                     if (bx < 128) { break; }
@@ -528,14 +525,14 @@ public class SegmentFile {
             int valLen = 0;
             if (rop == 1) {
                 if (pos >= lim) { return 0; }
-                int vb0 = sp[pos] & 255;
+                int vb0 = NativeMemory.At<byte>(bufPtr, pos) & 255;
                 pos = pos + 1;
                 if (vb0 >= 128) {
                     long vl = (long)(vb0 & 127);
                     int shift = 7;
                     while (true) {
                         if (pos >= lim || shift > 63) { return 0; }
-                        int bx = sp[pos] & 255;
+                        int bx = NativeMemory.At<byte>(bufPtr, pos) & 255;
                         pos = pos + 1;
                         vl = vl + ((long)(bx & 127) << shift);
                         if (bx < 128) { break; }
@@ -553,12 +550,13 @@ public class SegmentFile {
             int minLen = keyLen < kLen ? keyLen : kLen;
             int cmp = 0;
             if (minLen > 0) {
-                int r0 = sp[keyOff] & 255;
+                int r0 = NativeMemory.At<byte>(bufPtr, keyOff) & 255;
                 if (r0 != keyFirst) {
                     cmp = r0 - keyFirst;
                 } else if (minLen > 1) {
+                    nint recKeyPtr = bufPtr + (nint)keyOff;
                     for (int j = 1; j < minLen; j = j + 1) {
-                        int diff = (sp[keyOff + j] & 255) - (key[j] & 255);
+                        int diff = (NativeMemory.At<byte>(recKeyPtr, j) & 255) - (NativeMemory.At<byte>(keyPtr, j) & 255);
                         if (diff != 0) { cmp = diff; break; }
                     }
                 }

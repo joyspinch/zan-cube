@@ -42,6 +42,9 @@ public class VectorIndex {
     private VectorHeap addOrderHeap;
     private VectorHeap addLinkHeap;
     private int[] addRejected;
+    // 读路径可复用搜索工作区池（多线程安全，消除每查询 O(N) visited[] 与 6 个堆数组分配）。
+    private object searchPoolLock;
+    private List<VectorSearchScratch> searchPool;
     // 二进制快照导入期间的待挂边暂存：pendingEdges 按
     // 「数量, 槽位…」逐层打包，pendingEdgeBase 记每个槽位的起始
     // 下标。边可指向任意槽位（含后位），故全部记录就位后由
@@ -87,6 +90,8 @@ public class VectorIndex {
         this.randomState = seedValue + 1;
         this.lastDistanceCount = new AtomicInt(0);
         this.scratch = new float[4];
+        this.searchPoolLock = new object();
+        this.searchPool = new List<VectorSearchScratch>();
     }
 
     public VectorIndexOptions Options() { return this.options.Clone(); }
@@ -109,17 +114,19 @@ public class VectorIndex {
     }
 
     public double ValidateCoordinates(float[] vector, int offset) {
-        double norm = 0;
-        for (int i = 0; i < this.options.dimensions; i = i + 1) {
-            double value = (double)vector[offset + i];
-            if (value != value || value - value != 0) { throw new ArgumentException("Vector coordinates must be finite"); }
+        int dims = this.options.dimensions;
+        nint ptr = (nint)vector + (nint)(offset * 4);
+        double norm = 0.0;
+        for (int i = 0; i < dims; i = i + 1) {
+            double value = (double)NativeMemory.At<float>(ptr, i);
+            if (value != value || value - value != 0.0) { throw new ArgumentException("Vector coordinates must be finite"); }
             norm = norm + value * value;
         }
         if (this.options.metric == 0) {
-            if (norm <= 0) { throw new ArgumentException("Cosine vector norm must be positive"); }
+            if (norm <= 0.0) { throw new ArgumentException("Cosine vector norm must be positive"); }
             return 1.0 / Math.Sqrt(norm);
         }
-        return 0;
+        return 0.0;
     }
 
     public double ValidateVector(float[] vector) {
@@ -274,25 +281,19 @@ public class VectorIndex {
             double s2 = 0.0;
             double s3 = 0.0;
             for (int i = 0; i < limit4; i = i + 4) {
-                Span<byte> c4 = new Span<byte>(cBase + (nint)i, 4);
-                Span<float> q4 = new Span<float>(qBase + (nint)(i * 4), 4);
-                double d0 = (double)q4[0] - ((double)(c4[0] & 255) * scale + shift);
-                double d1 = (double)q4[1] - ((double)(c4[1] & 255) * scale + shift);
-                double d2 = (double)q4[2] - ((double)(c4[2] & 255) * scale + shift);
-                double d3 = (double)q4[3] - ((double)(c4[3] & 255) * scale + shift);
+                double d0 = (double)NativeMemory.At<float>(qBase, i) - ((double)(NativeMemory.At<byte>(cBase, i) & 255) * scale + shift);
+                double d1 = (double)NativeMemory.At<float>(qBase, i + 1) - ((double)(NativeMemory.At<byte>(cBase, i + 1) & 255) * scale + shift);
+                double d2 = (double)NativeMemory.At<float>(qBase, i + 2) - ((double)(NativeMemory.At<byte>(cBase, i + 2) & 255) * scale + shift);
+                double d3 = (double)NativeMemory.At<float>(qBase, i + 3) - ((double)(NativeMemory.At<byte>(cBase, i + 3) & 255) * scale + shift);
                 s0 = s0 + d0 * d0;
                 s1 = s1 + d1 * d1;
                 s2 = s2 + d2 * d2;
                 s3 = s3 + d3 * d3;
             }
             double sum = (s0 + s1) + (s2 + s3);
-            if (limit4 < dims) {
-                Span<byte> codes = new Span<byte>(cBase, dims);
-                Span<float> q = new Span<float>(qBase, dims);
-                for (int i = limit4; i < dims; i = i + 1) {
-                    double delta = (double)q[i] - ((double)(codes[i] & 255) * scale + shift);
-                    sum = sum + delta * delta;
-                }
+            for (int i = limit4; i < dims; i = i + 1) {
+                double delta = (double)NativeMemory.At<float>(qBase, i) - ((double)(NativeMemory.At<byte>(cBase, i) & 255) * scale + shift);
+                sum = sum + delta * delta;
             }
             return sum;
         }
@@ -301,20 +302,14 @@ public class VectorIndex {
         double a2 = 0.0;
         double a3 = 0.0;
         for (int i = 0; i < limit4; i = i + 4) {
-            Span<byte> c4 = new Span<byte>(cBase + (nint)i, 4);
-            Span<float> q4 = new Span<float>(qBase + (nint)(i * 4), 4);
-            a0 = a0 + (double)q4[0] * (double)(c4[0] & 255);
-            a1 = a1 + (double)q4[1] * (double)(c4[1] & 255);
-            a2 = a2 + (double)q4[2] * (double)(c4[2] & 255);
-            a3 = a3 + (double)q4[3] * (double)(c4[3] & 255);
+            a0 = a0 + (double)NativeMemory.At<float>(qBase, i) * (double)(NativeMemory.At<byte>(cBase, i) & 255);
+            a1 = a1 + (double)NativeMemory.At<float>(qBase, i + 1) * (double)(NativeMemory.At<byte>(cBase, i + 1) & 255);
+            a2 = a2 + (double)NativeMemory.At<float>(qBase, i + 2) * (double)(NativeMemory.At<byte>(cBase, i + 2) & 255);
+            a3 = a3 + (double)NativeMemory.At<float>(qBase, i + 3) * (double)(NativeMemory.At<byte>(cBase, i + 3) & 255);
         }
         double dotSum = (a0 + a1) + (a2 + a3);
-        if (limit4 < dims) {
-            Span<byte> codes = new Span<byte>(cBase, dims);
-            Span<float> q = new Span<float>(qBase, dims);
-            for (int i = limit4; i < dims; i = i + 1) {
-                dotSum = dotSum + (double)q[i] * (double)(codes[i] & 255);
-            }
+        for (int i = limit4; i < dims; i = i + 1) {
+            dotSum = dotSum + (double)NativeMemory.At<float>(qBase, i) * (double)(NativeMemory.At<byte>(cBase, i) & 255);
         }
         double approx = dotSum * scale + shift * work.sumQuery;
         double distance = 1.0 - approx * work.inverseNorm * this.nodeInvNorms[slot];
@@ -349,26 +344,19 @@ public class VectorIndex {
             double s2 = 0.0;
             double s3 = 0.0;
             for (int i = 0; i < limit4; i = i + 4) {
-                nint off = (nint)(i * 4);
-                Span<float> q4 = new Span<float>(qBase + off, 4);
-                Span<float> v4 = new Span<float>(vBase + off, 4);
-                double d0 = (double)q4[0] - (double)v4[0];
-                double d1 = (double)q4[1] - (double)v4[1];
-                double d2 = (double)q4[2] - (double)v4[2];
-                double d3 = (double)q4[3] - (double)v4[3];
+                double d0 = (double)NativeMemory.At<float>(qBase, i) - (double)NativeMemory.At<float>(vBase, i);
+                double d1 = (double)NativeMemory.At<float>(qBase, i + 1) - (double)NativeMemory.At<float>(vBase, i + 1);
+                double d2 = (double)NativeMemory.At<float>(qBase, i + 2) - (double)NativeMemory.At<float>(vBase, i + 2);
+                double d3 = (double)NativeMemory.At<float>(qBase, i + 3) - (double)NativeMemory.At<float>(vBase, i + 3);
                 s0 = s0 + d0 * d0;
                 s1 = s1 + d1 * d1;
                 s2 = s2 + d2 * d2;
                 s3 = s3 + d3 * d3;
             }
             double sum = (s0 + s1) + (s2 + s3);
-            if (limit4 < dims) {
-                Span<float> q = new Span<float>(qBase, dims);
-                Span<float> v = new Span<float>(vBase, dims);
-                for (int i = limit4; i < dims; i = i + 1) {
-                    double delta = (double)q[i] - (double)v[i];
-                    sum = sum + delta * delta;
-                }
+            for (int i = limit4; i < dims; i = i + 1) {
+                double delta = (double)NativeMemory.At<float>(qBase, i) - (double)NativeMemory.At<float>(vBase, i);
+                sum = sum + delta * delta;
             }
             return sum;
         }
@@ -377,21 +365,14 @@ public class VectorIndex {
         double a2 = 0.0;
         double a3 = 0.0;
         for (int i = 0; i < limit4; i = i + 4) {
-            nint off = (nint)(i * 4);
-            Span<float> q4 = new Span<float>(qBase + off, 4);
-            Span<float> v4 = new Span<float>(vBase + off, 4);
-            a0 = a0 + (double)q4[0] * (double)v4[0];
-            a1 = a1 + (double)q4[1] * (double)v4[1];
-            a2 = a2 + (double)q4[2] * (double)v4[2];
-            a3 = a3 + (double)q4[3] * (double)v4[3];
+            a0 = a0 + (double)NativeMemory.At<float>(qBase, i) * (double)NativeMemory.At<float>(vBase, i);
+            a1 = a1 + (double)NativeMemory.At<float>(qBase, i + 1) * (double)NativeMemory.At<float>(vBase, i + 1);
+            a2 = a2 + (double)NativeMemory.At<float>(qBase, i + 2) * (double)NativeMemory.At<float>(vBase, i + 2);
+            a3 = a3 + (double)NativeMemory.At<float>(qBase, i + 3) * (double)NativeMemory.At<float>(vBase, i + 3);
         }
         double dot = (a0 + a1) + (a2 + a3);
-        if (limit4 < dims) {
-            Span<float> q = new Span<float>(qBase, dims);
-            Span<float> v = new Span<float>(vBase, dims);
-            for (int i = limit4; i < dims; i = i + 1) {
-                dot = dot + (double)q[i] * (double)v[i];
-            }
+        for (int i = limit4; i < dims; i = i + 1) {
+            dot = dot + (double)NativeMemory.At<float>(qBase, i) * (double)NativeMemory.At<float>(vBase, i);
         }
         double distance = 1.0 - dot * work.inverseNorm * this.nodeInvNorms[slot];
         if (distance < 0) { return 0; }
@@ -415,26 +396,19 @@ public class VectorIndex {
             double s2 = 0.0;
             double s3 = 0.0;
             for (int i = 0; i < limit4; i = i + 4) {
-                nint off = (nint)(i * 4);
-                Span<float> va4 = new Span<float>(aBase + off, 4);
-                Span<float> vb4 = new Span<float>(bBase + off, 4);
-                double d0 = (double)va4[0] - (double)vb4[0];
-                double d1 = (double)va4[1] - (double)vb4[1];
-                double d2 = (double)va4[2] - (double)vb4[2];
-                double d3 = (double)va4[3] - (double)vb4[3];
+                double d0 = (double)NativeMemory.At<float>(aBase, i) - (double)NativeMemory.At<float>(bBase, i);
+                double d1 = (double)NativeMemory.At<float>(aBase, i + 1) - (double)NativeMemory.At<float>(bBase, i + 1);
+                double d2 = (double)NativeMemory.At<float>(aBase, i + 2) - (double)NativeMemory.At<float>(bBase, i + 2);
+                double d3 = (double)NativeMemory.At<float>(aBase, i + 3) - (double)NativeMemory.At<float>(bBase, i + 3);
                 s0 = s0 + d0 * d0;
                 s1 = s1 + d1 * d1;
                 s2 = s2 + d2 * d2;
                 s3 = s3 + d3 * d3;
             }
             double sum = (s0 + s1) + (s2 + s3);
-            if (limit4 < dims) {
-                Span<float> va = new Span<float>(aBase, dims);
-                Span<float> vb = new Span<float>(bBase, dims);
-                for (int i = limit4; i < dims; i = i + 1) {
-                    double delta = (double)va[i] - (double)vb[i];
-                    sum = sum + delta * delta;
-                }
+            for (int i = limit4; i < dims; i = i + 1) {
+                double delta = (double)NativeMemory.At<float>(aBase, i) - (double)NativeMemory.At<float>(bBase, i);
+                sum = sum + delta * delta;
             }
             return sum;
         }
@@ -443,21 +417,14 @@ public class VectorIndex {
         double a2 = 0.0;
         double a3 = 0.0;
         for (int i = 0; i < limit4; i = i + 4) {
-            nint off = (nint)(i * 4);
-            Span<float> va4 = new Span<float>(aBase + off, 4);
-            Span<float> vb4 = new Span<float>(bBase + off, 4);
-            a0 = a0 + (double)va4[0] * (double)vb4[0];
-            a1 = a1 + (double)va4[1] * (double)vb4[1];
-            a2 = a2 + (double)va4[2] * (double)vb4[2];
-            a3 = a3 + (double)va4[3] * (double)vb4[3];
+            a0 = a0 + (double)NativeMemory.At<float>(aBase, i) * (double)NativeMemory.At<float>(bBase, i);
+            a1 = a1 + (double)NativeMemory.At<float>(aBase, i + 1) * (double)NativeMemory.At<float>(bBase, i + 1);
+            a2 = a2 + (double)NativeMemory.At<float>(aBase, i + 2) * (double)NativeMemory.At<float>(bBase, i + 2);
+            a3 = a3 + (double)NativeMemory.At<float>(aBase, i + 3) * (double)NativeMemory.At<float>(bBase, i + 3);
         }
         double dot = (a0 + a1) + (a2 + a3);
-        if (limit4 < dims) {
-            Span<float> va = new Span<float>(aBase, dims);
-            Span<float> vb = new Span<float>(bBase, dims);
-            for (int i = limit4; i < dims; i = i + 1) {
-                dot = dot + (double)va[i] * (double)vb[i];
-            }
+        for (int i = limit4; i < dims; i = i + 1) {
+            dot = dot + (double)NativeMemory.At<float>(aBase, i) * (double)NativeMemory.At<float>(bBase, i);
         }
         double distance = 1.0 - dot * this.nodeInvNorms[a] * this.nodeInvNorms[b];
         if (distance < 0) { return 0; }
@@ -466,7 +433,7 @@ public class VectorIndex {
     }
 
     // 码间反量化距离（图构建互距）。余弦模式走 4 路精确整型点积 + 预存码和；
-    // L2 模式 4 路展开；全程直接从扁平数组与定长 Span(4) 读取，零越界分支、零 ARC 原子开销。
+    // L2 模式 4 路展开；全程直接从扁平原生指针读取，零越界分支、零 ARC 原子开销。
     public double DistanceBetweenCode(int a, int b) {
         int dims = this.options.dimensions;
         int caIdx = this.chunkShift >= 0 ? (a >> this.chunkShift) : (a / this.chunkRows);
@@ -487,44 +454,32 @@ public class VectorIndex {
             double d2s = 0.0;
             double d3s = 0.0;
             for (int i = 0; i < limit4; i = i + 4) {
-                Span<byte> va4 = new Span<byte>(aBase + (nint)i, 4);
-                Span<byte> vb4 = new Span<byte>(bBase + (nint)i, 4);
-                double d0 = (double)(va4[0] & 255) * sA - (double)(vb4[0] & 255) * sB + offDiff;
-                double d1 = (double)(va4[1] & 255) * sA - (double)(vb4[1] & 255) * sB + offDiff;
-                double d2 = (double)(va4[2] & 255) * sA - (double)(vb4[2] & 255) * sB + offDiff;
-                double d3 = (double)(va4[3] & 255) * sA - (double)(vb4[3] & 255) * sB + offDiff;
+                double d0 = (double)(NativeMemory.At<byte>(aBase, i) & 255) * sA - (double)(NativeMemory.At<byte>(bBase, i) & 255) * sB + offDiff;
+                double d1 = (double)(NativeMemory.At<byte>(aBase, i + 1) & 255) * sA - (double)(NativeMemory.At<byte>(bBase, i + 1) & 255) * sB + offDiff;
+                double d2 = (double)(NativeMemory.At<byte>(aBase, i + 2) & 255) * sA - (double)(NativeMemory.At<byte>(bBase, i + 2) & 255) * sB + offDiff;
+                double d3 = (double)(NativeMemory.At<byte>(aBase, i + 3) & 255) * sA - (double)(NativeMemory.At<byte>(bBase, i + 3) & 255) * sB + offDiff;
                 d0s = d0s + d0 * d0;
                 d1s = d1s + d1 * d1;
                 d2s = d2s + d2 * d2;
                 d3s = d3s + d3 * d3;
             }
             double sum = (d0s + d1s) + (d2s + d3s);
-            if (limit4 < dims) {
-                Span<byte> va = new Span<byte>(aBase, dims);
-                Span<byte> vb = new Span<byte>(bBase, dims);
-                for (int i = limit4; i < dims; i = i + 1) {
-                    double delta = (double)(va[i] & 255) * sA - (double)(vb[i] & 255) * sB + offDiff;
-                    sum = sum + delta * delta;
-                }
+            for (int i = limit4; i < dims; i = i + 1) {
+                double delta = (double)(NativeMemory.At<byte>(aBase, i) & 255) * sA - (double)(NativeMemory.At<byte>(bBase, i) & 255) * sB + offDiff;
+                sum = sum + delta * delta;
             }
             return sum;
         }
         long sumAB = 0L;
         for (int i = 0; i < limit4; i = i + 4) {
-            Span<byte> va4 = new Span<byte>(aBase + (nint)i, 4);
-            Span<byte> vb4 = new Span<byte>(bBase + (nint)i, 4);
-            int p0 = (va4[0] & 255) * (vb4[0] & 255);
-            int p1 = (va4[1] & 255) * (vb4[1] & 255);
-            int p2 = (va4[2] & 255) * (vb4[2] & 255);
-            int p3 = (va4[3] & 255) * (vb4[3] & 255);
+            int p0 = (NativeMemory.At<byte>(aBase, i) & 255) * (NativeMemory.At<byte>(bBase, i) & 255);
+            int p1 = (NativeMemory.At<byte>(aBase, i + 1) & 255) * (NativeMemory.At<byte>(bBase, i + 1) & 255);
+            int p2 = (NativeMemory.At<byte>(aBase, i + 2) & 255) * (NativeMemory.At<byte>(bBase, i + 2) & 255);
+            int p3 = (NativeMemory.At<byte>(aBase, i + 3) & 255) * (NativeMemory.At<byte>(bBase, i + 3) & 255);
             sumAB = sumAB + (long)(p0 + p1 + p2 + p3);
         }
-        if (limit4 < dims) {
-            Span<byte> va = new Span<byte>(aBase, dims);
-            Span<byte> vb = new Span<byte>(bBase, dims);
-            for (int i = limit4; i < dims; i = i + 1) {
-                sumAB = sumAB + (long)((va[i] & 255) * (vb[i] & 255));
-            }
+        for (int i = limit4; i < dims; i = i + 1) {
+            sumAB = sumAB + (long)((NativeMemory.At<byte>(aBase, i) & 255) * (NativeMemory.At<byte>(bBase, i) & 255));
         }
         double approx = sA * sB * (double)sumAB
         + sA * oB * (double)this.nodeQuantCodeSums[b]
@@ -877,25 +832,85 @@ public class VectorIndex {
         return this.SearchFiltered(query, k, efSearch, null);
     }
 
+    private VectorSearchScratch RentSearchScratch(int nodeCount, int ef) {
+        VectorSearchScratch s = null;
+        lock (this.searchPoolLock) {
+            int n = this.searchPool.Count;
+            if (n > 0) {
+                s = this.searchPool[n - 1];
+                this.searchPool.RemoveAt(n - 1);
+            }
+        }
+        if (s == null) {
+            int cap = nodeCount < 64 ? 64 : nodeCount;
+            return new VectorSearchScratch(cap, ef + 1);
+        }
+        VectorWorkspace w = s.work;
+        if (w.visited.Length < nodeCount) {
+            long capL = w.visited.Length > 0 ? (long)w.visited.Length * 2L : 64L;
+            while (capL < (long)nodeCount) { capL = capL * 2L; }
+            if (capL > 2147483647L) { capL = (long)nodeCount; }
+            w.visited = new int[(int)capL];
+            w.epoch = 0;
+        } else if (w.epoch >= 2147483600) {
+            int[] v = w.visited;
+            for (int i = 0; i < v.Length; i = i + 1) { v[i] = 0; }
+            w.epoch = 0;
+        }
+        return s;
+    }
+
+    private void ReturnSearchScratch(VectorSearchScratch s) {
+        s.work.query = null;
+        s.candidates.count = 0;
+        s.nearest.count = 0;
+        lock (this.searchPoolLock) {
+            if (this.searchPool.Count < 16) {
+                this.searchPool.Add(s);
+            }
+        }
+    }
+
     public List<VectorHit> SearchFiltered(float[] query, int k, int efSearch, VectorFilter filter) {
         int limit = this.QueryLimit(k);
         if (efSearch < 0 || efSearch > 1000000) { throw new ArgumentException("Vector efSearch must be in [0,1000000]"); }
+        int nodeCount = this.nodes.Count;
         if (efSearch == 0) { efSearch = this.options.efSearch; }
         if (efSearch < limit) { efSearch = limit; }
-        if (efSearch > this.nodes.Count) { efSearch = this.nodes.Count; }
-        VectorWorkspace work = this.QueryWorkspace(query);
-        if (limit == 0 || this.entry < 0 || this.entry >= this.nodes.Count) {
+        if (efSearch > nodeCount) { efSearch = nodeCount; }
+        this.ValidateDimensions(query);
+        double inverseNorm = this.ValidateCoordinates(query, 0);
+        if (limit == 0 || this.entry < 0 || this.entry >= nodeCount) {
             this.lastDistanceCount.Store(0);
             return new List<VectorHit>();
         }
-        int current = this.entry;
-        for (int layer = this.maxLevel; layer > 0; layer = layer - 1) {
-            current = this.Greedy(work, current, layer);
+        VectorSearchScratch s = this.RentSearchScratch(nodeCount, efSearch);
+        try {
+            VectorWorkspace work = s.work;
+            work.query = query;
+            work.offset = 0;
+            work.inverseNorm = inverseNorm;
+            work.distanceCount = 0;
+            if (this.options.quantize) {
+                double sumQuery = 0.0;
+                int dims = this.options.dimensions;
+                nint qPtr = (nint)query;
+                for (int i = 0; i < dims; i = i + 1) { sumQuery = sumQuery + (double)NativeMemory.At<float>(qPtr, i); }
+                work.sumQuery = sumQuery;
+            } else {
+                work.sumQuery = 0.0;
+            }
+            int current = this.entry;
+            for (int layer = this.maxLevel; layer > 0; layer = layer - 1) {
+                current = this.Greedy(work, current, layer);
+            }
+            this.SearchLayerInto(work, current, 0, efSearch, true, filter, s.candidates, s.nearest);
+            List<VectorHit> hits = this.Hits(s.nearest, limit);
+            this.lastDistanceCount.Store(work.distanceCount);
+            return hits;
+        } finally {
+            this.ReturnSearchScratch(s);
         }
-        VectorHeap nearest = this.SearchLayer(work, current, 0, efSearch, true, filter);
-        List<VectorHit> hits = this.Hits(nearest, limit);
-        this.lastDistanceCount.Store(work.distanceCount);
-        return hits;
     }
 
     // 原向量精确距离（重打分内核）：查询 workspace + 原向量，
@@ -981,13 +996,27 @@ public class VectorIndex {
 
     public List<VectorHit> SearchExactFiltered(float[] query, int k, VectorFilter filter) {
         int limit = this.QueryLimit(k);
-        VectorWorkspace work = this.QueryWorkspace(query);
+        this.ValidateDimensions(query);
+        double inverseNorm = this.ValidateCoordinates(query, 0);
+        VectorWorkspace work = new VectorWorkspace(query, 0, inverseNorm, 0);
+        if (this.options.quantize) {
+            double sumQuery = 0.0;
+            int dims = this.options.dimensions;
+            nint qPtr = (nint)query;
+            for (int i = 0; i < dims; i = i + 1) { sumQuery = sumQuery + (double)NativeMemory.At<float>(qPtr, i); }
+            work.sumQuery = sumQuery;
+        }
         VectorHeap nearest = new VectorHeap(limit + 1, true);
         if (limit > 0) {
-            for (int slot = 0; slot < this.nodes.Count; slot = slot + 1) {
-                if (!this.Admit(slot, true, filter)) { continue; }
+            int nodeCount = this.nodes.Count;
+            nint activePtr = (nint)this.nodeActive;
+            nint idPtr = (nint)this.nodeIds;
+            for (int slot = 0; slot < nodeCount; slot = slot + 1) {
+                if (NativeMemory.At<byte>(activePtr, slot) == 0) { continue; }
+                int id = NativeMemory.At<int>(idPtr, slot);
+                if (filter != null && !filter(id)) { continue; }
                 double distance = this.DistanceTo(work, slot);
-                nearest.Push(slot, this.nodes[slot].id, distance);
+                nearest.Push(slot, id, distance);
                 if (nearest.count > limit) { nearest.Pop(); }
             }
         }
@@ -1298,7 +1327,9 @@ public class VectorIndex {
                     // 码全零、scale/offset 失效——零向量过不了余弦范数
                     // 校验，必须跳过校验（搜索不会把它当结果返回）。
                     if (this.importScratch == null) { this.importScratch = new float[this.options.dimensions]; }
-                    for (int vi = 0; vi < this.options.dimensions; vi = vi + 1) { this.importScratch[vi] = b.ReadF32(); }
+                    int rpos = b.ReadPos();
+                    NativeMemory.Copy((nint)this.importScratch, b.Raw() + (nint)rpos, bytes);
+                    b.SeekRead(rpos + bytes);
                     double scale = 0;
                     double shift = 0;
                     long codeSum = 0L;
@@ -1316,7 +1347,9 @@ public class VectorIndex {
                     this.EnsureSlotStorage(slot);
                     VectorChunk owner = this.chunks[slot / this.chunkRows];
                     int offset = (slot % this.chunkRows) * this.options.dimensions;
-                    for (int vi = 0; vi < this.options.dimensions; vi = vi + 1) { owner.values[offset + vi] = b.ReadF32(); }
+                    int rpos = b.ReadPos();
+                    NativeMemory.Copy((nint)owner.values + (nint)(offset * 4), b.Raw() + (nint)rpos, bytes);
+                    b.SeekRead(rpos + bytes);
                     double inverseNorm = this.ValidateCoordinates(owner.values, offset);
                     node = new VectorNode((int)id, level, this.options.m, inverseNorm);
                 }

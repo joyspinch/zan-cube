@@ -210,7 +210,7 @@ internal class DbCipher {
     private static byte[] Seal(string key, string aad, string data, int n) {
         byte[] iv = RandomBytes(12);
         byte[] tag = new byte[16];
-        byte[] encrypted = AesGcm.Encrypt(key, 32, iv, aad, aad.Length, data, n, tag);
+        byte[]? encrypted = AesGcm.Encrypt(key, 32, iv, aad, aad.Length, data, n, tag);
         if (encrypted == null) { throw new IOException("database encryption failed"); }
         byte[] result = new byte[n + 28];
         Buffer.BlockCopy(iv, 0, result, 0, 12);
@@ -221,7 +221,7 @@ internal class DbCipher {
 
     private static byte[] Unseal(string key, string aad, byte[] data, int pos, int n) {
         List<int> ok = new List<int>(); ok.Add(0);
-        byte[] plain = AesGcm.Decrypt(key, 32, data.ToStr(pos, 12), aad, aad.Length,
+        byte[]? plain = AesGcm.Decrypt(key, 32, data.ToStr(pos, 12), aad, aad.Length,
             data.ToStr(pos + 28, n), n, data.ToStr(pos + 12, 16), ok);
         if (plain == null || ok[0] != -1) { throw new IOException("database authentication failed"); }
         return plain;

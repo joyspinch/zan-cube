@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.IO;
+using System.Interop;
 using System.Threading;
 using System;
 
@@ -19,13 +20,13 @@ public class SegmentIndexEntry {
     public long offset;
     public string key;
     public long crc;
-    public int verified;
+    public AtomicInt verified;
 
     public SegmentIndexEntry(long offset, string key, long crc) {
         this.offset = offset;
         this.key = key != null ? key : "";
         this.crc = crc;
-        this.verified = 0;
+        this.verified = new AtomicInt(0);
     }
 }
 
@@ -45,9 +46,9 @@ public class SegCursor {
         if (a == 0 || b == null) { return -1; }
         int len = (int)n;
         if (len > b.Length) { len = b.Length; }
-        Span<byte> sp = new Span<byte>(a, len);
+        nint bPtr = (nint)b;
         for (int i = 0; i < len; i = i + 1) {
-            int diff = (sp[i] & 255) - (b[i] & 255);
+            int diff = (NativeMemory.At<byte>(a, i) & 255) - (NativeMemory.At<byte>(bPtr, i) & 255);
             if (diff != 0) { return diff; }
         }
         return 0;
@@ -256,8 +257,9 @@ public class SegmentBloom {
         long h1 = 2166136261L;
         long h2 = 5381L;
         int len = key.Length;
+        nint kPtr = (nint)key;
         for (int i = 0; i < len; i = i + 1) {
-            long b = (long)(key[i] & 255);
+            long b = (long)(NativeMemory.At<byte>(kPtr, i) & 255);
             h1 = ((h1 ^ b) * 16777619L) & 4294967295L;
             h2 = (((h2 << 5) + h2) ^ b) & 4294967295L;
         }
@@ -279,17 +281,21 @@ public class SegmentBloom {
         if (byteLenL > (long)SegmentBloom.MAX_BYTES) { byteLenL = (long)SegmentBloom.MAX_BYTES; }
         int byteLen = (int)byteLenL;
         byte[] bits = new byte[byteLen];
-        int totalBits = byteLen * 8;
+        nint bPtr = (nint)bits;
+        long totalBits = (long)(byteLen * 8);
         int k = SegmentBloom.HASH_COUNT;
-        for (int i = 0; i < hashes.Count; i = i + 1) {
+        int hCount = hashes.Count;
+        for (int i = 0; i < hCount; i = i + 1) {
             long packed = hashes[i];
             long h1 = (packed >> 32) & 4294967295L;
             long h2 = packed & 4294967295L;
+            long cur = h1;
             for (int p = 0; p < k; p = p + 1) {
-                long bitIdx = ((h1 + (long)p * h2) & 4294967295L) % (long)totalBits;
+                long bitIdx = (cur & 4294967295L) % totalBits;
                 int bi = (int)(bitIdx >> 3);
                 int mask = 1 << (int)(bitIdx & 7L);
-                bits[bi] = (byte)((bits[bi] & 255) | mask);
+                NativeMemory.At<byte>(bPtr, bi) = (byte)((NativeMemory.At<byte>(bPtr, bi) & 255) | mask);
+                cur = cur + h2;
             }
         }
         return new SegmentBloom(bits, k);
@@ -300,15 +306,18 @@ public class SegmentBloom {
         long packed = SegmentBloom.Hash64(key);
         long h1 = (packed >> 32) & 4294967295L;
         long h2 = packed & 4294967295L;
-        int totalBits = this.bitCount;
+        long totalBits = (long)this.bitCount;
         int k = this.hashCount;
+        nint bPtr = (nint)this.bits;
+        long cur = h1;
         for (int p = 0; p < k; p = p + 1) {
-            long bitIdx = ((h1 + (long)p * h2) & 4294967295L) % (long)totalBits;
+            long bitIdx = (cur & 4294967295L) % totalBits;
             int bi = (int)(bitIdx >> 3);
             int mask = 1 << (int)(bitIdx & 7L);
-            if (((this.bits[bi] & 255) & mask) == 0) {
+            if (((NativeMemory.At<byte>(bPtr, bi) & 255) & mask) == 0) {
                 return false;
             }
+            cur = cur + h2;
         }
         return true;
     }
@@ -343,8 +352,7 @@ public class SegmentBloom {
         if (expectedCrc != storedCrc) { return null; }
         byte[] bits = new byte[blen];
         if (blen > 0) {
-            Span<byte> sp = new Span<byte>(b.Raw() + (nint)5, blen);
-            for (int i = 0; i < blen; i = i + 1) { bits[i] = sp[i]; }
+            NativeMemory.Copy((nint)bits, b.Raw() + (nint)5, blen);
         }
         return new SegmentBloom(bits, k);
     }

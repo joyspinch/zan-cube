@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Interop;
 using System.Threading;
 using System;
 using Zan.Json;
@@ -302,8 +303,10 @@ public class VectorHeap {
         int[] ns = new int[capacity];
         int[] ni = new int[capacity];
         double[] nd = new double[capacity];
-        for (int i = 0; i < this.count; i = i + 1) {
-            ns[i] = this.slots[i]; ni[i] = this.ids[i]; nd[i] = this.distances[i];
+        if (this.count > 0) {
+            Array.Copy(this.slots, 0, ns, 0, this.count);
+            Array.Copy(this.ids, 0, ni, 0, this.count);
+            Array.Copy(this.distances, 0, nd, 0, this.count);
         }
         this.slots = ns; this.ids = ni; this.distances = nd;
     }
@@ -312,28 +315,37 @@ public class VectorHeap {
         if (this.count == this.slots.Length) { this.Grow(); }
         int pos = this.count;
         this.count = pos + 1;
+        nint sPtr = (nint)this.slots;
+        nint iPtr = (nint)this.ids;
+        nint dPtr = (nint)this.distances;
         if (this.maximum) {
             while (pos > 0) {
                 int parent = (pos - 1) >> 1;
-                double pd = this.distances[parent];
-                if (distance < pd || (distance == pd && (id < this.ids[parent] || (id == this.ids[parent] && slot <= this.slots[parent])))) { break; }
-                this.slots[pos] = this.slots[parent];
-                this.ids[pos] = this.ids[parent];
-                this.distances[pos] = pd;
+                double pd = NativeMemory.At<double>(dPtr, parent);
+                int pid = NativeMemory.At<int>(iPtr, parent);
+                int psl = NativeMemory.At<int>(sPtr, parent);
+                if (distance < pd || (distance == pd && (id < pid || (id == pid && slot <= psl)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = psl;
+                NativeMemory.At<int>(iPtr, pos) = pid;
+                NativeMemory.At<double>(dPtr, pos) = pd;
                 pos = parent;
             }
         } else {
             while (pos > 0) {
                 int parent = (pos - 1) >> 1;
-                double pd = this.distances[parent];
-                if (distance > pd || (distance == pd && (id > this.ids[parent] || (id == this.ids[parent] && slot >= this.slots[parent])))) { break; }
-                this.slots[pos] = this.slots[parent];
-                this.ids[pos] = this.ids[parent];
-                this.distances[pos] = pd;
+                double pd = NativeMemory.At<double>(dPtr, parent);
+                int pid = NativeMemory.At<int>(iPtr, parent);
+                int psl = NativeMemory.At<int>(sPtr, parent);
+                if (distance > pd || (distance == pd && (id > pid || (id == pid && slot >= psl)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = psl;
+                NativeMemory.At<int>(iPtr, pos) = pid;
+                NativeMemory.At<double>(dPtr, pos) = pd;
                 pos = parent;
             }
         }
-        this.slots[pos] = slot; this.ids[pos] = id; this.distances[pos] = distance;
+        NativeMemory.At<int>(sPtr, pos) = slot;
+        NativeMemory.At<int>(iPtr, pos) = id;
+        NativeMemory.At<double>(dPtr, pos) = distance;
     }
 
     public void Pop() {
@@ -341,27 +353,36 @@ public class VectorHeap {
         int n = this.count - 1;
         this.count = n;
         if (n == 0) { return; }
-        int slot = this.slots[n];
-        int id = this.ids[n];
-        double distance = this.distances[n];
+        nint sPtr = (nint)this.slots;
+        nint iPtr = (nint)this.ids;
+        nint dPtr = (nint)this.distances;
+        int slot = NativeMemory.At<int>(sPtr, n);
+        int id = NativeMemory.At<int>(iPtr, n);
+        double distance = NativeMemory.At<double>(dPtr, n);
         int pos = 0;
         if (this.maximum) {
             while (true) {
                 int child = (pos << 1) + 1;
                 if (child >= n) { break; }
                 int right = child + 1;
+                double cd = NativeMemory.At<double>(dPtr, child);
+                int cid = NativeMemory.At<int>(iPtr, child);
+                int csl = NativeMemory.At<int>(sPtr, child);
                 if (right < n) {
-                    double rd = this.distances[right];
-                    double cd = this.distances[child];
-                    if (rd > cd || (rd == cd && (this.ids[right] > this.ids[child] || (this.ids[right] == this.ids[child] && this.slots[right] > this.slots[child])))) {
+                    double rd = NativeMemory.At<double>(dPtr, right);
+                    int rid = NativeMemory.At<int>(iPtr, right);
+                    int rsl = NativeMemory.At<int>(sPtr, right);
+                    if (rd > cd || (rd == cd && (rid > cid || (rid == cid && rsl > csl)))) {
                         child = right;
+                        cd = rd;
+                        cid = rid;
+                        csl = rsl;
                     }
                 }
-                double cd2 = this.distances[child];
-                if (cd2 < distance || (cd2 == distance && (this.ids[child] < id || (this.ids[child] == id && this.slots[child] <= slot)))) { break; }
-                this.slots[pos] = this.slots[child];
-                this.ids[pos] = this.ids[child];
-                this.distances[pos] = cd2;
+                if (cd < distance || (cd == distance && (cid < id || (cid == id && csl <= slot)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = csl;
+                NativeMemory.At<int>(iPtr, pos) = cid;
+                NativeMemory.At<double>(dPtr, pos) = cd;
                 pos = child;
             }
         } else {
@@ -369,31 +390,60 @@ public class VectorHeap {
                 int child = (pos << 1) + 1;
                 if (child >= n) { break; }
                 int right = child + 1;
+                double cd = NativeMemory.At<double>(dPtr, child);
+                int cid = NativeMemory.At<int>(iPtr, child);
+                int csl = NativeMemory.At<int>(sPtr, child);
                 if (right < n) {
-                    double rd = this.distances[right];
-                    double cd = this.distances[child];
-                    if (rd < cd || (rd == cd && (this.ids[right] < this.ids[child] || (this.ids[right] == this.ids[child] && this.slots[right] < this.slots[child])))) {
+                    double rd = NativeMemory.At<double>(dPtr, right);
+                    int rid = NativeMemory.At<int>(iPtr, right);
+                    int rsl = NativeMemory.At<int>(sPtr, right);
+                    if (rd < cd || (rd == cd && (rid < cid || (rid == cid && rsl < csl)))) {
                         child = right;
+                        cd = rd;
+                        cid = rid;
+                        csl = rsl;
                     }
                 }
-                double cd2 = this.distances[child];
-                if (cd2 > distance || (cd2 == distance && (this.ids[child] > id || (this.ids[child] == id && this.slots[child] >= slot)))) { break; }
-                this.slots[pos] = this.slots[child];
-                this.ids[pos] = this.ids[child];
-                this.distances[pos] = cd2;
+                if (cd > distance || (cd == distance && (cid > id || (cid == id && csl >= slot)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = csl;
+                NativeMemory.At<int>(iPtr, pos) = cid;
+                NativeMemory.At<double>(dPtr, pos) = cd;
                 pos = child;
             }
         }
-        this.slots[pos] = slot; this.ids[pos] = id; this.distances[pos] = distance;
+        NativeMemory.At<int>(sPtr, pos) = slot;
+        NativeMemory.At<int>(iPtr, pos) = id;
+        NativeMemory.At<double>(dPtr, pos) = distance;
     }
 
     public int NearestSlot() {
         if (this.count <= 0) { return -1; }
-        int best = 0;
+        nint sPtr = (nint)this.slots;
+        nint iPtr = (nint)this.ids;
+        nint dPtr = (nint)this.distances;
+        double bd = NativeMemory.At<double>(dPtr, 0);
+        int bi = NativeMemory.At<int>(iPtr, 0);
+        int bs = NativeMemory.At<int>(sPtr, 0);
         for (int i = 1; i < this.count; i = i + 1) {
-            if (VectorHeap.Before(this.distances[i], this.ids[i], this.slots[i],
-                    this.distances[best], this.ids[best], this.slots[best])) { best = i; }
+            double ad = NativeMemory.At<double>(dPtr, i);
+            if (ad < bd || (ad == bd && (NativeMemory.At<int>(iPtr, i) < bi || (NativeMemory.At<int>(iPtr, i) == bi && NativeMemory.At<int>(sPtr, i) < bs)))) {
+                bd = ad;
+                bi = NativeMemory.At<int>(iPtr, i);
+                bs = NativeMemory.At<int>(sPtr, i);
+            }
         }
-        return this.slots[best];
+        return bs;
+    }
+}
+
+internal class VectorSearchScratch {
+    internal VectorWorkspace work;
+    internal VectorHeap candidates;
+    internal VectorHeap nearest;
+
+    internal VectorSearchScratch(int nodeCap, int efCap) {
+        this.work = new VectorWorkspace(null, 0, 0.0, nodeCap);
+        this.candidates = new VectorHeap(efCap, false);
+        this.nearest = new VectorHeap(efCap, true);
     }
 }

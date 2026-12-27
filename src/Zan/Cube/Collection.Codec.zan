@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Interop;
 using Zan.Json;
 using System.Text;
 using System.Threading;
@@ -57,6 +58,14 @@ public partial class Collection {
             return;
         }
         if (v.IsNumber()) {
+            if (v.numIsInt) {
+                long iv = v.numI;
+                if (iv == 0L) { b.WriteU8(9); }
+                else if (iv > 0L && iv <= 999999999999999999L) { b.WriteU8(3); b.WriteVarInt(iv); }
+                else if (iv < 0L && iv >= -999999999999999999L) { b.WriteU8(8); b.WriteVarInt(0L - iv); }
+                else { b.WriteU8(4); b.WriteString(Convert.ToString(iv)); }
+                return;
+            }
             string raw = v.AsString("");
             if (Collection.IsIntStr(raw)) {
                 long iv = Collection.ParseI64(raw);
@@ -125,13 +134,19 @@ public partial class Collection {
         // （文本判定输入同为 Convert.ToString(d)）。
         double[] arr = v.numArr;
         if (arr != null) {
+            int alen = arr.Length;
+            nint aPtr = (nint)arr;
             bool dec = false;
-            for (int i = 0; i < arr.Length; i = i + 1) {
-                double d = arr[i];
-                if (!Collection.IsIntStr(Convert.ToString(d))) { dec = true; }
-                if (d != d || d - d != 0) { return false; }
+            for (int i = 0; i < alen; i = i + 1) {
+                double d = NativeMemory.At<double>(aPtr, i);
+                if (d != d || d - d != 0.0) { return false; }
                 float f = (float)d;
                 if ((double)f != d) { return false; }
+                if (!dec) {
+                    if (d < -999999999999999999.0 || d > 999999999999999999.0 || (double)(long)d != d) {
+                        dec = true;
+                    }
+                }
             }
             return dec;
         }
@@ -185,20 +200,39 @@ public partial class Collection {
         try {
             b.WriteU8(66);  // 'B'
             int cnt = doc.Count();
-            bool[] keep = new bool[cnt];
-            int n = 0;
-            for (int i = 0; i < cnt; i = i + 1) {
-                string k0 = doc.KeyAt(i);
-                if (k0 != "_id" && !Collection.HasLaterKey(doc, k0, i)) {
-                    keep[i] = true;
-                    n = n + 1;
+            if (cnt <= 64) {
+                ulong keepMask = 0UL;
+                int n = 0;
+                for (int i = 0; i < cnt; i = i + 1) {
+                    string k0 = doc.KeyAt(i);
+                    if (k0 != "_id" && !Collection.HasLaterKey(doc, k0, i)) {
+                        keepMask = keepMask | (1UL << i);
+                        n = n + 1;
+                    }
                 }
-            }
-            b.WriteVarInt(n);
-            for (int i = 0; i < cnt; i = i + 1) {
-                if (keep[i]) {
-                    b.WriteVarInt(KeyId(doc.KeyAt(i)));
-                    WriteVal(b, doc.ValAt(i));
+                b.WriteVarInt(n);
+                for (int i = 0; i < cnt; i = i + 1) {
+                    if ((keepMask & (1UL << i)) != 0UL) {
+                        b.WriteVarInt(KeyId(doc.KeyAt(i)));
+                        WriteVal(b, doc.ValAt(i));
+                    }
+                }
+            } else {
+                bool[] keep = new bool[cnt];
+                int n = 0;
+                for (int i = 0; i < cnt; i = i + 1) {
+                    string k0 = doc.KeyAt(i);
+                    if (k0 != "_id" && !Collection.HasLaterKey(doc, k0, i)) {
+                        keep[i] = true;
+                        n = n + 1;
+                    }
+                }
+                b.WriteVarInt(n);
+                for (int i = 0; i < cnt; i = i + 1) {
+                    if (keep[i]) {
+                        b.WriteVarInt(KeyId(doc.KeyAt(i)));
+                        WriteVal(b, doc.ValAt(i));
+                    }
                 }
             }
             PersistKeyDict();
@@ -271,17 +305,24 @@ public partial class Collection {
         return 0;
     }
 
-    // 与 ByteBuffer.WriteVarInt 同格式的变长整数读取（显式位置传递，带边界与移位上限防护）。
+    // 与 ByteBuffer.WriteVarInt 同格式的变长整数读取（显式位置传递，1 字节快路径 + 零越界分支）。
     public static long RecVarInt(string s, int p, out int np) {
         if (s == null || p < 0 || p >= s.Length) {
             np = s != null ? s.Length : 0;
             return 0;
         }
-        long v = 0;
-        int shift = 0;
+        nint sPtr = (nint)s;
+        int b0 = NativeMemory.At<byte>(sPtr, p) & 255;
+        p = p + 1;
+        if (b0 < 128) {
+            np = p;
+            return (long)b0;
+        }
+        long v = (long)(b0 & 127);
+        int shift = 7;
         int slen = s.Length;
         while (p < slen) {
-            int by = s[p] & 255;
+            int by = NativeMemory.At<byte>(sPtr, p) & 255;
             p = p + 1;
             if (shift <= 63) {
                 v = v + ((long)(by & 127) << shift);
@@ -311,25 +352,25 @@ public partial class Collection {
             return JsonValue.NewNull();
         }
         int slen = s.Length;
-        int tag = s[p] & 255;
+        int tag = NativeMemory.At<byte>((nint)s, p) & 255;
         p = p + 1;
         if (tag == 0) { np = p; return JsonValue.NewNull(); }
         if (tag == 1) { np = p; return JsonValue.NewBool(false); }
         if (tag == 2) { np = p; return JsonValue.NewBool(true); }
         if (tag == 3) {
             long v = Collection.RecVarInt(s, p, out np);
-            return JsonValue.NewNum(Convert.ToString(v));
+            return JsonValue.NewInt(v);
         }
         if (tag == 8) {
             long v = Collection.RecVarInt(s, p, out np);
-            return JsonValue.NewNum(Convert.ToString(0 - v));
+            return JsonValue.NewInt(0L - v);
         }
-        if (tag == 9) { np = p; return JsonValue.NewNum("0"); }
+        if (tag == 9) { np = p; return JsonValue.NewInt(0L); }
         if (tag == 4 || tag == 5) {
             long n = Collection.RecVarInt(s, p, out p);
             if (n < 0L || n > (long)(slen - p)) {
                 np = slen;
-                return tag == 4 ? JsonValue.NewNum("0") : JsonValue.NewStr("");
+                return tag == 4 ? JsonValue.NewInt(0L) : JsonValue.NewStr("");
             }
             string t = s.Substring(p, (int)n);
             np = p + (int)n;
@@ -339,22 +380,20 @@ public partial class Collection {
         if (tag == 10) { np = p; return JsonValue.NewStr(""); }
         if (tag == 11) {
             // 刀7 float32 数组直编码：dims + dims×4 字节小端。
-            // 刀11：直还数值形态，免逐元素装箱。
+            // 刀11：直还数值形态，免逐元素装箱；原生非对齐直读 float32。
             long c = Collection.RecVarInt(s, p, out p);
             if (c < 0L || c > (long)(slen - p) / 4L) {
                 np = slen;
                 return JsonValue.NewDoubleArray(new double[0]);
             }
-            double[] arr = new double[(int)c];
-            for (int i = 0; i < (int)c; i = i + 1) {
-                int bits = (s[p] & 255)
-                + ((s[p + 1] & 255) << 8)
-                + ((s[p + 2] & 255) << 16)
-                + ((s[p + 3] & 255) << 24);
-                arr[i] = (double)BitConverter.Int32BitsToSingle(bits);
-                p = p + 4;
+            int cnt = (int)c;
+            double[] arr = new double[cnt];
+            nint src = (nint)s + (nint)p;
+            nint dst = (nint)arr;
+            for (int i = 0; i < cnt; i = i + 1) {
+                NativeMemory.At<double>(dst, i) = (double)NativeMemory.ReadUnaligned<float>(src + (nint)(i * 4));
             }
-            np = p;
+            np = p + cnt * 4;
             return JsonValue.NewDoubleArray(arr);
         }
         if (tag == 6) {
