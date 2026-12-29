@@ -1,21 +1,37 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Interop;
 using System.Threading;
 
 namespace Zan.Cube;
 
-// RecordTable 高并发条带读写锁、只读页缓存与零分配直读通道：
-// 1. 32 路条带读写锁（readStripes）彻底消除 8+ 核并发点查在单一 RwLock 上的 Cache Line 乒乓；
-// 2. 64 分片 4 KiB 页缓存 + 单锁零分配切片拷贝（TryCopySlice / TryReadRowInt64），消除 ioMtx 串行化与逐行 pread；
-// 3. 提供 ReadRowInto / TryReadInt32 / TryReadInt64 / TryReadFloat64 / ScanZeroAlloc 零堆分配 API。
+// RecordTable 高并发条带读写锁、扁平热表直读缓冲与无锁 Seqlock 零分配直读通道：
+// 1. 零锁零 ARC Seqlock 热表直读通道（directSeq + 原始值类型 directPtr/directRowBytes/directHitsPtr）：
+//    8+ 核并发点查零互斥锁、零原子写、零 ARC 引用计数乒乓、零堆分配；
+// 2. 64 路按线程 ID 哈希的条带读写锁（readStripes）保护慢路径与写入串行化；
+// 3. 热表扁平直读缓冲（directBuf，默认上限 16 MiB）扩容时旧缓冲延迟至 Close 释放，彻底杜绝无锁读者悬垂指针；
+// 4. 超出热表上限时无缝降级至 64 分片 4 KiB BlockCache（单锁零分配切片拷贝 + 无 ioMtx 并发 pread）；
+// 5. 提供 ReadRowInto / TryReadInt32 / TryReadInt64 / TryReadFloat64 / ScanZeroAlloc 零堆分配 API。
 public partial class RecordTable {
     public static const int ROW_PAGE_SIZE = 4096;
     public static const long DEFAULT_ROW_CACHE_CAP = 16777216L; // 16 MiB
-    public static const int READ_STRIPE_COUNT = 32;
+    public static const int READ_STRIPE_COUNT = 64;
 
     internal BlockCache rowCache;
     internal RwLock[] readStripes;
+    internal ByteBuffer directBuf;
+    internal List<ByteBuffer> retiredDirectBufs;
+    internal ByteBuffer directHitsBuf;
+    internal nint directHitsPtr;
+    internal int directSeq;
+    internal nint directPtr;
+    internal int directRows;
+    internal int directCapRows;
+    internal int directRowBytes;
+    internal bool directHasTombstones;
+    internal bool directTableOpen;
+    internal long directCapBytes;
 
     internal void InitRowCacheLocked() {
         if (this.rowCache == null) {
@@ -27,20 +43,65 @@ public partial class RecordTable {
                 this.readStripes[i] = new RwLock();
             }
         }
+        if (this.retiredDirectBufs == null) {
+            this.retiredDirectBufs = new List<ByteBuffer>();
+        }
+        if (this.directHitsBuf == null) {
+            // 64 条带 × 128 字节（适配 Apple Silicon 128B Cache Line，杜绝伪共享）
+            int hitsBytes = RecordTable.READ_STRIPE_COUNT * 128;
+            this.directHitsBuf = ByteBuffer.Alloc(hitsBytes);
+            this.directHitsPtr = this.directHitsBuf.Raw();
+            Span<long> hsp = new Span<long>(this.directHitsPtr, RecordTable.READ_STRIPE_COUNT * 16);
+            for (int i = 0; i < RecordTable.READ_STRIPE_COUNT * 16; i = i + 1) {
+                hsp[i] = 0L;
+            }
+        }
+        this.directBuf = null;
+        this.directSeq = 0;
+        this.directPtr = (nint)0;
+        this.directRows = 0;
+        this.directCapRows = 0;
+        this.directRowBytes = this.schema != null ? this.schema.rowBytes : 0;
+        this.directHasTombstones = this.tombstones != null && this.tombstones.Count > 0;
+        this.directTableOpen = this.file != null && this.file.IsOpen();
+        this.directCapBytes = RecordTable.DEFAULT_ROW_CACHE_CAP;
     }
 
-    internal void EnterTableRead(int hint) {
-        int idx = (hint ^ (hint >> 5)) & 31;
+    internal void SyncDirectMetaLocked() {
+        this.directTableOpen = this.file != null && this.file.IsOpen();
+        this.directRowBytes = this.schema != null ? this.schema.rowBytes : 0;
+        this.directHasTombstones = this.tombstones != null && this.tombstones.Count > 0;
+        this.directPtr = this.directBuf != null ? this.directBuf.Raw() : (nint)0;
+    }
+
+    internal static int CurrentReadStripe() {
+        long tid = Thread.CurrentId();
+        return (int)(((tid * 2654435761L) >> 16) & 63L);
+    }
+
+    internal void RecordDirectHit(int stripe) {
+        nint hptr = this.directHitsPtr;
+        if (hptr != (nint)0) {
+            Span<long> hsp = new Span<long>(hptr, RecordTable.READ_STRIPE_COUNT * 16);
+            int idx = stripe << 4;
+            hsp[idx] = hsp[idx] + 1L;
+        }
+    }
+
+    internal void EnterTableRead(int _hint) {
+        int idx = RecordTable.CurrentReadStripe();
         this.readStripes[idx].EnterRead();
     }
 
-    internal void ExitTableRead(int hint) {
-        int idx = (hint ^ (hint >> 5)) & 31;
+    internal void ExitTableRead(int _hint) {
+        int idx = RecordTable.CurrentReadStripe();
         this.readStripes[idx].ExitRead();
     }
 
     internal void EnterTableWrite() {
         this.tlock.EnterWrite();
+        Atomic.Store(ref this.directSeq, this.directSeq + 1, MemoryOrder.Release);
+        Atomic.Fence(MemoryOrder.SeqCst);
         RwLock[] stripes = this.readStripes;
         if (stripes != null) {
             for (int i = 0; i < RecordTable.READ_STRIPE_COUNT; i = i + 1) {
@@ -50,12 +111,15 @@ public partial class RecordTable {
     }
 
     internal void ExitTableWrite() {
+        this.SyncDirectMetaLocked();
         RwLock[] stripes = this.readStripes;
         if (stripes != null) {
             for (int i = RecordTable.READ_STRIPE_COUNT - 1; i >= 0; i = i - 1) {
                 stripes[i].ExitWrite();
             }
         }
+        Atomic.Fence(MemoryOrder.Release);
+        Atomic.Store(ref this.directSeq, this.directSeq + 1, MemoryOrder.Release);
         this.tlock.ExitWrite();
     }
 
@@ -72,20 +136,156 @@ public partial class RecordTable {
     public void SetRowCacheCap(long capBytes) {
         this.EnterTableWrite();
         try {
+            this.directCapBytes = capBytes > 0L ? capBytes : 0L;
             if (this.rowCache != null) { this.rowCache.SetCap(capBytes); }
+            this.DirectBufResetLocked();
+            this.DirectBufLoadAllLocked();
         } finally {
             this.ExitTableWrite();
         }
     }
 
     public long RowCacheHits() {
+        long total = 0L;
         BlockCache c = this.rowCache;
-        return c != null ? c.TotalHits() : 0L;
+        if (c != null) { total = c.TotalHits(); }
+        nint hptr = this.directHitsPtr;
+        if (hptr != (nint)0) {
+            Span<long> hsp = new Span<long>(hptr, RecordTable.READ_STRIPE_COUNT * 16);
+            for (int i = 0; i < RecordTable.READ_STRIPE_COUNT; i = i + 1) {
+                total = total + hsp[i << 4];
+            }
+        }
+        return total;
     }
 
     public long RowCacheMisses() {
         BlockCache c = this.rowCache;
         return c != null ? c.TotalMisses() : 0L;
+    }
+
+    internal void DirectBufResetLocked() {
+        this.directPtr = (nint)0;
+        this.directRows = 0;
+        this.directCapRows = 0;
+        if (this.directBuf != null) {
+            // 延迟释放至 Close，保证并发无锁 Seqlock 读者永不访问已释放内存
+            if (this.retiredDirectBufs == null) {
+                this.retiredDirectBufs = new List<ByteBuffer>();
+            }
+            this.retiredDirectBufs.Add(this.directBuf);
+            this.directBuf = null;
+        }
+    }
+
+    internal void DirectBufLoadAllLocked() {
+        this.DirectBufResetLocked();
+        this.SyncDirectMetaLocked();
+        if (this.schema == null || this.file == null || !this.file.IsOpen()) { return; }
+        int rbytes = this.schema.rowBytes;
+        int total = this.totalRows;
+        if (rbytes <= 0 || total <= 0 || this.directCapBytes <= 0L) { return; }
+        long needBytes = (long)total * (long)rbytes;
+        if (needBytes > this.directCapBytes || needBytes > 268435456L) { return; }
+        int capRows = total + 64;
+        long allocBytes = (long)capRows * (long)rbytes;
+        if (allocBytes > this.directCapBytes) {
+            capRows = total;
+            allocBytes = needBytes;
+        }
+        ByteBuffer dbuf = ByteBuffer.Alloc((int)allocBytes);
+        int got = this.file.ReadRaw(this.dataOffset, dbuf.Raw(), (int)needBytes);
+        if (got != (int)needBytes) {
+            dbuf.Free();
+            return;
+        }
+        dbuf.SetLength((int)needBytes);
+        this.directBuf = dbuf;
+        this.directPtr = dbuf.Raw();
+        this.directRows = total;
+        this.directCapRows = capRows;
+        this.SyncDirectMetaLocked();
+    }
+
+    internal bool EnsureDirectBufCapacityLocked(int wantRows) {
+        if (this.schema == null || this.directCapBytes <= 0L) { return false; }
+        int rbytes = this.schema.rowBytes;
+        if (rbytes <= 0 || wantRows <= 0) { return false; }
+        long needBytes = (long)wantRows * (long)rbytes;
+        if (needBytes > this.directCapBytes || needBytes > 268435456L) {
+            this.DirectBufResetLocked();
+            return false;
+        }
+        if (this.directBuf != null && wantRows <= this.directCapRows) {
+            return true;
+        }
+        if (this.directBuf == null) {
+            int capRows = wantRows < 256 ? 256 : wantRows + (wantRows >> 2);
+            long allocBytes = (long)capRows * (long)rbytes;
+            if (allocBytes > this.directCapBytes) {
+                capRows = (int)(this.directCapBytes / (long)rbytes);
+                if (capRows < wantRows) { return false; }
+                allocBytes = (long)capRows * (long)rbytes;
+            }
+            ByteBuffer dbuf = ByteBuffer.Alloc((int)allocBytes);
+            if (this.totalRows > 0 && this.file != null && this.file.IsOpen()) {
+                int existBytes = this.totalRows * rbytes;
+                if (this.file.ReadRaw(this.dataOffset, dbuf.Raw(), existBytes) != existBytes) {
+                    dbuf.Free();
+                    return false;
+                }
+                this.directRows = this.totalRows;
+            } else {
+                this.directRows = 0;
+            }
+            this.directBuf = dbuf;
+            this.directPtr = dbuf.Raw();
+            this.directCapRows = capRows;
+            return true;
+        }
+        int newCapRows = this.directCapRows * 2;
+        if (newCapRows < wantRows) { newCapRows = wantRows + (wantRows >> 2); }
+        long newAlloc = (long)newCapRows * (long)rbytes;
+        if (newAlloc > this.directCapBytes) {
+            newCapRows = (int)(this.directCapBytes / (long)rbytes);
+            if (newCapRows < wantRows) {
+                this.DirectBufResetLocked();
+                return false;
+            }
+            newAlloc = (long)newCapRows * (long)rbytes;
+        }
+        ByteBuffer bigger = ByteBuffer.Alloc((int)newAlloc);
+        if (this.directRows > 0) {
+            NativeMemory.Copy(bigger.Raw(), this.directBuf.Raw(), this.directRows * rbytes);
+        }
+        if (this.retiredDirectBufs == null) {
+            this.retiredDirectBufs = new List<ByteBuffer>();
+        }
+        this.retiredDirectBufs.Add(this.directBuf);
+        this.directBuf = bigger;
+        this.directPtr = bigger.Raw();
+        this.directCapRows = newCapRows;
+        return true;
+    }
+
+    internal void DirectBufWriteRowLocked(int id, byte[] data, int count) {
+        if (id <= 0 || data == null || count <= 0 || this.schema == null) { return; }
+        if (!this.EnsureDirectBufCapacityLocked(id)) { return; }
+        int rbytes = this.schema.rowBytes;
+        int cpy = count < rbytes ? count : rbytes;
+        nint dst = this.directPtr + (nint)((long)(id - 1) * (long)rbytes);
+        NativeMemory.Copy(dst, (nint)data, cpy);
+        if (id > this.directRows) { this.directRows = id; }
+    }
+
+    internal void DirectBufWriteChunkLocked(int firstId, byte[] chunk, int rowCount) {
+        if (firstId <= 0 || chunk == null || rowCount <= 0 || this.schema == null) { return; }
+        int endId = firstId + rowCount - 1;
+        if (!this.EnsureDirectBufCapacityLocked(endId)) { return; }
+        int rbytes = this.schema.rowBytes;
+        nint dst = this.directPtr + (nint)((long)(firstId - 1) * (long)rbytes);
+        NativeMemory.Copy(dst, (nint)chunk, rowCount * rbytes);
+        if (endId > this.directRows) { this.directRows = endId; }
     }
 
     internal void InvalidateRowPagesLocked(long off, int count) {
@@ -99,6 +299,7 @@ public partial class RecordTable {
     }
 
     internal void ResetRowCacheLocked() {
+        this.DirectBufResetLocked();
         if (this.rowCache != null) {
             long cap = this.rowCache.cap;
             this.rowCache.Close();
@@ -107,15 +308,42 @@ public partial class RecordTable {
     }
 
     internal void CloseRowCacheLocked() {
+        this.directTableOpen = false;
+        this.directPtr = (nint)0;
+        this.directRows = 0;
+        this.directCapRows = 0;
+        if (this.directBuf != null) {
+            this.directBuf.Free();
+            this.directBuf = null;
+        }
+        if (this.retiredDirectBufs != null) {
+            for (int i = 0; i < this.retiredDirectBufs.Count; i = i + 1) {
+                ByteBuffer old = this.retiredDirectBufs[i];
+                if (old != null) { old.Free(); }
+            }
+            this.retiredDirectBufs.Clear();
+            this.retiredDirectBufs = null;
+        }
+        if (this.directHitsBuf != null) {
+            this.directHitsPtr = (nint)0;
+            this.directHitsBuf.Free();
+            this.directHitsBuf = null;
+        }
         if (this.rowCache != null) {
             this.rowCache.Close();
             this.rowCache = null;
         }
     }
 
-    // 在读锁下通过 64 分片页缓存定位并拷贝单行原始字节（单锁零分配命中路径 + 无 ioMtx 并发 pread）。
+    // 在读锁下优先走扁平热表直读缓冲，超出预算再走 64 分片页缓存。
     internal bool ReadRowBytesCachedLocked(int id, byte[] dst) {
         int rbytes = this.schema.rowBytes;
+        nint ptr = this.directPtr;
+        if (ptr != (nint)0 && id <= this.directRows) {
+            NativeMemory.Copy((nint)dst, ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
+            this.RecordDirectHit(RecordTable.CurrentReadStripe());
+            return true;
+        }
         long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
         BlockCache c = this.rowCache;
         if (c != null && rbytes <= ROW_PAGE_SIZE) {
@@ -125,7 +353,6 @@ public partial class RecordTable {
                 if (c.TryCopySlice(pageNo, inPage, (nint)dst, rbytes)) {
                     return true;
                 }
-                // 缓存未命中：无 ioMtx 并发 pread 整页后插入分片缓存
                 long pageOff = pageNo << 12;
                 ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
                 int got = this.file.ReadRaw(pageOff, pbuf.Raw(), ROW_PAGE_SIZE);
@@ -154,29 +381,82 @@ public partial class RecordTable {
     // 零分配读取整行到调用方复用的字节缓冲，返回是否命中活跃行。
     public bool ReadRowInto(int id, byte[] dst) {
         if (dst == null) { return false; }
-        this.EnterTableRead(id);
+        // 无锁零 ARC Seqlock 快速路径
+        if (this.directTableOpen && !this.directHasTombstones) {
+            int seq1 = Atomic.Load(ref this.directSeq, MemoryOrder.Acquire);
+            if ((seq1 & 1) == 0) {
+                nint ptr = this.directPtr;
+                int drows = this.directRows;
+                int rbytes = this.directRowBytes;
+                if (ptr != (nint)0 && id > 0 && id <= drows && dst.Length >= rbytes) {
+                    NativeMemory.Copy((nint)dst, ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
+                    Atomic.Fence(MemoryOrder.Acquire);
+                    if (Atomic.Load(ref this.directSeq, MemoryOrder.Relaxed) == seq1) {
+                        this.RecordDirectHit(RecordTable.CurrentReadStripe());
+                        return dst[0] != 0;
+                    }
+                }
+            }
+        }
+        int stripe = RecordTable.CurrentReadStripe();
+        this.readStripes[stripe].EnterRead();
         try {
-            if (!this.IsOpen() || id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
+            if (!this.IsOpen() || id <= 0 || id > this.totalRows || (this.tombstones.Count > 0 && this.tombstones.ContainsKey(id))) {
                 return false;
             }
             if (dst.Length < this.schema.rowBytes) { return false; }
             if (!this.ReadRowBytesCachedLocked(id, dst)) { return false; }
             return dst[0] != 0;
         } finally {
-            this.ExitTableRead(id);
+            this.readStripes[stripe].ExitRead();
         }
     }
 
-    // 零堆分配单列标量直读（直接从 4 KiB 缓存页单锁读取，零 byte[] / 零 RecordRow / 零 CachePin 分配）。
+    // 零堆分配单列标量直读（无锁 Seqlock 直读 directPtr，否则降级至条带锁 + 64 分片 4 KiB 缓存页）。
     public bool TryReadInt32(int id, int colOffset, out int value) {
         value = 0;
-        this.EnterTableRead(id);
+        if (this.directTableOpen && !this.directHasTombstones) {
+            int seq1 = Atomic.Load(ref this.directSeq, MemoryOrder.Acquire);
+            if ((seq1 & 1) == 0) {
+                nint ptr = this.directPtr;
+                int drows = this.directRows;
+                int rbytes = this.directRowBytes;
+                if (ptr != (nint)0 && id > 0 && id <= drows && colOffset >= 1 && colOffset + 4 <= rbytes) {
+                    Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
+                    byte alive = rowSp[0];
+                    int v = ((int)rowSp[colOffset] & 255)
+                          | (((int)rowSp[colOffset + 1] & 255) << 8)
+                          | (((int)rowSp[colOffset + 2] & 255) << 16)
+                          | (((int)rowSp[colOffset + 3] & 255) << 24);
+                    Atomic.Fence(MemoryOrder.Acquire);
+                    if (Atomic.Load(ref this.directSeq, MemoryOrder.Relaxed) == seq1) {
+                        if (alive == 0) { return false; }
+                        value = v;
+                        this.RecordDirectHit(RecordTable.CurrentReadStripe());
+                        return true;
+                    }
+                }
+            }
+        }
+        int stripe = RecordTable.CurrentReadStripe();
+        this.readStripes[stripe].EnterRead();
         try {
-            if (!this.IsOpen() || id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
+            if (!this.IsOpen() || id <= 0 || id > this.totalRows || (this.tombstones.Count > 0 && this.tombstones.ContainsKey(id))) {
                 return false;
             }
             int rbytes = this.schema.rowBytes;
             if (colOffset < 1 || colOffset + 4 > rbytes) { return false; }
+            nint ptr = this.directPtr;
+            if (ptr != (nint)0 && id <= this.directRows) {
+                Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
+                if (rowSp[0] == 0) { return false; }
+                value = ((int)rowSp[colOffset] & 255)
+                      | (((int)rowSp[colOffset + 1] & 255) << 8)
+                      | (((int)rowSp[colOffset + 2] & 255) << 16)
+                      | (((int)rowSp[colOffset + 3] & 255) << 24);
+                this.RecordDirectHit(stripe);
+                return true;
+            }
             long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
             BlockCache c = this.rowCache;
             if (c != null && rbytes <= ROW_PAGE_SIZE) {
@@ -186,7 +466,6 @@ public partial class RecordTable {
                     if (c.TryReadRowInt32(pageNo, inPage, colOffset, rbytes, out value)) {
                         return true;
                     }
-                    // 未命中或已删除：装载页后重读一次
                     ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
                     int got = this.file.ReadRaw(pageNo << 12, pbuf.Raw(), ROW_PAGE_SIZE);
                     if (got < inPage + rbytes) { pbuf.Free(); return false; }
@@ -215,19 +494,62 @@ public partial class RecordTable {
                   | (((int)tmp[colOffset + 3] & 255) << 24);
             return true;
         } finally {
-            this.ExitTableRead(id);
+            this.readStripes[stripe].ExitRead();
         }
     }
 
     public bool TryReadInt64(int id, int colOffset, out long value) {
         value = 0L;
-        this.EnterTableRead(id);
+        if (this.directTableOpen && !this.directHasTombstones) {
+            int seq1 = Atomic.Load(ref this.directSeq, MemoryOrder.Acquire);
+            if ((seq1 & 1) == 0) {
+                nint ptr = this.directPtr;
+                int drows = this.directRows;
+                int rbytes = this.directRowBytes;
+                if (ptr != (nint)0 && id > 0 && id <= drows && colOffset >= 1 && colOffset + 8 <= rbytes) {
+                    Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
+                    byte alive = rowSp[0];
+                    long v = ((long)rowSp[colOffset] & 255L)
+                           | (((long)rowSp[colOffset + 1] & 255L) << 8)
+                           | (((long)rowSp[colOffset + 2] & 255L) << 16)
+                           | (((long)rowSp[colOffset + 3] & 255L) << 24)
+                           | (((long)rowSp[colOffset + 4] & 255L) << 32)
+                           | (((long)rowSp[colOffset + 5] & 255L) << 40)
+                           | (((long)rowSp[colOffset + 6] & 255L) << 48)
+                           | (((long)rowSp[colOffset + 7] & 255L) << 56);
+                    Atomic.Fence(MemoryOrder.Acquire);
+                    if (Atomic.Load(ref this.directSeq, MemoryOrder.Relaxed) == seq1) {
+                        if (alive == 0) { return false; }
+                        value = v;
+                        this.RecordDirectHit(RecordTable.CurrentReadStripe());
+                        return true;
+                    }
+                }
+            }
+        }
+        int stripe = RecordTable.CurrentReadStripe();
+        this.readStripes[stripe].EnterRead();
         try {
-            if (!this.IsOpen() || id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
+            if (!this.IsOpen() || id <= 0 || id > this.totalRows || (this.tombstones.Count > 0 && this.tombstones.ContainsKey(id))) {
                 return false;
             }
             int rbytes = this.schema.rowBytes;
             if (colOffset < 1 || colOffset + 8 > rbytes) { return false; }
+            nint ptr = this.directPtr;
+            if (ptr != (nint)0 && id <= this.directRows) {
+                Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
+                if (rowSp[0] == 0) { return false; }
+                value = ((long)rowSp[colOffset] & 255L)
+                      | (((long)rowSp[colOffset + 1] & 255L) << 8)
+                      | (((long)rowSp[colOffset + 2] & 255L) << 16)
+                      | (((long)rowSp[colOffset + 3] & 255L) << 24)
+                      | (((long)rowSp[colOffset + 4] & 255L) << 32)
+                      | (((long)rowSp[colOffset + 5] & 255L) << 40)
+                      | (((long)rowSp[colOffset + 6] & 255L) << 48)
+                      | (((long)rowSp[colOffset + 7] & 255L) << 56);
+                this.RecordDirectHit(stripe);
+                return true;
+            }
             long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
             BlockCache c = this.rowCache;
             if (c != null && rbytes <= ROW_PAGE_SIZE) {
@@ -273,7 +595,7 @@ public partial class RecordTable {
                   | (((long)tmp[colOffset + 7] & 255L) << 56);
             return true;
         } finally {
-            this.ExitTableRead(id);
+            this.readStripes[stripe].ExitRead();
         }
     }
 

@@ -589,6 +589,217 @@ public class PagedBTree {
         }
     }
 
+    // ---- 自底向上 Bulk-Load 批量建树（对标 SQLite CREATE INDEX 排序打包满页）----
+
+    private static void SortPairs(long[] keys, int[] ids, int count) {
+        if (count <= 1) { return; }
+        int[] stackLo = new int[64];
+        int[] stackHi = new int[64];
+        int sp = 0;
+        stackLo[0] = 0;
+        stackHi[0] = count - 1;
+        sp = 1;
+        while (sp > 0) {
+            sp = sp - 1;
+            int lo = stackLo[sp];
+            int hi = stackHi[sp];
+            while (hi - lo > 16) {
+                int mid = lo + ((hi - lo) >> 1);
+                if (ComparePair(keys[mid], ids[mid], keys[lo], ids[lo]) < 0) {
+                    long tk = keys[lo]; keys[lo] = keys[mid]; keys[mid] = tk;
+                    int ti = ids[lo]; ids[lo] = ids[mid]; ids[mid] = ti;
+                }
+                if (ComparePair(keys[hi], ids[hi], keys[lo], ids[lo]) < 0) {
+                    long tk = keys[lo]; keys[lo] = keys[hi]; keys[hi] = tk;
+                    int ti = ids[lo]; ids[lo] = ids[hi]; ids[hi] = ti;
+                }
+                if (ComparePair(keys[hi], ids[hi], keys[mid], ids[mid]) < 0) {
+                    long tk = keys[mid]; keys[mid] = keys[hi]; keys[hi] = tk;
+                    int ti = ids[mid]; ids[mid] = ids[hi]; ids[hi] = ti;
+                }
+                long pivK = keys[mid];
+                int pivId = ids[mid];
+                int i = lo;
+                int j = hi;
+                while (i <= j) {
+                    while (ComparePair(keys[i], ids[i], pivK, pivId) < 0) { i = i + 1; }
+                    while (ComparePair(keys[j], ids[j], pivK, pivId) > 0) { j = j - 1; }
+                    if (i <= j) {
+                        long tk = keys[i]; keys[i] = keys[j]; keys[j] = tk;
+                        int ti = ids[i]; ids[i] = ids[j]; ids[j] = ti;
+                        i = i + 1;
+                        j = j - 1;
+                    }
+                }
+                if (j - lo > hi - i) {
+                    if (lo < j) { stackLo[sp] = lo; stackHi[sp] = j; sp = sp + 1; }
+                    lo = i;
+                } else {
+                    if (i < hi) { stackLo[sp] = i; stackHi[sp] = hi; sp = sp + 1; }
+                    hi = j;
+                }
+            }
+            for (int i = lo + 1; i <= hi; i = i + 1) {
+                long k = keys[i];
+                int id = ids[i];
+                int j = i - 1;
+                while (j >= lo && ComparePair(keys[j], ids[j], k, id) > 0) {
+                    keys[j + 1] = keys[j];
+                    ids[j + 1] = ids[j];
+                    j = j - 1;
+                }
+                keys[j + 1] = k;
+                ids[j + 1] = id;
+            }
+        }
+    }
+
+    public void BulkLoad(long[] keys, int[] ids, int count) {
+        if (this.readOnly) { throw new InvalidOperationException("PagedBTree is read-only"); }
+        this.rwlock.EnterWrite();
+        try {
+            int oldPages = this.pageCount;
+            if (this.cache != null) {
+                for (int p = 1; p < oldPages; p = p + 1) {
+                    this.cache.Invalidate(this.CacheKey(p));
+                }
+            }
+            if (keys == null || ids == null || count <= 0) {
+                this.rootPageId = 0;
+                this.pageCount = 1;
+                this.entryCount = 0L;
+                this.height = 0;
+                this.WriteMetaLocked();
+                return;
+            }
+
+            SortPairs(keys, ids, count);
+            int uniq = 1;
+            for (int i = 1; i < count; i = i + 1) {
+                if (keys[i] != keys[uniq - 1] || ids[i] != ids[uniq - 1]) {
+                    if (uniq != i) {
+                        keys[uniq] = keys[i];
+                        ids[uniq] = ids[i];
+                    }
+                    uniq = uniq + 1;
+                }
+            }
+
+            int leafFill = 320;
+            int numLeaves = (uniq + leafFill - 1) / leafFill;
+            int[] curLevelPages = new int[numLeaves];
+            long[] curLevelMinK = new long[numLeaves];
+            int[] curLevelMinId = new int[numLeaves];
+
+            int nextPageId = 1;
+            int flushChunkPages = 64;
+            byte[] writeBuf = new byte[flushChunkPages * PAGE_SIZE];
+            int bufStartPage = 1;
+            int bufCount = 0;
+
+            for (int lp = 0; lp < numLeaves; lp = lp + 1) {
+                int pid = nextPageId;
+                nextPageId = nextPageId + 1;
+                int start = lp * leafFill;
+                int end = start + leafFill;
+                if (end > uniq) { end = uniq; }
+                int cnt = end - start;
+
+                curLevelPages[lp] = pid;
+                curLevelMinK[lp] = keys[start];
+                curLevelMinId[lp] = ids[start];
+
+                int pOff = bufCount * PAGE_SIZE;
+                for (int z = 0; z < LEAF_HEADER_SIZE; z = z + 1) { writeBuf[pOff + z] = 0; }
+                writeBuf[pOff] = (byte)PAGE_TYPE_LEAF;
+                WriteU16(writeBuf, pOff + 4, cnt);
+                WriteI32(writeBuf, pOff + 8, lp + 1 < numLeaves ? pid + 1 : 0);
+                WriteI32(writeBuf, pOff + 12, lp > 0 ? pid - 1 : 0);
+                for (int j = 0; j < cnt; j = j + 1) {
+                    int eOff = pOff + LEAF_HEADER_SIZE + j * ENTRY_SIZE;
+                    WriteI64(writeBuf, eOff, keys[start + j]);
+                    WriteI32(writeBuf, eOff + 8, ids[start + j]);
+                }
+                bufCount = bufCount + 1;
+                if (bufCount == flushChunkPages) {
+                    int bytes = bufCount * PAGE_SIZE;
+                    if (this.file.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
+                        throw new IOException("failed to bulk-write PagedBTree leaves");
+                    }
+                    bufStartPage = nextPageId;
+                    bufCount = 0;
+                }
+            }
+
+            int curCount = numLeaves;
+            int curHeight = 1;
+            int intMaxChildren = 241;
+
+            while (curCount > 1) {
+                int numParents = (curCount + intMaxChildren - 1) / intMaxChildren;
+                int[] nextPages = new int[numParents];
+                long[] nextMinK = new long[numParents];
+                int[] nextMinId = new int[numParents];
+
+                for (int pp = 0; pp < numParents; pp = pp + 1) {
+                    int pid = nextPageId;
+                    nextPageId = nextPageId + 1;
+                    int cStart = pp * intMaxChildren;
+                    int cEnd = cStart + intMaxChildren;
+                    if (cEnd > curCount) { cEnd = curCount; }
+                    int cCnt = cEnd - cStart;
+                    int kCnt = cCnt - 1;
+
+                    nextPages[pp] = pid;
+                    nextMinK[pp] = curLevelMinK[cStart];
+                    nextMinId[pp] = curLevelMinId[cStart];
+
+                    int pOff = bufCount * PAGE_SIZE;
+                    for (int z = 0; z < INTERNAL_KEYS_OFF; z = z + 1) { writeBuf[pOff + z] = 0; }
+                    writeBuf[pOff] = (byte)PAGE_TYPE_INTERNAL;
+                    WriteU16(writeBuf, pOff + 4, kCnt);
+                    for (int k = 0; k < kCnt; k = k + 1) {
+                        int kOff = pOff + INTERNAL_KEYS_OFF + k * ENTRY_SIZE;
+                        WriteI64(writeBuf, kOff, curLevelMinK[cStart + k + 1]);
+                        WriteI32(writeBuf, kOff + 8, curLevelMinId[cStart + k + 1]);
+                    }
+                    for (int c = 0; c < cCnt; c = c + 1) {
+                        WriteI32(writeBuf, pOff + INTERNAL_CHILDREN_OFF + c * 4, curLevelPages[cStart + c]);
+                    }
+                    bufCount = bufCount + 1;
+                    if (bufCount == flushChunkPages) {
+                        int bytes = bufCount * PAGE_SIZE;
+                        if (this.file.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
+                            throw new IOException("failed to bulk-write PagedBTree internal pages");
+                        }
+                        bufStartPage = nextPageId;
+                        bufCount = 0;
+                    }
+                }
+                curLevelPages = nextPages;
+                curLevelMinK = nextMinK;
+                curLevelMinId = nextMinId;
+                curCount = numParents;
+                curHeight = curHeight + 1;
+            }
+
+            if (bufCount > 0) {
+                int bytes = bufCount * PAGE_SIZE;
+                if (this.file.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
+                    throw new IOException("failed to bulk-write PagedBTree tail pages");
+                }
+            }
+
+            this.rootPageId = curLevelPages[0];
+            this.pageCount = nextPageId;
+            this.entryCount = (long)uniq;
+            this.height = curHeight;
+            this.WriteMetaLocked();
+        } finally {
+            this.rwlock.ExitWrite();
+        }
+    }
+
     public void Flush() {
         if (this.readOnly) { return; }
         this.rwlock.EnterWrite();

@@ -220,6 +220,7 @@ public partial class RecordTable {
                 rt.RebuildStaleIndexesReadOnlyLocked();
             }
             rt.LoadExistingPagedIndexesLocked();
+            rt.DirectBufLoadAllLocked();
             return rt;
         } finally {
             if (rt.lastError != "") { rt.Close(); }
@@ -474,6 +475,7 @@ public partial class RecordTable {
         this.LoadIndexesLocked();
         this.LoadExistingPagedIndexesLocked();
         this.OpenOrCreateWalFileLocked();
+        this.DirectBufLoadAllLocked();
         return true;
     }
 
@@ -659,6 +661,7 @@ public partial class RecordTable {
             this.BeforePersistenceIo("replay-table-write");
             this.RequireIo(this.file.WriteAt(offset, bytes, count) == count, "write replay row", this.file);
         } finally { Mutex.Unlock(this.ioMtx); }
+        this.DirectBufResetLocked();
         this.InvalidateRowPagesLocked(offset, count);
     }
 
@@ -1044,12 +1047,22 @@ public partial class RecordTable {
         finally { b.Free(); }
     }
 
+    private bool HasBlobColumnsLocked() {
+        if (this.schema == null) { return false; }
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            int dt = this.schema.columns[i].dataType;
+            if (dt == RecordDataType.VarStr || dt == RecordDataType.Blob) { return true; }
+        }
+        return false;
+    }
+
     private void WriteRowLocked(int id, byte[] data, int count, string operation) {
         long off = this.dataOffset + (long)(id - 1) * (long)this.schema.rowBytes;
         Mutex.Lock(this.ioMtx);
         try {
             this.RequireIo(this.file.WriteAt(off, (nint)data, count) == count, operation, this.file);
         } finally { Mutex.Unlock(this.ioMtx); }
+        this.DirectBufWriteRowLocked(id, data, count);
         this.InvalidateRowPagesLocked(off, count);
     }
 
@@ -1137,7 +1150,8 @@ public partial class RecordTable {
             this.ValidateUniqueForBatchLocked(rows);
             firstId = this.totalRows + 1;
 
-            // 1. 先写大字段 blob 存储（自管理原子锁，避免与后续表文件锁重入）
+            // 1. 仅当 Schema 含变长列时写大字段 blob 存储；定长表零额外扫描开销
+            bool hasBlobs = this.HasBlobColumnsLocked();
             for (int i = 0; i < n; i = i + 1) {
                 RecordRow r = rows[i];
                 int id = firstId + i;
@@ -1145,7 +1159,7 @@ public partial class RecordTable {
                 r.isActive = true;
                 r.table = this;
                 r.data[0] = 1;
-                this.FlushRowBlobsLocked(r);
+                if (hasBlobs) { this.FlushRowBlobsLocked(r); }
             }
 
             if (this.inTx) {
@@ -1175,12 +1189,37 @@ public partial class RecordTable {
                 b.Free();
             }
 
-            // 3. 批量物理写主表记录槽位，释放 I/O 锁后再更新索引。
-            for (int i = 0; i < n; i = i + 1) {
-                RecordRow r = rows[i];
-                r.id = firstId + i;
-                this.WriteRowLocked(r.id, r.data, rbytes, "write bulk row");
-                this.IndexRowLocked(r);
+            // 3. 256 KiB 连续整块直写主表物理槽位（消除逐行 pwrite 系统调用风暴）
+            int chunkRows = 262144 / rbytes;
+            if (chunkRows < 1) { chunkRows = 1; }
+            if (chunkRows > n) { chunkRows = n; }
+            byte[] chunk = new byte[chunkRows * rbytes];
+            int written = 0;
+            while (written < n) {
+                int batchCnt = n - written;
+                if (batchCnt > chunkRows) { batchCnt = chunkRows; }
+                for (int k = 0; k < batchCnt; k = k + 1) {
+                    RecordRow r = rows[written + k];
+                    Buffer.BlockCopy(r.data, 0, chunk, k * rbytes, rbytes);
+                }
+                int chunkBytes = batchCnt * rbytes;
+                long chunkOff = this.dataOffset + (long)(firstId + written - 1) * (long)rbytes;
+                Mutex.Lock(this.ioMtx);
+                try {
+                    this.RequireIo(this.file.WriteAt(chunkOff, (nint)chunk, chunkBytes) == chunkBytes, "write bulk chunk", this.file);
+                } finally {
+                    Mutex.Unlock(this.ioMtx);
+                }
+                this.DirectBufWriteChunkLocked(firstId + written, chunk, batchCnt);
+                this.InvalidateRowPagesLocked(chunkOff, chunkBytes);
+                written = written + batchCnt;
+            }
+
+            bool hasAnyIdx = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
+            if (hasAnyIdx) {
+                for (int i = 0; i < n; i = i + 1) {
+                    this.IndexRowLocked(rows[i]);
+                }
             }
 
             this.totalRows = firstId + n - 1;

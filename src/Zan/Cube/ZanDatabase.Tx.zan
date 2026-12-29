@@ -152,6 +152,9 @@ public partial class ZanDatabase {
     internal PageFile dbTxWalFile;
     internal long lastDbTxSeq;
     internal nint dbTxMtx;
+    internal int dbTxPendingCommits;
+    internal long dbTxWalBytes;
+    internal bool dbTxApplyDirty;
     // 测试钩子：可在库级 WAL 落盘后、部分表应用前注入崩溃模拟以验收真崩溃恢复。
     internal Action<string> beforeDbTxPhase;
 
@@ -163,6 +166,9 @@ public partial class ZanDatabase {
         this.dbTxWalFile = null;
         this.lastDbTxSeq = 0L;
         this.dbTxMtx = Mutex.Create();
+        this.dbTxPendingCommits = 0;
+        this.dbTxWalBytes = 0L;
+        this.dbTxApplyDirty = false;
         this.beforeDbTxPhase = null;
     }
 
@@ -215,8 +221,37 @@ public partial class ZanDatabase {
             if (!this.dbTxWalFile.Sync()) {
                 throw new IOException("failed to sync database WAL reset");
             }
+            this.dbTxPendingCommits = 0;
+            this.dbTxWalBytes = (long)DB_TX_WAL_HEADER_SIZE;
+            this.dbTxApplyDirty = false;
         } finally {
             h.Free();
+        }
+    }
+
+    // 将已落盘的跨表 WAL 统一检查点到全部关联 RecordTable 并截断 .tx.zwal。
+    internal void CheckpointDbTxWalLocked() {
+        if (this.readOnly || this.dbTxApplyDirty || this.dbTxPendingCommits <= 0) { return; }
+        if (this.dbTxMtx == 0) { return; }
+        Mutex.Lock(this.dbTxMtx);
+        try {
+            if (this.dbTxApplyDirty || this.dbTxPendingCommits <= 0) { return; }
+            for (int i = 0; i < this.recordTables.Count; i = i + 1) {
+                RecordTable rt = this.recordTables[i].table;
+                if (rt != null && rt.IsOpen() && !rt.readOnly) {
+                    rt.EnterTableWrite();
+                    try {
+                        rt.WriteHeaderLocked();
+                        rt.file.Sync();
+                        rt.FlushPagedIndexesLocked();
+                    } finally {
+                        rt.ExitTableWrite();
+                    }
+                }
+            }
+            this.ResetDbTxWalLocked();
+        } finally {
+            Mutex.Unlock(this.dbTxMtx);
         }
     }
 
@@ -412,7 +447,7 @@ public partial class ZanDatabase {
                     }
                 }
 
-                // 写入并 fsync 单一跨表提交帧——落盘即原子提交点！
+                // 写入并 fsync 单一跨表提交帧——落盘即原子提交点（每笔仅 1 次 fsync，对标 SQLite WAL）！
                 int plen = payload.Length();
                 long crc = payload.Crc32(plen);
                 ByteBuffer frame = ByteBuffer.Alloc(8 + plen);
@@ -420,7 +455,7 @@ public partial class ZanDatabase {
                     frame.WriteU32((long)plen);
                     frame.WriteU32(crc);
                     frame.WriteRaw(payload.Raw(), plen);
-                    long off = this.dbTxWalFile.Size();
+                    long off = this.dbTxWalBytes >= (long)DB_TX_WAL_HEADER_SIZE ? this.dbTxWalBytes : this.dbTxWalFile.Size();
                     if (off < (long)DB_TX_WAL_HEADER_SIZE) { off = (long)DB_TX_WAL_HEADER_SIZE; }
                     if (this.dbTxWalFile.WriteAt(off, frame.Raw(), 8 + plen) != 8 + plen) {
                         throw new IOException("failed to write database unified WAL frame");
@@ -428,6 +463,7 @@ public partial class ZanDatabase {
                     if (!this.dbTxWalFile.Sync()) {
                         throw new IOException("failed to sync database unified WAL frame");
                     }
+                    this.dbTxWalBytes = off + 8L + (long)plen;
                 } finally {
                     frame.Free();
                 }
@@ -436,9 +472,10 @@ public partial class ZanDatabase {
             }
 
             this.lastDbTxSeq = newDbSeq;
+            this.dbTxApplyDirty = true;
             if (this.beforeDbTxPhase != null) { this.beforeDbTxPhase("after-wal-sync"); }
 
-            // Phase 3: 将已提交帧应用到全部参与表（物理表、页缓存、所有索引与 MVCC 版本链）
+            // Phase 3: 将已提交帧应用到全部参与表（物理表页缓存、热表直读缓冲、索引与 MVCC 版本链）
             byte[] zeroFlag = new byte[1];
             for (int i = 0; i < nTables; i = i + 1) {
                 if (i == 1 && this.beforeDbTxPhase != null) { this.beforeDbTxPhase("mid-table-apply"); }
@@ -480,12 +517,19 @@ public partial class ZanDatabase {
                 }
                 rt.mvccSeq = newMvccSeq;
                 rt.WriteHeaderLocked();
-                rt.file.Sync();
-                rt.FlushPagedIndexesLocked();
             }
 
-            // 所有表均已物理落盘后安全截断统一 WAL
-            this.ResetDbTxWalLocked();
+            this.dbTxApplyDirty = false;
+            this.dbTxPendingCommits = this.dbTxPendingCommits + 1;
+            // 延迟批量检查点：每 64 笔提交或 WAL 达 1 MiB 时才同步各表文件并截断 .tx.zwal
+            if (this.dbTxPendingCommits >= 64 || this.dbTxWalBytes >= 1048576L) {
+                for (int i = 0; i < nTables; i = i + 1) {
+                    RecordTable rt = activeStages[i].table;
+                    rt.file.Sync();
+                    rt.FlushPagedIndexesLocked();
+                }
+                this.ResetDbTxWalLocked();
+            }
             return true;
         } finally {
             for (int i = lockedCount - 1; i >= 0; i = i - 1) {
@@ -505,6 +549,7 @@ public partial class ZanDatabase {
         } finally {
             Mutex.Unlock(rt.ioMtx);
         }
+        rt.DirectBufWriteRowLocked(id, data, count);
         rt.InvalidateRowPagesLocked(off, count);
     }
 

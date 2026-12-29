@@ -80,6 +80,11 @@ public partial class RecordTable {
         int rbytes = this.schema.rowBytes;
         int total = this.totalRows;
         if (total <= 0 || rbytes <= 0) { return; }
+        int est = this.activeRows > 0 ? this.activeRows : total;
+        long[] keys = new long[est];
+        int[] ids = new int[est];
+        int count = 0;
+
         int chunkRows = 65536 / rbytes;
         if (chunkRows < 1) { chunkRows = 1; }
         if (chunkRows > total) { chunkRows = total; }
@@ -114,11 +119,23 @@ public partial class RecordTable {
                       | (((int)chunk[ro + colOff + 1] & 255) << 8)
                       | (((int)chunk[ro + colOff + 2] & 255) << 16)
                       | (((int)chunk[ro + colOff + 3] & 255) << 24));
-                bt.Insert(kv, curId);
+                if (count >= keys.Length) {
+                    int newCap = keys.Length * 2;
+                    if (newCap < count + 1) { newCap = count + 64; }
+                    long[] nk = new long[newCap];
+                    int[] ni = new int[newCap];
+                    for (int m = 0; m < count; m = m + 1) { nk[m] = keys[m]; ni[m] = ids[m]; }
+                    keys = nk;
+                    ids = ni;
+                }
+                keys[count] = kv;
+                ids[count] = curId;
+                count = count + 1;
             }
             if (gotRows < batch) { break; }
             id = id + gotRows;
         }
+        bt.BulkLoad(keys, ids, count);
     }
 
     internal void PagedIndexRowLocked(RecordRow r) {

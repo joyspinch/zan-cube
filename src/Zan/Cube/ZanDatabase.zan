@@ -293,6 +293,7 @@ public partial class ZanDatabase : IDisposable {
         if (this.tlock == null || this.kv == null) { return; }
         this.tlock.EnterWrite();
         try {
+            this.CheckpointDbTxWalLocked();
             this.kv.Checkpoint();
             for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
                 this.vectorTables[i].table.Flush();
@@ -311,6 +312,7 @@ public partial class ZanDatabase : IDisposable {
         if (this.tlock == null || this.kv == null) { return; }
         this.tlock.EnterWrite();
         try {
+            this.CheckpointDbTxWalLocked();
             this.kv.FlushToSegment();
             for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
                 this.vectorTables[i].table.Flush();
@@ -402,6 +404,7 @@ public partial class ZanDatabase : IDisposable {
             throw new ArgumentException("backup target path must be non-empty");
         }
         if (persistence == null) { persistence = new BackupPersistence(); }
+        this.CheckpointDbTxWalLocked();
         string target = Path.Normalize(targetPath);
         this.kv.BackupWithPersistence(target, persistence);
         long segmentBound = this.kv.man.NextSegId();
@@ -570,6 +573,7 @@ public partial class ZanDatabase : IDisposable {
 
     // 关闭底层存储、集合原生锁与读写锁（幂等防二次释放原生锁句柄）。
     public void Close() {
+        this.CheckpointDbTxWalLocked();
         for (int i = 0; i < this.entries.Count; i = i + 1) {
             this.entries[i].collection.Close();
         }
