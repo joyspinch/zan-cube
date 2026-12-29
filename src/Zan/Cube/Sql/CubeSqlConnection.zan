@@ -34,6 +34,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private object syncLock;
     private Dict<string, CubeSqlPlan> planCache;
     private Dict<string, RecordTable> tableCache;
+    private Dict<string, List<string>> pkColsCache;
     private CubeDbTx? activeTx;
     private RecordTable? bulkTable;
     private string bulkTableName;
@@ -51,6 +52,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.syncLock = new object();
         this.planCache = new Dict<string, CubeSqlPlan>();
         this.tableCache = new Dict<string, RecordTable>();
+        this.pkColsCache = new Dict<string, List<string>>();
         this.activeTx = null;
         this.bulkTable = null;
         this.bulkTableName = "";
@@ -299,6 +301,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.db = null;
             this.planCache.Clear();
             this.tableCache.Clear();
+            this.pkColsCache.Clear();
             keyToRelease = this.dbKey;
         }
         if (keyToRelease.Length > 0) {

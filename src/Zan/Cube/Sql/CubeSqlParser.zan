@@ -471,8 +471,25 @@ public class CubeSqlParser {
         this.ExpectPunct("(");
         List<CubeSqlColDef> cols = new List<CubeSqlColDef>();
         while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
-            // 跳过表级约束 PRIMARY KEY(...), UNIQUE(...), FOREIGN KEY(...), CHECK(...)
-            if (this.IsKw("PRIMARY") || this.IsKw("UNIQUE") || this.IsKw("FOREIGN") || this.IsKw("CHECK") || this.IsKw("CONSTRAINT")) {
+            // 解析表级 PRIMARY KEY (col1, col2, ...) 约束
+            if (this.IsKw("PRIMARY")) {
+                this.Advance();
+                if (this.MatchKw("KEY") && this.MatchPunct("(")) {
+                    List<string> pks = new List<string>();
+                    while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                        pks.Add(this.ExpectIdent());
+                        this.MatchKw("ASC");
+                        this.MatchKw("DESC");
+                        this.MatchPunct(",");
+                    }
+                    this.MatchPunct(")");
+                    if (pks.Count > 0) { tplan.tablePkCols = pks; }
+                }
+                this.MatchPunct(",");
+                continue;
+            }
+            // 跳过其他表级约束 UNIQUE(...), FOREIGN KEY(...), CHECK(...), CONSTRAINT ...
+            if (this.IsKw("UNIQUE") || this.IsKw("FOREIGN") || this.IsKw("CHECK") || this.IsKw("CONSTRAINT")) {
                 int depth = 0;
                 while (this.curKind != CubeSqlParser.TOK_EOF) {
                     if (this.IsPunct("(")) { depth = depth + 1; this.Advance(); continue; }
@@ -791,6 +808,13 @@ public class CubeSqlParser {
         }
         string up = CubeSqlParser.AsciiUpper(name);
         if (qual.Length == 0 && this.MatchPunct("(")) {
+            if (up == "LAST_INSERT_ROWID") {
+                this.ExpectPunct(")");
+                string lidAlias = "last_insert_rowid()";
+                if (this.MatchKw("AS")) { lidAlias = this.ExpectIdent(); }
+                else if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("FROM") && !this.IsKw("WHERE")) { lidAlias = this.ExpectIdent(); }
+                return new CubeSqlSelectItem(CubeSqlSelectItem.SEL_LAST_INSERT_ROWID, "last_insert_rowid()", lidAlias);
+            }
             int aggKind = CubeSqlSelectItem.SEL_COUNT_STAR;
             string argQual = "";
             string argCol = "*";

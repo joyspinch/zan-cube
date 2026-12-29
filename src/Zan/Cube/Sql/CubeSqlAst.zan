@@ -149,6 +149,7 @@ public class CubeSqlSelectItem {
     public static const int SEL_MAX = 7;
     public static const int SEL_CONST_INT = 8;
     public static const int SEL_CONST_TEXT = 9;
+    public static const int SEL_LAST_INSERT_ROWID = 10;
 
     public int kind;
     public string tableQual;
@@ -219,6 +220,7 @@ public class CubeSqlPlan {
     public bool orIgnore;
     public bool distinct;
     public List<CubeSqlColDef>? colDefs;
+    public List<string>? tablePkCols;
     public List<string>? insertCols;
     public List<List<CubeSqlVal>>? insertRows;
     public List<CubeSqlSetItem>? setItems;
@@ -243,6 +245,9 @@ public class CubeSqlPlan {
     public bool fastColRange;
     public CubeSqlVal? fastIdxLo;
     public CubeSqlVal? fastIdxHi;
+    public RecordSchema? cachedInsertSchema;
+    public RecordColumn?[]? cachedInsertCols;
+    public int cachedExplicitIdIdx;
 
     public CubeSqlPlan(int stmtKind) {
         this.stmtKind = stmtKind;
@@ -264,6 +269,7 @@ public class CubeSqlPlan {
         this.orIgnore = false;
         this.distinct = false;
         this.colDefs = null;
+        this.tablePkCols = null;
         this.insertCols = null;
         this.insertRows = null;
         this.setItems = null;
@@ -286,5 +292,8 @@ public class CubeSqlPlan {
         this.fastColRange = false;
         this.fastIdxLo = null;
         this.fastIdxHi = null;
+        this.cachedInsertSchema = null;
+        this.cachedInsertCols = null;
+        this.cachedExplicitIdIdx = -1;
     }
 }
