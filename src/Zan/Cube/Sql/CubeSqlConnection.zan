@@ -62,6 +62,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.lastChanges = 0;
         this.lastError = "";
         this.inTxn = false;
+        this.tempViews = null;
     }
 
     // 注册为 Zan.Data 的默认 SQLite Provider（DbProvider.SQLite），使 DbPool / ZanSql ORM 零改造切换至 zan-cube。
@@ -209,11 +210,13 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             List<string> stmts = CubeSqlParser.SplitStatements(sql);
             if (stmts.Count == 0) { return 0; }
             if (stmts.Count == 1) {
+                if (this.TryExecuteAdvancedDdlLocked(stmts[0])) { return 0; }
                 CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, stmts[0]);
                 return this.ExecutePlanLocked(plan, prms);
             }
             int affected = 0;
             for (int i = 0; i < stmts.Count; i = i + 1) {
+                if (this.TryExecuteAdvancedDdlLocked(stmts[i])) { continue; }
                 CubeSqlPlan p = CubeSqlParser.ParseSingle(stmts[i]);
                 DbParams usePrms = i == 0 ? prms : new DbParams();
                 affected = this.ExecutePlanLocked(p, usePrms);
@@ -230,6 +233,13 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
             if (sql == null) { throw new DbException("sql is null", 1, DbProvider.SQLite); }
+            CubeSqlPlan cached;
+            if (this.planCache.TryGetValue(sql, out cached)) {
+                return this.QueryPlanLocked(cached, prms);
+            }
+            if (CubeSqlAdvanced.NeedsAdvancedQuery(sql, this.HasAnyViewsLocked())) {
+                return this.ExecuteAdvancedQueryLocked(sql, prms);
+            }
             CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, sql);
             return this.QueryPlanLocked(plan, prms);
         }
@@ -302,6 +312,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.planCache.Clear();
             this.tableCache.Clear();
             this.pkColsCache.Clear();
+            Dict<string, string>? tvm = this.tempViews;
+            if (tvm != null) { tvm.Clear(); this.tempViews = null; }
             keyToRelease = this.dbKey;
         }
         if (keyToRelease.Length > 0) {

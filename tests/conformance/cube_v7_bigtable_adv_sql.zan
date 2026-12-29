@@ -1,0 +1,260 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeV7Tests;
+
+public class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void CleanupDir(string dir) {
+        if (Directory.Exists(dir)) {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    private static void TestZtabV3OutOfRamBigTable() {
+        string dir = "/tmp/cube_v7_bigtable_test";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/big";
+
+        // 1. 强制将行缓存上限设为 64 KiB，写入 3000 行 (~135 KiB > 64 KiB)，触发 ZTAB v3 分块压缩与超内存流式路径
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE big_t (id INTEGER PRIMARY KEY, grp INTEGER, tier INTEGER, amount BIGINT, tag TEXT)");
+        ZanDatabase? rawDb = conn.UnderlyingDatabase();
+        Assert(rawDb != null, "underlying db should exist");
+        RecordTable rt = rawDb!.GetRecordTable("big_t");
+        rt.SetRowCacheCap(65536);
+
+        long expectedSum = 0L;
+        long expectedMin = 999999999L;
+        long expectedMax = -999999999L;
+        conn.BeginTransaction();
+        for (int i = 1; i <= 3000; i = i + 1) {
+            int grp = i % 10;
+            int tier = i % 5;
+            long amt = (long)((i * 17) % 1000) - 500L;
+            expectedSum = expectedSum + amt;
+            if (amt < expectedMin) { expectedMin = amt; }
+            if (amt > expectedMax) { expectedMax = amt; }
+            conn.Execute(
+                "INSERT INTO big_t (id, grp, tier, amount, tag) VALUES (?, ?, ?, ?, ?)",
+                DbParams.Of(i, grp, tier, amt, "t_" + Convert.ToString(tier))
+            );
+        }
+        conn.Commit();
+        conn.Execute("CREATE INDEX idx_big_grp ON big_t (grp)");
+        conn.Close();
+
+        // 2. 冷重开并设 64 KiB 上限验证 ZTAB v3 自动识别与流式查询
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        ZanDatabase? rawDb2 = c2.UnderlyingDatabase();
+        RecordTable rt2 = rawDb2!.GetRecordTable("big_t");
+        rt2.SetRowCacheCap(65536);
+
+        DbResult rAgg = c2.Query("SELECT SUM(amount), MIN(amount), MAX(amount), COUNT(*) FROM big_t");
+        Assert(rAgg.RowCount() == 1, "agg row count");
+        Assert(rAgg.GetLong(0, 0) == expectedSum, "v3 SUM mismatch: " + rAgg.GetString(0, 0) + " vs " + Convert.ToString(expectedSum));
+        Assert(rAgg.GetLong(0, 1) == expectedMin, "v3 MIN mismatch");
+        Assert(rAgg.GetLong(0, 2) == expectedMax, "v3 MAX mismatch");
+        Assert(rAgg.GetLong(0, 3) == 3000L, "v3 COUNT mismatch");
+
+        DbResult rIdx = c2.Query("SELECT COUNT(*) FROM big_t WHERE grp = 3");
+        Assert(rIdx.GetLong(0, 0) == 300L, "v3 indexed grp count mismatch");
+
+        DbResult rGb = c2.Query("SELECT tier, COUNT(*), SUM(amount) FROM big_t GROUP BY tier ORDER BY tier ASC");
+        Assert(rGb.RowCount() == 5, "v3 group by 5 tiers");
+        long gbTotal = 0L;
+        for (int i = 0; i < 5; i = i + 1) {
+            Assert(rGb.GetInt(i, 0) == i, "v3 group tier key");
+            Assert(rGb.GetInt(i, 1) == 600, "v3 group tier count");
+            gbTotal = gbTotal + rGb.GetLong(i, 2);
+        }
+        Assert(gbTotal == expectedSum, "v3 group sum total");
+
+        // 3. 增量 UPDATE + DELETE + 再次冷重开
+        c2.Execute("UPDATE big_t SET amount = 88888 WHERE id = 1234");
+        c2.Execute("DELETE FROM big_t WHERE id = 2345");
+        c2.Close();
+
+        CubeSqlConnection c3 = CubeSqlConnection.Open(dbPath);
+        DbResult rPt = c3.Query("SELECT amount FROM big_t WHERE id = 1234");
+        Assert(rPt.RowCount() == 1 && rPt.GetLong(0, 0) == 88888L, "v3 updated point lookup after reopen");
+        DbResult rDel = c3.Query("SELECT amount FROM big_t WHERE id = 2345");
+        Assert(rDel.RowCount() == 0, "v3 deleted row absent after reopen");
+        DbResult rCnt = c3.Query("SELECT COUNT(*) FROM big_t");
+        Assert(rCnt.GetLong(0, 0) == 2999L, "v3 count after delete");
+        c3.Close();
+
+        CleanupDir(dir);
+        Console.WriteLine("PASS_V7_ZTAB_V3_BIGTABLE");
+    }
+
+    private static void TestAdvancedSql() {
+        string dir = "/tmp/cube_v7_advsql_test";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/adv";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, tier INTEGER, salary INTEGER, mgr_id INTEGER)");
+        conn.Execute("INSERT INTO emp VALUES (1, 'Alice', 'eng', 1, 200, 0)");
+        conn.Execute("INSERT INTO emp VALUES (2, 'Bob', 'eng', 1, 180, 1)");
+        conn.Execute("INSERT INTO emp VALUES (3, 'Carol', 'eng', 2, 180, 1)");
+        conn.Execute("INSERT INTO emp VALUES (4, 'Dave', 'eng', 2, 120, 2)");
+        conn.Execute("INSERT INTO emp VALUES (5, 'Eve', 'sales', 1, 150, 0)");
+        conn.Execute("INSERT INTO emp VALUES (6, 'Frank', 'sales', 1, 130, 5)");
+        conn.Execute("INSERT INTO emp VALUES (7, 'Grace', 'sales', 2, 90, 5)");
+        conn.Execute("INSERT INTO emp VALUES (8, 'Heidi', 'ops', 1, 110, 0)");
+
+        // 1. 持久 VIEW + 临时 TEMP VIEW + 冷重开验证
+        conn.Execute("CREATE VIEW v_eng AS SELECT id, name, salary FROM emp WHERE dept = 'eng'");
+        conn.Execute("CREATE TEMP VIEW v_top AS SELECT name, salary FROM v_eng WHERE salary >= 180");
+        DbResult rv1 = conn.Query("SELECT name, salary FROM v_top ORDER BY salary DESC, name ASC");
+        Assert(rv1.RowCount() == 3, "temp view over persistent view row count");
+        Assert(rv1.GetString(0, 0) == "Alice" && rv1.GetString(1, 0) == "Bob" && rv1.GetString(2, 0) == "Carol", "temp view order");
+        conn.Close();
+
+        // 冷重开：持久视图保留，临时视图自动消失
+        conn = CubeSqlConnection.Open(dbPath);
+        DbResult rv2 = conn.Query("SELECT COUNT(*), SUM(salary) FROM v_eng");
+        Assert(rv2.GetInt(0, 0) == 4 && rv2.GetInt(0, 1) == 680, "persistent view survived reopen");
+
+        // 2. 多段非递归 CTE
+        DbResult rCte = conn.Query(
+            "WITH high_pay AS (SELECT id, name, dept, salary FROM emp WHERE salary >= 130), " +
+            "dept_tot AS (SELECT dept, SUM(salary) AS tot FROM high_pay GROUP BY dept) " +
+            "SELECT dept, tot FROM dept_tot ORDER BY tot DESC"
+        );
+        Assert(rCte.RowCount() == 2, "multi CTE rows");
+        Assert(rCte.GetString(0, 0) == "eng" && rCte.GetInt(0, 1) == 560, "multi CTE row 0");
+        Assert(rCte.GetString(1, 0) == "sales" && rCte.GetInt(1, 1) == 280, "multi CTE row 1");
+
+        // 3. 递归 CTE（数列求和 1..10 = 55 + 组织树层级遍历）
+        DbResult rRec1 = conn.Query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10) " +
+            "SELECT SUM(x), COUNT(*) FROM cnt"
+        );
+        Assert(rRec1.RowCount() == 1 && rRec1.GetInt(0, 0) == 55 && rRec1.GetInt(0, 1) == 10, "recursive CTE 1..10 sum=55");
+
+        DbResult rRec2 = conn.Query(
+            "WITH RECURSIVE org(id, name, lvl) AS (" +
+            "  SELECT id, name, 1 FROM emp WHERE id = 1 " +
+            "  UNION ALL " +
+            "  SELECT e.id, e.name, o.lvl + 1 FROM emp e INNER JOIN org o ON e.mgr_id = o.id" +
+            ") SELECT id, name, lvl FROM org ORDER BY lvl ASC, id ASC"
+        );
+        Assert(rRec2.RowCount() == 4, "recursive org tree rows: " + Convert.ToString(rRec2.RowCount()));
+        Assert(rRec2.GetString(0, 1) == "Alice" && rRec2.GetInt(0, 2) == 1, "org lvl 1");
+        Assert(rRec2.GetString(1, 1) == "Bob" && rRec2.GetInt(1, 2) == 2, "org lvl 2 Bob");
+        Assert(rRec2.GetString(2, 1) == "Carol" && rRec2.GetInt(2, 2) == 2, "org lvl 2 Carol");
+        Assert(rRec2.GetString(3, 1) == "Dave" && rRec2.GetInt(3, 2) == 3, "org lvl 3 Dave");
+
+        // 4. 集合运算：UNION / UNION ALL / INTERSECT / EXCEPT + 尾部 ORDER BY / LIMIT / OFFSET
+        DbResult rUnion = conn.Query(
+            "SELECT id FROM emp WHERE dept = 'eng' UNION SELECT id FROM emp WHERE salary >= 150 ORDER BY id ASC"
+        );
+        Assert(rUnion.RowCount() == 5, "UNION distinct rows (1,2,3,4,5)");
+        Assert(rUnion.GetInt(0, 0) == 1 && rUnion.GetInt(4, 0) == 5, "UNION values");
+
+        DbResult rUnionAll = conn.Query(
+            "SELECT id FROM emp WHERE dept = 'eng' UNION ALL SELECT id FROM emp WHERE salary >= 180 ORDER BY id ASC LIMIT 4 OFFSET 2"
+        );
+        Assert(rUnionAll.RowCount() == 4, "UNION ALL + LIMIT + OFFSET");
+        Assert(rUnionAll.GetInt(0, 0) == 2 && rUnionAll.GetInt(3, 0) == 3, "UNION ALL slice values");
+
+        DbResult rInter = conn.Query(
+            "SELECT id FROM emp WHERE dept = 'eng' INTERSECT SELECT id FROM emp WHERE salary >= 180 ORDER BY id ASC"
+        );
+        Assert(rInter.RowCount() == 3 && rInter.GetInt(0, 0) == 1 && rInter.GetInt(2, 0) == 3, "INTERSECT");
+
+        DbResult rExcept = conn.Query(
+            "SELECT id FROM emp WHERE dept = 'eng' EXCEPT SELECT id FROM emp WHERE salary >= 180 ORDER BY id ASC"
+        );
+        Assert(rExcept.RowCount() == 1 && rExcept.GetInt(0, 0) == 4, "EXCEPT");
+
+        // 5. 派生表 + IN (SELECT ...) + EXISTS (SELECT ...)
+        DbResult rDer = conn.Query(
+            "SELECT sub.dept, sub.mx FROM (SELECT dept, MAX(salary) AS mx FROM emp GROUP BY dept) AS sub WHERE sub.mx >= 150 ORDER BY sub.mx DESC"
+        );
+        Assert(rDer.RowCount() == 2 && rDer.GetString(0, 0) == "eng" && rDer.GetInt(0, 1) == 200, "derived table");
+
+        DbResult rIn = conn.Query(
+            "SELECT name FROM emp WHERE id IN (SELECT mgr_id FROM emp WHERE mgr_id > 0) ORDER BY id ASC"
+        );
+        Assert(rIn.RowCount() == 3 && rIn.GetString(0, 0) == "Alice" && rIn.GetString(1, 0) == "Bob" && rIn.GetString(2, 0) == "Eve", "IN subquery");
+
+        DbResult rEx = conn.Query(
+            "SELECT COUNT(*) FROM emp WHERE EXISTS (SELECT 1 FROM emp WHERE dept = 'ops') AND NOT EXISTS (SELECT 1 FROM emp WHERE dept = 'ghost')"
+        );
+        Assert(rEx.RowCount() == 1 && rEx.GetInt(0, 0) == 8, "EXISTS / NOT EXISTS");
+
+        // 6. 多列 GROUP BY + HAVING（含聚合与别名）+ 参数绑定
+        DbResult rGbHav = conn.Query(
+            "SELECT dept, tier, COUNT(*) AS cnt, SUM(salary) AS tot FROM emp GROUP BY dept, tier HAVING COUNT(*) >= ? AND SUM(salary) > 250 ORDER BY tot DESC",
+            DbParams.Of(2)
+        );
+        Assert(rGbHav.RowCount() == 3, "multi-col GROUP BY + HAVING rows: " + Convert.ToString(rGbHav.RowCount()));
+        Assert(rGbHav.GetString(0, 0) == "eng" && rGbHav.GetInt(0, 1) == 1 && rGbHav.GetInt(0, 3) == 380, "HAVING row 0");
+        Assert(rGbHav.GetString(1, 0) == "eng" && rGbHav.GetInt(1, 1) == 2 && rGbHav.GetInt(1, 3) == 300, "HAVING row 1");
+        Assert(rGbHav.GetString(2, 0) == "sales" && rGbHav.GetInt(2, 1) == 1 && rGbHav.GetInt(2, 3) == 280, "HAVING row 2");
+
+        // 7. 窗口函数：ROW_NUMBER / RANK / DENSE_RANK / SUM OVER / LAG / LEAD
+        DbResult rWin = conn.Query(
+            "SELECT name, salary, " +
+            "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id ASC) AS rn, " +
+            "RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS rk, " +
+            "DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS drk, " +
+            "SUM(salary) OVER (PARTITION BY dept ORDER BY salary DESC) AS rsum, " +
+            "LAG(salary, 1, 0) OVER (PARTITION BY dept ORDER BY salary DESC, id ASC) AS prev_sal, " +
+            "LEAD(salary, 1, -1) OVER (PARTITION BY dept ORDER BY salary DESC, id ASC) AS next_sal " +
+            "FROM emp WHERE dept = 'eng' ORDER BY rn ASC"
+        );
+        Assert(rWin.RowCount() == 4, "window eng rows");
+        // Alice:200 rn=1 rk=1 drk=1 rsum=200 prev=0 next=180
+        Assert(rWin.GetString(0, 0) == "Alice" && rWin.GetInt(0, 2) == 1 && rWin.GetInt(0, 3) == 1 && rWin.GetInt(0, 4) == 1 && rWin.GetInt(0, 5) == 200 && rWin.GetInt(0, 6) == 0 && rWin.GetInt(0, 7) == 180, "window row 0 Alice");
+        // Bob:180 rn=2 rk=2 drk=2 rsum=560 (RANGE ties!) prev=200 next=180
+        Assert(rWin.GetString(1, 0) == "Bob" && rWin.GetInt(1, 2) == 2 && rWin.GetInt(1, 3) == 2 && rWin.GetInt(1, 4) == 2 && rWin.GetInt(1, 5) == 560 && rWin.GetInt(1, 6) == 200 && rWin.GetInt(1, 7) == 180, "window row 1 Bob");
+        // Carol:180 rn=3 rk=2 drk=2 rsum=560 prev=180 next=120
+        Assert(rWin.GetString(2, 0) == "Carol" && rWin.GetInt(2, 2) == 3 && rWin.GetInt(2, 3) == 2 && rWin.GetInt(2, 4) == 2 && rWin.GetInt(2, 5) == 560 && rWin.GetInt(2, 6) == 180 && rWin.GetInt(2, 7) == 120, "window row 2 Carol");
+        // Dave:120 rn=4 rk=4 drk=3 rsum=680 prev=180 next=-1
+        Assert(rWin.GetString(3, 0) == "Dave" && rWin.GetInt(3, 2) == 4 && rWin.GetInt(3, 3) == 4 && rWin.GetInt(3, 4) == 3 && rWin.GetInt(3, 5) == 680 && rWin.GetInt(3, 6) == 180 && rWin.GetInt(3, 7) == -1, "window row 3 Dave");
+
+        // 8. CASE WHEN + 标量函数 + 算术 + 字符串拼接 ||
+        DbResult rExpr = conn.Query(
+            "SELECT UPPER(SUBSTR(name, 1, 3)) || '-' || LOWER(dept) AS code, " +
+            "CASE WHEN salary >= 180 THEN 'S' WHEN salary >= 130 THEN 'A' ELSE 'B' END AS grade, " +
+            "ABS(salary - 200) AS diff, LENGTH(name) AS nlen, COALESCE(NULL, IFNULL(NULL, 'ok')) AS cf, ROUND(salary / 3, 2) AS r3 " +
+            "FROM emp WHERE id = 4"
+        );
+        Assert(rExpr.RowCount() == 1, "expr row");
+        Assert(rExpr.GetString(0, 0) == "DAV-eng", "UPPER+SUBSTR+||+LOWER: " + rExpr.GetString(0, 0));
+        Assert(rExpr.GetString(0, 1) == "B", "CASE WHEN grade");
+        Assert(rExpr.GetInt(0, 2) == 80, "ABS(120 - 200)");
+        Assert(rExpr.GetInt(0, 3) == 4, "LENGTH('Dave')");
+        Assert(rExpr.GetString(0, 4) == "ok", "COALESCE/IFNULL");
+        Assert(rExpr.GetInt(0, 5) == 40, "ROUND(120 / 3, 2)");
+
+        // 9. DROP VIEW IF EXISTS
+        conn.Execute("DROP VIEW v_eng");
+        conn.Execute("DROP VIEW IF EXISTS v_nonexistent");
+        conn.Close();
+
+        CleanupDir(dir);
+        Console.WriteLine("PASS_V7_ADVANCED_SQL");
+    }
+
+    public static void Main(string[] args) {
+        TestZtabV3OutOfRamBigTable();
+        TestAdvancedSql();
+        Console.WriteLine("ALL_CUBE_V7_TESTS_PASSED");
+    }
+}

@@ -255,6 +255,12 @@ public partial class ZanDatabase {
                             } else if (rt.tableDirty) {
                                 rt.file.Sync();
                             }
+                        } else if (rt.isBlockCompact) {
+                            if (rt.blockFooterDirty) {
+                                rt.FlushBlockCompactFooterLocked(true);
+                            } else if (rt.tableDirty) {
+                                rt.file.Sync();
+                            }
                         } else {
                             rt.WriteHeaderLocked();
                             rt.file.Sync();
@@ -565,6 +571,10 @@ public partial class ZanDatabase {
                 rt.tableDirty = true;
                 return;
             }
+        }
+        if (rt.isBlockCompact) {
+            rt.WriteBlockCompactSingleRowLocked(id, data, count);
+            return;
         }
         long off = rt.dataOffset + (long)(id - 1) * (long)rt.schema.rowBytes;
         Mutex.Lock(rt.ioMtx);

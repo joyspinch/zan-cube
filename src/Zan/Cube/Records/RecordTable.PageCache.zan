@@ -138,8 +138,10 @@ public partial class RecordTable {
         try {
             this.directCapBytes = capBytes > 0L ? capBytes : 0L;
             if (this.rowCache != null) { this.rowCache.SetCap(capBytes); }
-            this.DirectBufResetLocked();
-            this.DirectBufLoadAllLocked();
+            if (!this.isBlockCompact && !this.isCompactOnDisk) {
+                this.DirectBufResetLocked();
+                this.DirectBufLoadAllLocked();
+            }
         } finally {
             this.ExitTableWrite();
         }
@@ -337,7 +339,7 @@ public partial class RecordTable {
         }
     }
 
-    // 在读锁下优先走扁平热表直读缓冲，超出预算再走 64 分片页缓存。
+    // 在读锁下优先走扁平热表直读缓冲，超出预算再走 ZTAB v3 块缓存或 64 分片页缓存。
     internal bool ReadRowBytesCachedLocked(int id, byte[] dst) {
         int rbytes = this.schema.rowBytes;
         nint ptr = this.directPtr;
@@ -345,6 +347,9 @@ public partial class RecordTable {
             NativeMemory.Copy((nint)dst, ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
             this.RecordDirectHit(RecordTable.CurrentReadStripe());
             return true;
+        }
+        if (this.isBlockCompact) {
+            return this.ReadBlockRowCachedLocked(id, dst);
         }
         long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
         BlockCache c = this.rowCache;
@@ -495,6 +500,9 @@ public partial class RecordTable {
                 this.RecordDirectHit(stripe);
                 return true;
             }
+            if (this.isBlockCompact) {
+                return this.TryReadBlockInt32Locked(id, colOffset, out value);
+            }
             long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
             BlockCache c = this.rowCache;
             if (c != null && rbytes <= ROW_PAGE_SIZE) {
@@ -588,6 +596,9 @@ public partial class RecordTable {
                 this.RecordDirectHit(stripe);
                 return true;
             }
+            if (this.isBlockCompact) {
+                return this.TryReadBlockInt64Locked(id, colOffset, out value);
+            }
             long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
             BlockCache c = this.rowCache;
             if (c != null && rbytes <= ROW_PAGE_SIZE) {
@@ -652,47 +663,88 @@ public partial class RecordTable {
         this.ScanOrdered(false, 0, 0, visitor, true);
     }
 
-    // 直读缓冲零委托展开 SUM(Int64) 聚合：单次读锁 + 紧密 Span<byte> 顺序循环
+    // 零委托展开 SUM(Int64) 聚合：热表直扫 directPtr，超内存大表走 ZTAB v3 块流式或 256 KiB 分块直扫
     public bool TrySumInt64Direct(int colOffset, out long sum) {
         sum = 0L;
         int stripe = RecordTable.CurrentReadStripe();
         this.readStripes[stripe].EnterRead();
         try {
             if (!this.IsOpen() || this.schema == null) { return false; }
+            int rbytes = this.schema.rowBytes;
+            if (colOffset < 1 || colOffset + 8 > rbytes) { return false; }
+            int total = this.totalRows;
+            if (total == 0) { return true; }
             nint ptr = this.directPtr;
             int drows = this.directRows;
-            int rbytes = this.schema.rowBytes;
-            if (ptr == (nint)0 || drows != this.totalRows || colOffset < 1 || colOffset + 8 > rbytes) {
-                return false;
-            }
-            if (drows == 0) { return true; }
-            int totalBytes = drows * rbytes;
-            Span<byte> sp = new Span<byte>(ptr, totalBytes);
-            long acc = 0L;
-            int baseOff = 0;
-            while (baseOff < totalBytes) {
-                if (sp[baseOff] != 0) {
-                    int o = baseOff + colOffset;
-                    long v = ((long)sp[o] & 255L)
-                           | (((long)sp[o + 1] & 255L) << 8)
-                           | (((long)sp[o + 2] & 255L) << 16)
-                           | (((long)sp[o + 3] & 255L) << 24)
-                           | (((long)sp[o + 4] & 255L) << 32)
-                           | (((long)sp[o + 5] & 255L) << 40)
-                           | (((long)sp[o + 6] & 255L) << 48)
-                           | (((long)sp[o + 7] & 255L) << 56);
-                    acc = acc + v;
+            if (ptr != (nint)0 && drows == total) {
+                int totalBytes = drows * rbytes;
+                Span<byte> sp = new Span<byte>(ptr, totalBytes);
+                long acc = 0L;
+                int baseOff = 0;
+                while (baseOff < totalBytes) {
+                    if (sp[baseOff] != 0) {
+                        int o = baseOff + colOffset;
+                        long v = ((long)sp[o] & 255L)
+                               | (((long)sp[o + 1] & 255L) << 8)
+                               | (((long)sp[o + 2] & 255L) << 16)
+                               | (((long)sp[o + 3] & 255L) << 24)
+                               | (((long)sp[o + 4] & 255L) << 32)
+                               | (((long)sp[o + 5] & 255L) << 40)
+                               | (((long)sp[o + 6] & 255L) << 48)
+                               | (((long)sp[o + 7] & 255L) << 56);
+                        acc = acc + v;
+                    }
+                    baseOff = baseOff + rbytes;
                 }
-                baseOff = baseOff + rbytes;
+                sum = acc;
+                return true;
             }
-            sum = acc;
-            return true;
+            if (this.isBlockCompact) {
+                return this.TrySumInt64BlockCompactLocked(colOffset, out sum);
+            }
+            int chunkRows = 262144 / rbytes;
+            if (chunkRows < 1) { chunkRows = 1; }
+            if (chunkRows > total) { chunkRows = total; }
+            ByteBuffer cbuf = ByteBuffer.Alloc(chunkRows * rbytes);
+            try {
+                long acc = 0L;
+                int done = 0;
+                while (done < total) {
+                    int batch = total - done;
+                    if (batch > chunkRows) { batch = chunkRows; }
+                    int bytes = batch * rbytes;
+                    long off = this.dataOffset + (long)done * (long)rbytes;
+                    if (this.file.ReadRaw(off, cbuf.Raw(), bytes) != bytes) { return false; }
+                    Span<byte> sp = new Span<byte>(cbuf.Raw(), bytes);
+                    int baseOff = 0;
+                    while (baseOff < bytes) {
+                        if (sp[baseOff] != 0) {
+                            int o = baseOff + colOffset;
+                            long v = ((long)sp[o] & 255L)
+                                   | (((long)sp[o + 1] & 255L) << 8)
+                                   | (((long)sp[o + 2] & 255L) << 16)
+                                   | (((long)sp[o + 3] & 255L) << 24)
+                                   | (((long)sp[o + 4] & 255L) << 32)
+                                   | (((long)sp[o + 5] & 255L) << 40)
+                                   | (((long)sp[o + 6] & 255L) << 48)
+                                   | (((long)sp[o + 7] & 255L) << 56);
+                            acc = acc + v;
+                        }
+                        baseOff = baseOff + rbytes;
+                    }
+                    done = done + batch;
+                }
+                sum = acc;
+                return true;
+            } finally {
+                cbuf.Free();
+            }
         } finally {
             this.readStripes[stripe].ExitRead();
         }
     }
 
-    // 直读缓冲零委托展开多聚合（SUM / MIN / MAX / COUNT）
+    // 零委托展开多聚合（SUM / MIN / MAX / COUNT）：热表直扫 directPtr，超内存大表流式分块直扫
     public bool TryAggInt64Direct(int colOffset, out long sum, out long minVal, out long maxVal, out long count) {
         sum = 0L;
         minVal = 0L;
@@ -702,48 +754,103 @@ public partial class RecordTable {
         this.readStripes[stripe].EnterRead();
         try {
             if (!this.IsOpen() || this.schema == null) { return false; }
+            int rbytes = this.schema.rowBytes;
+            if (colOffset < 1 || colOffset + 8 > rbytes) { return false; }
+            int total = this.totalRows;
+            if (total == 0) { return true; }
             nint ptr = this.directPtr;
             int drows = this.directRows;
-            int rbytes = this.schema.rowBytes;
-            if (ptr == (nint)0 || drows != this.totalRows || colOffset < 1 || colOffset + 8 > rbytes) {
-                return false;
-            }
-            if (drows == 0) { return true; }
-            int totalBytes = drows * rbytes;
-            Span<byte> sp = new Span<byte>(ptr, totalBytes);
-            long acc = 0L;
-            long mn = 0L;
-            long mx = 0L;
-            long cnt = 0L;
-            int baseOff = 0;
-            while (baseOff < totalBytes) {
-                if (sp[baseOff] != 0) {
-                    int o = baseOff + colOffset;
-                    long v = ((long)sp[o] & 255L)
-                           | (((long)sp[o + 1] & 255L) << 8)
-                           | (((long)sp[o + 2] & 255L) << 16)
-                           | (((long)sp[o + 3] & 255L) << 24)
-                           | (((long)sp[o + 4] & 255L) << 32)
-                           | (((long)sp[o + 5] & 255L) << 40)
-                           | (((long)sp[o + 6] & 255L) << 48)
-                           | (((long)sp[o + 7] & 255L) << 56);
-                    acc = acc + v;
-                    if (cnt == 0L) {
-                        mn = v;
-                        mx = v;
-                    } else {
-                        if (v < mn) { mn = v; }
-                        if (v > mx) { mx = v; }
+            if (ptr != (nint)0 && drows == total) {
+                int totalBytes = drows * rbytes;
+                Span<byte> sp = new Span<byte>(ptr, totalBytes);
+                long acc = 0L;
+                long mn = 0L;
+                long mx = 0L;
+                long cnt = 0L;
+                int baseOff = 0;
+                while (baseOff < totalBytes) {
+                    if (sp[baseOff] != 0) {
+                        int o = baseOff + colOffset;
+                        long v = ((long)sp[o] & 255L)
+                               | (((long)sp[o + 1] & 255L) << 8)
+                               | (((long)sp[o + 2] & 255L) << 16)
+                               | (((long)sp[o + 3] & 255L) << 24)
+                               | (((long)sp[o + 4] & 255L) << 32)
+                               | (((long)sp[o + 5] & 255L) << 40)
+                               | (((long)sp[o + 6] & 255L) << 48)
+                               | (((long)sp[o + 7] & 255L) << 56);
+                        acc = acc + v;
+                        if (cnt == 0L) {
+                            mn = v;
+                            mx = v;
+                        } else {
+                            if (v < mn) { mn = v; }
+                            if (v > mx) { mx = v; }
+                        }
+                        cnt = cnt + 1L;
                     }
-                    cnt = cnt + 1L;
+                    baseOff = baseOff + rbytes;
                 }
-                baseOff = baseOff + rbytes;
+                sum = acc;
+                minVal = mn;
+                maxVal = mx;
+                count = cnt;
+                return true;
             }
-            sum = acc;
-            minVal = mn;
-            maxVal = mx;
-            count = cnt;
-            return true;
+            if (this.isBlockCompact) {
+                return this.TryAggInt64BlockCompactLocked(colOffset, out sum, out minVal, out maxVal, out count);
+            }
+            int chunkRows = 262144 / rbytes;
+            if (chunkRows < 1) { chunkRows = 1; }
+            if (chunkRows > total) { chunkRows = total; }
+            ByteBuffer cbuf = ByteBuffer.Alloc(chunkRows * rbytes);
+            try {
+                long acc = 0L;
+                long mn = 0L;
+                long mx = 0L;
+                long cnt = 0L;
+                int done = 0;
+                while (done < total) {
+                    int batch = total - done;
+                    if (batch > chunkRows) { batch = chunkRows; }
+                    int bytes = batch * rbytes;
+                    long off = this.dataOffset + (long)done * (long)rbytes;
+                    if (this.file.ReadRaw(off, cbuf.Raw(), bytes) != bytes) { return false; }
+                    Span<byte> sp = new Span<byte>(cbuf.Raw(), bytes);
+                    int baseOff = 0;
+                    while (baseOff < bytes) {
+                        if (sp[baseOff] != 0) {
+                            int o = baseOff + colOffset;
+                            long v = ((long)sp[o] & 255L)
+                                   | (((long)sp[o + 1] & 255L) << 8)
+                                   | (((long)sp[o + 2] & 255L) << 16)
+                                   | (((long)sp[o + 3] & 255L) << 24)
+                                   | (((long)sp[o + 4] & 255L) << 32)
+                                   | (((long)sp[o + 5] & 255L) << 40)
+                                   | (((long)sp[o + 6] & 255L) << 48)
+                                   | (((long)sp[o + 7] & 255L) << 56);
+                            acc = acc + v;
+                            if (cnt == 0L) {
+                                mn = v;
+                                mx = v;
+                            } else {
+                                if (v < mn) { mn = v; }
+                                if (v > mx) { mx = v; }
+                            }
+                            cnt = cnt + 1L;
+                        }
+                        baseOff = baseOff + rbytes;
+                    }
+                    done = done + batch;
+                }
+                sum = acc;
+                minVal = mn;
+                maxVal = mx;
+                count = cnt;
+                return true;
+            } finally {
+                cbuf.Free();
+            }
         } finally {
             this.readStripes[stripe].ExitRead();
         }
