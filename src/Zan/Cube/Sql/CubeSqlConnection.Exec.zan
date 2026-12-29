@@ -12,9 +12,6 @@ public partial class CubeSqlConnection {
     }
 
     private static long EvalInt(CubeSqlVal v, DbParams prms) {
-        if (v.kind == CubeSqlVal.KIND_INT) { return v.ival; }
-        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return (long)v.dval; }
-        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval.Length > 0 ? Convert.ToInt64(v.sval) : 0L; }
         if (v.kind == CubeSqlVal.KIND_PARAM) {
             int k = prms.KindAt(v.paramIdx);
             if (k == DbParams.KindInt) { return prms.IntAt(v.paramIdx); }
@@ -23,14 +20,15 @@ public partial class CubeSqlConnection {
                 string t = prms.TextAt(v.paramIdx);
                 return t.Length > 0 ? Convert.ToInt64(t) : 0L;
             }
+            return 0L;
         }
+        if (v.kind == CubeSqlVal.KIND_INT) { return v.ival; }
+        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return (long)v.dval; }
+        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval.Length > 0 ? Convert.ToInt64(v.sval) : 0L; }
         return 0L;
     }
 
     private static double EvalDouble(CubeSqlVal v, DbParams prms) {
-        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return v.dval; }
-        if (v.kind == CubeSqlVal.KIND_INT) { return (double)v.ival; }
-        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval.Length > 0 ? v.sval.ToDouble() : 0.0; }
         if (v.kind == CubeSqlVal.KIND_PARAM) {
             int k = prms.KindAt(v.paramIdx);
             if (k == DbParams.KindDouble) { return prms.DoubleAt(v.paramIdx); }
@@ -39,15 +37,19 @@ public partial class CubeSqlConnection {
                 string t = prms.TextAt(v.paramIdx);
                 return t.Length > 0 ? t.ToDouble() : 0.0;
             }
+            return 0.0;
         }
+        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return v.dval; }
+        if (v.kind == CubeSqlVal.KIND_INT) { return (double)v.ival; }
+        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval.Length > 0 ? v.sval.ToDouble() : 0.0; }
         return 0.0;
     }
 
     private static string EvalText(CubeSqlVal v, DbParams prms) {
+        if (v.kind == CubeSqlVal.KIND_PARAM) { return prms.AsText(v.paramIdx); }
         if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval; }
         if (v.kind == CubeSqlVal.KIND_INT) { return Convert.ToString(v.ival); }
         if (v.kind == CubeSqlVal.KIND_DOUBLE) { return Convert.ToString(v.dval); }
-        if (v.kind == CubeSqlVal.KIND_PARAM) { return prms.AsText(v.paramIdx); }
         return "";
     }
 
@@ -128,29 +130,33 @@ public partial class CubeSqlConnection {
     private static void AppendCellFromColumn(RecordRow row, RecordColumn col, List<DbCell> cells, List<string> texts) {
         int dt = col.dataType;
         DbCell c = new DbCell();
-        if (dt == RecordDataType.Int32) {
-            c.kind = 1;
-            c.ival = (long)row.GetInt32Fast(col);
-            cells.Add(c);
-            texts.Add("");
-        } else if (dt == RecordDataType.Int64) {
+        if (dt == RecordDataType.Int64) {
             c.kind = 1;
             c.ival = row.GetInt64Fast(col);
             cells.Add(c);
             texts.Add("");
-        } else if (dt == RecordDataType.Bool) {
+        } else if (dt == RecordDataType.Int32) {
             c.kind = 1;
-            c.ival = row.GetBool(col.name) ? 1L : 0L;
+            c.ival = (long)row.GetInt32Fast(col);
             cells.Add(c);
             texts.Add("");
-        } else if (dt == RecordDataType.Float32) {
+        } else if (dt == RecordDataType.VarStr) {
             c.kind = 2;
             cells.Add(c);
-            texts.Add(Convert.ToString((double)row.GetFloat32(col.name)));
+            texts.Add(row.GetVarStrFast(col));
+        } else if (dt == RecordDataType.Bool) {
+            c.kind = 1;
+            c.ival = row.GetBoolFast(col) ? 1L : 0L;
+            cells.Add(c);
+            texts.Add("");
         } else if (dt == RecordDataType.Float64) {
             c.kind = 2;
             cells.Add(c);
-            texts.Add(Convert.ToString(row.GetFloat64(col.name)));
+            texts.Add(Convert.ToString(row.GetFloat64Fast(col)));
+        } else if (dt == RecordDataType.Float32) {
+            c.kind = 2;
+            cells.Add(c);
+            texts.Add(Convert.ToString((double)row.GetFloat32Fast(col)));
         } else {
             c.kind = 2;
             cells.Add(c);
@@ -656,9 +662,7 @@ public partial class CubeSqlConnection {
                                 byte[] copy = new byte[schema.rowBytes];
                                 Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
                                 RecordRow snap = new RecordRow(schema, copy, 0, true, rt);
-                                if (row.varStrs != null && row.varStrs.Count > 0) {
-                                    foreach (string vk in row.varStrs) { snap.SetVarStr(vk, row.varStrs[vk]); }
-                                }
+                                row.CopyPendingVarStrsTo(snap);
                                 if (row.blobs != null && row.blobs.Count > 0) {
                                     foreach (string bk in row.blobs) { snap.SetBlob(bk, row.blobs[bk]); }
                                 }
@@ -1027,8 +1031,28 @@ public partial class CubeSqlConnection {
         if (plan.fastPkEq && plan.fastPkVal != null && !plan.hasAggregate && plan.groupByCol.Length == 0) {
             int id = (int)CubeSqlConnection.EvalInt(plan.fastPkVal, prms);
             RecordRow? row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
-            List<string> outNames = this.ExpandSelectColumnNames(sel, schema);
             DbResult res = new DbResult();
+            if (sel.Count == 1 && sel[0].kind == CubeSqlSelectItem.SEL_STAR) {
+                bool hasIdCol = schema.FindColumn("id") != null;
+                int ncols = schema.columns.Count + (hasIdCol ? 0 : 1);
+                res.SetColumnCount(ncols);
+                if (!hasIdCol) { res.AddColumnName("id"); }
+                for (int c = 0; c < schema.columns.Count; c = c + 1) { res.AddColumnName(schema.columns[c].name); }
+                if (row != null) {
+                    List<DbCell> cells = new List<DbCell>(ncols);
+                    List<string> texts = new List<string>(ncols);
+                    if (!hasIdCol) {
+                        DbCell idc = new DbCell(); idc.kind = 1; idc.ival = (long)id;
+                        cells.Add(idc); texts.Add("");
+                    }
+                    for (int c = 0; c < schema.columns.Count; c = c + 1) {
+                        CubeSqlConnection.AppendCellFromColumn(row, schema.columns[c], cells, texts);
+                    }
+                    res.AddRowCells(cells, texts);
+                }
+                return res;
+            }
+            List<string> outNames = this.ExpandSelectColumnNames(sel, schema);
             res.SetColumnCount(outNames.Count);
             for (int c = 0; c < outNames.Count; c = c + 1) { res.AddColumnName(outNames[c]); }
             if (row != null) {
@@ -1571,8 +1595,9 @@ public partial class CubeSqlConnection {
     }
 
     private void AppendProjectedRow(DbResult res, List<CubeSqlSelectItem> sel, RecordSchema schema, RecordRow row, int rowId) {
-        List<DbCell> cells = new List<DbCell>();
-        List<string> texts = new List<string>();
+        int initCap = res.ColumnCount() > 0 ? res.ColumnCount() : sel.Count;
+        List<DbCell> cells = new List<DbCell>(initCap);
+        List<string> texts = new List<string>(initCap);
         bool hasIdCol = schema.FindColumn("id") != null;
         for (int i = 0; i < sel.Count; i = i + 1) {
             CubeSqlSelectItem it = sel[i];

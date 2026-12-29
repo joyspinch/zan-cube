@@ -1121,6 +1121,50 @@ public partial class RecordTable {
         return buf;
     }
 
+    // 零中间 byte[] 分配直读 .zblob UTF-8 字符串（命中 4 KiB BlockCache 时直接解码返回）
+    public string ReadBlobStringLocked(long offset, int len) {
+        if (len <= 0 || len > 67108864 || offset < (long)BLOB_HEADER_SIZE) { return ""; }
+        if (this.blobFile == null || !this.blobFile.IsOpen()) {
+            this.OpenOrCreateBlobFileLocked();
+        }
+        if (this.blobFile == null || !this.blobFile.IsOpen()) { return ""; }
+        if (offset + (long)len > this.blobTotalBytes && offset + (long)len > (long)this.blobFile.Size()) {
+            return "";
+        }
+        BlockCache bc = this.blobCache;
+        if (bc != null && len <= RecordTable.ROW_PAGE_SIZE) {
+            long pageNo = offset >> 12;
+            int inPage = (int)(offset & 4095L);
+            if (inPage + len <= RecordTable.ROW_PAGE_SIZE) {
+                string cached = "";
+                if (bc.TryReadStringSlice(pageNo, inPage, len, out cached)) {
+                    return cached;
+                }
+                ByteBuffer pbuf = ByteBuffer.Alloc(RecordTable.ROW_PAGE_SIZE);
+                int got = this.blobFile.ReadRaw(pageNo << 12, pbuf.Raw(), RecordTable.ROW_PAGE_SIZE);
+                if (got >= inPage + len) {
+                    pbuf.SetLength(got);
+                    CachePin inserted = bc.Insert(pageNo, pbuf);
+                    if (inserted != null) {
+                        try {
+                            if (inPage + len <= inserted.size) {
+                                return inserted.buf.Str(inPage, len);
+                            }
+                        } finally {
+                            bc.Release(inserted);
+                        }
+                    }
+                } else {
+                    pbuf.Free();
+                }
+            }
+        }
+        byte[] buf = new byte[len];
+        int n = this.blobFile.ReadRaw(offset, (nint)buf, len);
+        if (n != len) { return ""; }
+        return Encoding.GetString(buf, 0, len);
+    }
+
     private static void StoreBlobRef(byte[] data, int off, int bOff, int bLen) {
         data[off] = (byte)(bOff & 255);
         data[off + 1] = (byte)((bOff >> 8) & 255);
@@ -1168,33 +1212,65 @@ public partial class RecordTable {
     // 辅助：仅遍历脏变长列；7B SSO 内联、原地旧槽覆写、多列新 Blob 合并为单次 WriteAt
     public void FlushRowBlobsLocked(RecordRow row) {
         if (row == null || this.schema == null) { return; }
+        bool hasF = row.fastVarCols != null && row.fastVarCols.Count > 0;
         bool hasV = row.varStrs != null && row.varStrs.Count > 0;
         bool hasB = row.blobs != null && row.blobs.Count > 0;
-        if (!hasV && !hasB) { return; }
+        if (!hasF && !hasV && !hasB) { return; }
 
         List<int> pendColOffs = null;
         List<byte[]> pendBytes = null;
         int pendTotal = 0;
 
+        if (hasF) {
+            int fn = row.fastVarCols.Count;
+            for (int i = 0; i < fn; i = i + 1) {
+                RecordColumn col = row.fastVarCols[i];
+                if (col == null || col.dataType != RecordDataType.VarStr) { continue; }
+                string s = row.fastVarVals[i];
+                int blen = s != null ? s.Length : 0;
+                if (blen <= 7) {
+                    int off = col.offset;
+                    if (blen > 0) { Buffer.CopyString(s, 0, row.data, off, blen); }
+                    for (int k = blen; k < 7; k = k + 1) { row.data[off + k] = 0; }
+                    row.data[off + 7] = (byte)(128 | blen);
+                } else {
+                    byte[] bytes = new byte[blen];
+                    Buffer.CopyString(s, 0, bytes, 0, blen);
+                    if (!this.TryOverwriteBlobInPlaceLocked(row, col.offset, bytes)) {
+                        if (pendColOffs == null) {
+                            pendColOffs = new List<int>();
+                            pendBytes = new List<byte[]>();
+                        }
+                        pendColOffs.Add(col.offset);
+                        pendBytes.Add(bytes);
+                        pendTotal = pendTotal + blen;
+                    }
+                }
+            }
+        }
         if (hasV) {
             foreach (string colName in row.varStrs) {
                 RecordColumn col = this.schema.FindColumn(colName);
                 if (col == null || col.dataType != RecordDataType.VarStr) { continue; }
                 string s = row.varStrs[colName];
-                byte[] bytes = s != null && s.Length > 0 ? Encoding.GetBytes(s) : new byte[0];
-                if (bytes.Length <= 7) {
+                int blen = s != null ? s.Length : 0;
+                if (blen <= 7) {
                     int off = col.offset;
-                    for (int k = 0; k < bytes.Length; k = k + 1) { row.data[off + k] = bytes[k]; }
-                    for (int k = bytes.Length; k < 7; k = k + 1) { row.data[off + k] = 0; }
-                    row.data[off + 7] = (byte)(128 | bytes.Length);
-                } else if (!this.TryOverwriteBlobInPlaceLocked(row, col.offset, bytes)) {
-                    if (pendColOffs == null) {
-                        pendColOffs = new List<int>();
-                        pendBytes = new List<byte[]>();
+                    if (blen > 0) { Buffer.CopyString(s, 0, row.data, off, blen); }
+                    for (int k = blen; k < 7; k = k + 1) { row.data[off + k] = 0; }
+                    row.data[off + 7] = (byte)(128 | blen);
+                } else {
+                    byte[] bytes = new byte[blen];
+                    Buffer.CopyString(s, 0, bytes, 0, blen);
+                    if (!this.TryOverwriteBlobInPlaceLocked(row, col.offset, bytes)) {
+                        if (pendColOffs == null) {
+                            pendColOffs = new List<int>();
+                            pendBytes = new List<byte[]>();
+                        }
+                        pendColOffs.Add(col.offset);
+                        pendBytes.Add(bytes);
+                        pendTotal = pendTotal + blen;
                     }
-                    pendColOffs.Add(col.offset);
-                    pendBytes.Add(bytes);
-                    pendTotal = pendTotal + bytes.Length;
                 }
             }
         }
@@ -1249,121 +1325,167 @@ public partial class RecordTable {
         }
     }
 
-    // 批量装载专用：256 KiB 聚合缓冲刷盘全批次 .zblob，将百万级系统调用压缩至百次以内
+    // 批量装载专用：256 KiB 聚合缓冲 + Buffer.CopyString 零中间 byte[] 分配刷盘全批次 .zblob
     private void FlushRowsBlobsBulkLocked(List<RecordRow> rows) {
         if (rows == null || rows.Count == 0 || this.schema == null) { return; }
         int stageCap = 262144;
-        ByteBuffer stage = ByteBuffer.Alloc(stageCap);
+        byte[] stage = new byte[stageCap];
         long stageBaseOff = 0L;
         int stageLen = 0;
         bool blobOpened = false;
-        try {
-            int n = rows.Count;
-            for (int i = 0; i < n; i = i + 1) {
-                RecordRow r = rows[i];
-                bool hasV = r.varStrs != null && r.varStrs.Count > 0;
-                bool hasB = r.blobs != null && r.blobs.Count > 0;
-                if (!hasV && !hasB) { continue; }
-                if (hasV) {
-                    foreach (string colName in r.varStrs) {
-                        RecordColumn col = this.schema.FindColumn(colName);
-                        if (col == null || col.dataType != RecordDataType.VarStr) { continue; }
-                        string s = r.varStrs[colName];
-                        byte[] bytes = s != null && s.Length > 0 ? Encoding.GetBytes(s) : new byte[0];
-                        if (bytes.Length <= 7) {
-                            int off = col.offset;
-                            for (int k = 0; k < bytes.Length; k = k + 1) { r.data[off + k] = bytes[k]; }
-                            for (int k = bytes.Length; k < 7; k = k + 1) { r.data[off + k] = 0; }
-                            r.data[off + 7] = (byte)(128 | bytes.Length);
-                        } else {
-                            if (!blobOpened) {
-                                if (this.blobFile == null || !this.blobFile.IsOpen()) { this.OpenOrCreateBlobFileLocked(); }
-                                stageBaseOff = this.blobTotalBytes;
-                                blobOpened = true;
-                            }
-                            int blen = bytes.Length;
-                            if (stageLen + blen > stageCap) {
-                                if (stageLen > 0) {
-                                    this.RequireIo(this.blobFile.WriteAt(stageBaseOff, stage.Raw(), stageLen) == stageLen, "write bulk blob stage", this.blobFile);
-                                    this.InvalidateBlobPagesLocked(stageBaseOff, stageLen);
-                                    stageBaseOff = stageBaseOff + (long)stageLen;
-                                    stageLen = 0;
-                                }
-                            }
-                            if (blen > stageCap) {
-                                if (stageBaseOff > 2147483647L || stageBaseOff + (long)blen > 2147483647L) {
-                                    throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
-                                }
-                                this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)bytes, blen) == blen, "write bulk big blob", this.blobFile);
-                                this.InvalidateBlobPagesLocked(stageBaseOff, blen);
-                                RecordTable.StoreBlobRef(r.data, col.offset, (int)stageBaseOff, blen);
-                                stageBaseOff = stageBaseOff + (long)blen;
-                            } else {
-                                long targetOff = stageBaseOff + (long)stageLen;
-                                if (targetOff > 2147483647L || targetOff + (long)blen > 2147483647L) {
-                                    throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
-                                }
-                                NativeMemory.Copy(stage.Raw() + (nint)stageLen, (nint)bytes, blen);
-                                RecordTable.StoreBlobRef(r.data, col.offset, (int)targetOff, blen);
-                                stageLen = stageLen + blen;
+        int n = rows.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            RecordRow r = rows[i];
+            bool hasF = r.fastVarCols != null && r.fastVarCols.Count > 0;
+            bool hasV = r.varStrs != null && r.varStrs.Count > 0;
+            bool hasB = r.blobs != null && r.blobs.Count > 0;
+            if (!hasF && !hasV && !hasB) { continue; }
+            if (hasF) {
+                int fn = r.fastVarCols.Count;
+                for (int j = 0; j < fn; j = j + 1) {
+                    RecordColumn col = r.fastVarCols[j];
+                    if (col == null || col.dataType != RecordDataType.VarStr) { continue; }
+                    string s = r.fastVarVals[j];
+                    int blen = s != null ? s.Length : 0;
+                    if (blen <= 7) {
+                        int off = col.offset;
+                        if (blen > 0) { Buffer.CopyString(s, 0, r.data, off, blen); }
+                        for (int k = blen; k < 7; k = k + 1) { r.data[off + k] = 0; }
+                        r.data[off + 7] = (byte)(128 | blen);
+                    } else {
+                        if (!blobOpened) {
+                            if (this.blobFile == null || !this.blobFile.IsOpen()) { this.OpenOrCreateBlobFileLocked(); }
+                            stageBaseOff = this.blobTotalBytes;
+                            blobOpened = true;
+                        }
+                        if (stageLen + blen > stageCap) {
+                            if (stageLen > 0) {
+                                this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)stage, stageLen) == stageLen, "write bulk blob stage", this.blobFile);
+                                this.InvalidateBlobPagesLocked(stageBaseOff, stageLen);
+                                stageBaseOff = stageBaseOff + (long)stageLen;
+                                stageLen = 0;
                             }
                         }
-                    }
-                }
-                if (hasB) {
-                    foreach (string colName in r.blobs) {
-                        RecordColumn col = this.schema.FindColumn(colName);
-                        if (col == null || col.dataType != RecordDataType.Blob) { continue; }
-                        byte[] blob = r.blobs[colName];
-                        if (blob == null || blob.Length == 0) {
-                            RecordTable.StoreBlobRef(r.data, col.offset, 0, 0);
+                        if (blen > stageCap) {
+                            if (stageBaseOff > 2147483647L || stageBaseOff + (long)blen > 2147483647L) {
+                                throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
+                            }
+                            byte[] big = new byte[blen];
+                            Buffer.CopyString(s, 0, big, 0, blen);
+                            this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)big, blen) == blen, "write bulk big blob", this.blobFile);
+                            this.InvalidateBlobPagesLocked(stageBaseOff, blen);
+                            RecordTable.StoreBlobRef(r.data, col.offset, (int)stageBaseOff, blen);
+                            stageBaseOff = stageBaseOff + (long)blen;
                         } else {
-                            if (!blobOpened) {
-                                if (this.blobFile == null || !this.blobFile.IsOpen()) { this.OpenOrCreateBlobFileLocked(); }
-                                stageBaseOff = this.blobTotalBytes;
-                                blobOpened = true;
+                            long targetOff = stageBaseOff + (long)stageLen;
+                            if (targetOff > 2147483647L || targetOff + (long)blen > 2147483647L) {
+                                throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
                             }
-                            int blen = blob.Length;
-                            if (stageLen + blen > stageCap) {
-                                if (stageLen > 0) {
-                                    this.RequireIo(this.blobFile.WriteAt(stageBaseOff, stage.Raw(), stageLen) == stageLen, "write bulk blob stage", this.blobFile);
-                                    this.InvalidateBlobPagesLocked(stageBaseOff, stageLen);
-                                    stageBaseOff = stageBaseOff + (long)stageLen;
-                                    stageLen = 0;
-                                }
-                            }
-                            if (blen > stageCap) {
-                                if (stageBaseOff > 2147483647L || stageBaseOff + (long)blen > 2147483647L) {
-                                    throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
-                                }
-                                this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)blob, blen) == blen, "write bulk big blob", this.blobFile);
-                                this.InvalidateBlobPagesLocked(stageBaseOff, blen);
-                                RecordTable.StoreBlobRef(r.data, col.offset, (int)stageBaseOff, blen);
-                                stageBaseOff = stageBaseOff + (long)blen;
-                            } else {
-                                long targetOff = stageBaseOff + (long)stageLen;
-                                if (targetOff > 2147483647L || targetOff + (long)blen > 2147483647L) {
-                                    throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
-                                }
-                                NativeMemory.Copy(stage.Raw() + (nint)stageLen, (nint)blob, blen);
-                                RecordTable.StoreBlobRef(r.data, col.offset, (int)targetOff, blen);
-                                stageLen = stageLen + blen;
-                            }
+                            Buffer.CopyString(s, 0, stage, stageLen, blen);
+                            RecordTable.StoreBlobRef(r.data, col.offset, (int)targetOff, blen);
+                            stageLen = stageLen + blen;
                         }
                     }
                 }
             }
-            if (blobOpened) {
-                if (stageLen > 0) {
-                    this.RequireIo(this.blobFile.WriteAt(stageBaseOff, stage.Raw(), stageLen) == stageLen, "write bulk blob final", this.blobFile);
-                    this.InvalidateBlobPagesLocked(stageBaseOff, stageLen);
-                    stageBaseOff = stageBaseOff + (long)stageLen;
+            if (hasV) {
+                foreach (string colName in r.varStrs) {
+                    RecordColumn col = this.schema.FindColumn(colName);
+                    if (col == null || col.dataType != RecordDataType.VarStr) { continue; }
+                    string s = r.varStrs[colName];
+                    int blen = s != null ? s.Length : 0;
+                    if (blen <= 7) {
+                        int off = col.offset;
+                        if (blen > 0) { Buffer.CopyString(s, 0, r.data, off, blen); }
+                        for (int k = blen; k < 7; k = k + 1) { r.data[off + k] = 0; }
+                        r.data[off + 7] = (byte)(128 | blen);
+                    } else {
+                        if (!blobOpened) {
+                            if (this.blobFile == null || !this.blobFile.IsOpen()) { this.OpenOrCreateBlobFileLocked(); }
+                            stageBaseOff = this.blobTotalBytes;
+                            blobOpened = true;
+                        }
+                        if (stageLen + blen > stageCap) {
+                            if (stageLen > 0) {
+                                this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)stage, stageLen) == stageLen, "write bulk blob stage", this.blobFile);
+                                this.InvalidateBlobPagesLocked(stageBaseOff, stageLen);
+                                stageBaseOff = stageBaseOff + (long)stageLen;
+                                stageLen = 0;
+                            }
+                        }
+                        if (blen > stageCap) {
+                            if (stageBaseOff > 2147483647L || stageBaseOff + (long)blen > 2147483647L) {
+                                throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
+                            }
+                            byte[] big = new byte[blen];
+                            Buffer.CopyString(s, 0, big, 0, blen);
+                            this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)big, blen) == blen, "write bulk big blob", this.blobFile);
+                            this.InvalidateBlobPagesLocked(stageBaseOff, blen);
+                            RecordTable.StoreBlobRef(r.data, col.offset, (int)stageBaseOff, blen);
+                            stageBaseOff = stageBaseOff + (long)blen;
+                        } else {
+                            long targetOff = stageBaseOff + (long)stageLen;
+                            if (targetOff > 2147483647L || targetOff + (long)blen > 2147483647L) {
+                                throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
+                            }
+                            Buffer.CopyString(s, 0, stage, stageLen, blen);
+                            RecordTable.StoreBlobRef(r.data, col.offset, (int)targetOff, blen);
+                            stageLen = stageLen + blen;
+                        }
+                    }
                 }
-                this.blobTotalBytes = stageBaseOff;
-                this.blobDirty = true;
             }
-        } finally {
-            stage.Free();
+            if (hasB) {
+                foreach (string colName in r.blobs) {
+                    RecordColumn col = this.schema.FindColumn(colName);
+                    if (col == null || col.dataType != RecordDataType.Blob) { continue; }
+                    byte[] blob = r.blobs[colName];
+                    if (blob == null || blob.Length == 0) {
+                        RecordTable.StoreBlobRef(r.data, col.offset, 0, 0);
+                    } else {
+                        if (!blobOpened) {
+                            if (this.blobFile == null || !this.blobFile.IsOpen()) { this.OpenOrCreateBlobFileLocked(); }
+                            stageBaseOff = this.blobTotalBytes;
+                            blobOpened = true;
+                        }
+                        int blen = blob.Length;
+                        if (stageLen + blen > stageCap) {
+                            if (stageLen > 0) {
+                                this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)stage, stageLen) == stageLen, "write bulk blob stage", this.blobFile);
+                                this.InvalidateBlobPagesLocked(stageBaseOff, stageLen);
+                                stageBaseOff = stageBaseOff + (long)stageLen;
+                                stageLen = 0;
+                            }
+                        }
+                        if (blen > stageCap) {
+                            if (stageBaseOff > 2147483647L || stageBaseOff + (long)blen > 2147483647L) {
+                                throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
+                            }
+                            this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)blob, blen) == blen, "write bulk big blob", this.blobFile);
+                            this.InvalidateBlobPagesLocked(stageBaseOff, blen);
+                            RecordTable.StoreBlobRef(r.data, col.offset, (int)stageBaseOff, blen);
+                            stageBaseOff = stageBaseOff + (long)blen;
+                        } else {
+                            long targetOff = stageBaseOff + (long)stageLen;
+                            if (targetOff > 2147483647L || targetOff + (long)blen > 2147483647L) {
+                                throw new InvalidOperationException("RecordTable blob store exceeds 2GiB 32-bit offset limit");
+                            }
+                            Buffer.BlockCopy(blob, 0, stage, stageLen, blen);
+                            RecordTable.StoreBlobRef(r.data, col.offset, (int)targetOff, blen);
+                            stageLen = stageLen + blen;
+                        }
+                    }
+                }
+            }
+        }
+        if (blobOpened) {
+            if (stageLen > 0) {
+                this.RequireIo(this.blobFile.WriteAt(stageBaseOff, (nint)stage, stageLen) == stageLen, "write bulk blob final", this.blobFile);
+                this.InvalidateBlobPagesLocked(stageBaseOff, stageLen);
+                stageBaseOff = stageBaseOff + (long)stageLen;
+            }
+            this.blobTotalBytes = stageBaseOff;
+            this.blobDirty = true;
         }
     }
 

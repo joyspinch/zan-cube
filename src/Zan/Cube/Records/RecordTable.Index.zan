@@ -963,7 +963,7 @@ public partial class RecordTable {
                         r = new RecordRow(this.schema, new byte[rbytes], curId, true, this);
                     } else {
                         r.id = curId;
-                        if (r.varStrs != null && r.varStrs.Count > 0) { r.varStrs.Clear(); }
+                        r.ClearPendingVarStrs();
                         if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); }
                     }
                     NativeMemory.Copy((nint)r.data, dptr + (nint)rowOff, rbytes);
@@ -1023,7 +1023,7 @@ public partial class RecordTable {
                                 r = new RecordRow(this.schema, new byte[rbytes], curId, true, this);
                             } else {
                                 r.id = curId;
-                                if (r.varStrs != null && r.varStrs.Count > 0) { r.varStrs.Clear(); }
+                                r.ClearPendingVarStrs();
                                 if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); }
                             }
                             NativeMemory.Copy((nint)r.data, bScratch.Raw() + (nint)rowOff, rbytes);
@@ -1073,7 +1073,7 @@ public partial class RecordTable {
                         r = new RecordRow(this.schema, new byte[rbytes], curId, true, this);
                     } else {
                         r.id = curId;
-                        if (r.varStrs != null && r.varStrs.Count > 0) { r.varStrs.Clear(); }
+                        r.ClearPendingVarStrs();
                         if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); }
                     }
                     Buffer.BlockCopy(chunk, rowOff, r.data, 0, rbytes);

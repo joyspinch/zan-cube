@@ -90,10 +90,7 @@ public class CubeDbTx {
         byte[] copy = new byte[st.table.schema.rowBytes];
         Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
         RecordRow snap = new RecordRow(st.table.schema, copy, 0, true, st.table);
-        if (row.varStrs != null && row.varStrs.Count > 0) {
-            if (snap.varStrs == null) { snap.varStrs = new Dictionary<string, string>(); }
-            foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
-        }
+        row.CopyPendingVarStrsTo(snap);
         if (row.blobs != null && row.blobs.Count > 0) {
             if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
             foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
@@ -110,10 +107,7 @@ public class CubeDbTx {
         byte[] copy = new byte[st.table.schema.rowBytes];
         Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
         RecordRow snap = new RecordRow(st.table.schema, copy, id, true, st.table);
-        if (row.varStrs != null && row.varStrs.Count > 0) {
-            if (snap.varStrs == null) { snap.varStrs = new Dictionary<string, string>(); }
-            foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
-        }
+        row.CopyPendingVarStrsTo(snap);
         if (row.blobs != null && row.blobs.Count > 0) {
             if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
             foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }

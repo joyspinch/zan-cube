@@ -112,6 +112,23 @@ internal class BlockCacheShard {
         }
     }
 
+    public bool TryReadStringSlice(long key, int offset, int len, out string val) {
+        val = "";
+        lock (this.gate) {
+            if (this.closed) { return false; }
+            CachePin pin = null;
+            if (this.map.TryGetValue(key, out pin)) {
+                if (offset >= 0 && offset + len <= pin.size && pin.buf != null) {
+                    val = pin.buf.Str(offset, len);
+                    this.hits = this.hits + 1L;
+                    return true;
+                }
+            }
+            this.misses = this.misses + 1L;
+            return false;
+        }
+    }
+
     public bool TryReadRowInt32(long key, int rowOff, int colOff, int rowBytes, out int val) {
         val = 0;
         lock (this.gate) {
@@ -282,6 +299,10 @@ public class BlockCache {
     // 单锁零分配切片拷贝（免二次加锁与 pin 计数更新，专供 RecordTable 热读路径）。
     public bool TryCopySlice(long key, int offset, nint dst, int len) {
         return this.shards[BlockCache.ShardIndex(key)].TryCopySlice(key, offset, dst, len);
+    }
+
+    public bool TryReadStringSlice(long key, int offset, int len, out string val) {
+        return this.shards[BlockCache.ShardIndex(key)].TryReadStringSlice(key, offset, len, out val);
     }
 
     public bool TryReadRowInt32(long key, int rowOff, int colOff, int rowBytes, out int val) {
