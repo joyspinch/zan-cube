@@ -213,21 +213,22 @@ public partial class RecordTable {
         if (this.schema == null || this.directCapBytes <= 0L) { return false; }
         int rbytes = this.schema.rowBytes;
         if (rbytes <= 0 || wantRows <= 0) { return false; }
-        long needBytes = (long)wantRows * (long)rbytes;
+        int effectiveRows = wantRows > this.totalRows ? wantRows : this.totalRows;
+        long needBytes = (long)effectiveRows * (long)rbytes;
         if (needBytes > this.directCapBytes || needBytes > 268435456L) {
             if (this.isCompactOnDisk) { this.MaterializeUncompressedLocked(); }
             this.DirectBufResetLocked();
             return false;
         }
-        if (this.directBuf != null && wantRows <= this.directCapRows) {
+        if (this.directBuf != null && effectiveRows <= this.directCapRows) {
             return true;
         }
         if (this.directBuf == null) {
-            int capRows = wantRows < 256 ? 256 : wantRows + (wantRows >> 2);
+            int capRows = effectiveRows < 256 ? 256 : effectiveRows + (effectiveRows >> 2);
             long allocBytes = (long)capRows * (long)rbytes;
             if (allocBytes > this.directCapBytes) {
                 capRows = (int)(this.directCapBytes / (long)rbytes);
-                if (capRows < wantRows) { return false; }
+                if (capRows < effectiveRows) { return false; }
                 allocBytes = (long)capRows * (long)rbytes;
             }
             ByteBuffer dbuf = ByteBuffer.Alloc((int)allocBytes);
@@ -247,11 +248,11 @@ public partial class RecordTable {
             return true;
         }
         int newCapRows = this.directCapRows * 2;
-        if (newCapRows < wantRows) { newCapRows = wantRows + (wantRows >> 2); }
+        if (newCapRows < effectiveRows) { newCapRows = effectiveRows + (effectiveRows >> 2); }
         long newAlloc = (long)newCapRows * (long)rbytes;
         if (newAlloc > this.directCapBytes) {
             newCapRows = (int)(this.directCapBytes / (long)rbytes);
-            if (newCapRows < wantRows) {
+            if (newCapRows < effectiveRows) {
                 if (this.isCompactOnDisk) { this.MaterializeUncompressedLocked(); }
                 this.DirectBufResetLocked();
                 return false;
