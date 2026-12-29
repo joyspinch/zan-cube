@@ -30,6 +30,22 @@ public class CubeExecPlan {
     public List<long>? inInts;
     public List<string>? inStrs;
 
+    // 第二最优索引交集（Multi-Index Intersection）
+    public bool hasSecondIndex;
+    public int secondAccessKind;
+    public string secondIndexCol;
+    public bool secondIsPagedIndex;
+    public bool secondIsIntIndex;
+    public bool secondIsPkIn;
+    public long secondEqInt;
+    public string secondEqStr;
+    public long secondLoInt;
+    public long secondHiInt;
+    public bool secondHasLo;
+    public bool secondHasHi;
+    public List<long>? secondInInts;
+    public List<string>? secondInStrs;
+
     // 索引已吸收的条件已被裁剪，仅保留剩余需回表校验的谓词
     public List<CubeSqlPred> residualPreds;
 
@@ -64,6 +80,20 @@ public class CubeExecPlan {
         this.hasHi = false;
         this.inInts = null;
         this.inStrs = null;
+        this.hasSecondIndex = false;
+        this.secondAccessKind = CubeExecPlan.ACCESS_SCAN;
+        this.secondIndexCol = "";
+        this.secondIsPagedIndex = false;
+        this.secondIsIntIndex = false;
+        this.secondIsPkIn = false;
+        this.secondEqInt = 0L;
+        this.secondEqStr = "";
+        this.secondLoInt = -9000000000000000000L;
+        this.secondHiInt = 9000000000000000000L;
+        this.secondHasLo = false;
+        this.secondHasHi = false;
+        this.secondInInts = null;
+        this.secondInStrs = null;
         this.residualPreds = new List<CubeSqlPred>();
         this.coveringCount = false;
         this.coveringCols = false;
@@ -176,6 +206,51 @@ public class CubeSqlOptimizer {
         return ep;
     }
 
+    // 将同列等值 OR 链（如 col = 1 OR col = 2 OR col = 3，上限 64 项）展平为 IN 值列表
+    private static bool TryExtractOrEqChain(CubeSqlPred? p, ref string colOut, List<CubeSqlVal> outVals) {
+        if (p == null) { return false; }
+        if (p.kind == CubeSqlPred.PRED_OR) {
+            return CubeSqlOptimizer.TryExtractOrEqChain(p.left, ref colOut, outVals)
+                && CubeSqlOptimizer.TryExtractOrEqChain(p.right, ref colOut, outVals)
+                && outVals.Count <= 64;
+        }
+        if (p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ && p.val != null && p.col.Length > 0) {
+            if (colOut.Length == 0) {
+                colOut = p.col;
+            } else if (!CubeSqlOptimizer.SameCol(colOut, p.col)) {
+                return false;
+            }
+            outVals.Add(p.val);
+            return outVals.Count <= 64;
+        }
+        return false;
+    }
+
+    private static bool IsPredAbsorbed(CubeSqlPred p, int kind, string col, bool isInt) {
+        if (kind == CubeExecPlan.ACCESS_SCAN) { return false; }
+        if (p.kind == CubeSqlPred.PRED_OR) {
+            if (kind != CubeExecPlan.ACCESS_IDX_IN) { return false; }
+            string orCol = col;
+            List<CubeSqlVal> dummy = new List<CubeSqlVal>();
+            return CubeSqlOptimizer.TryExtractOrEqChain(p, ref orCol, dummy) && dummy.Count > 0;
+        }
+        if (!CubeSqlOptimizer.SameCol(p.col, col)) { return false; }
+        if (kind == CubeExecPlan.ACCESS_PK_EQ || kind == CubeExecPlan.ACCESS_IDX_EQ) {
+            if (p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ) { return true; }
+            if (isInt && (p.kind == CubeSqlPred.PRED_BETWEEN || (p.kind == CubeSqlPred.PRED_CMP && (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT || p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT)))) {
+                return true;
+            }
+        } else if (kind == CubeExecPlan.ACCESS_PK_RANGE || kind == CubeExecPlan.ACCESS_IDX_RANGE) {
+            if (p.kind == CubeSqlPred.PRED_BETWEEN) { return true; }
+            if (p.kind == CubeSqlPred.PRED_CMP && (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT || p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT)) {
+                return true;
+            }
+        } else if (kind == CubeExecPlan.ACCESS_IDX_IN) {
+            if (p.kind == CubeSqlPred.PRED_IN) { return true; }
+        }
+        return false;
+    }
+
     private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms) {
         int bestScore = 0;
         int bestKind = CubeExecPlan.ACCESS_SCAN;
@@ -192,16 +267,39 @@ public class CubeSqlOptimizer {
         List<long>? bestInInts = null;
         List<string>? bestInStrs = null;
 
-        // 收集所有出现过的候选列名（小写去重）
+        int secScore = 0;
+        int secKind = CubeExecPlan.ACCESS_SCAN;
+        string secCol = "";
+        bool secPaged = false;
+        bool secInt = false;
+        bool secPkIn = false;
+        long secEqInt = 0L;
+        string secEqStr = "";
+        long secLo = CubeSqlOptimizer.MIN_SAFE_INT64;
+        long secHi = CubeSqlOptimizer.MAX_SAFE_INT64;
+        bool secHasLo = false;
+        bool secHasHi = false;
+        List<long>? secInInts = null;
+        List<string>? secInStrs = null;
+
+        // 收集所有出现过的候选列名（含同列 OR 等值链）
         List<string> candCols = new List<string>();
         for (int i = 0; i < conjuncts.Count; i = i + 1) {
             CubeSqlPred p = conjuncts[i];
-            if (p.col.Length == 0) { continue; }
+            string cName = p.col;
+            if (p.kind == CubeSqlPred.PRED_OR) {
+                string orCol = "";
+                List<CubeSqlVal> orCheck = new List<CubeSqlVal>();
+                if (CubeSqlOptimizer.TryExtractOrEqChain(p, ref orCol, orCheck) && orCol.Length > 0) {
+                    cName = orCol;
+                }
+            }
+            if (cName.Length == 0) { continue; }
             bool exists = false;
             for (int j = 0; j < candCols.Count; j = j + 1) {
-                if (CubeSqlOptimizer.SameCol(candCols[j], p.col)) { exists = true; break; }
+                if (CubeSqlOptimizer.SameCol(candCols[j], cName)) { exists = true; break; }
             }
-            if (!exists) { candCols.Add(p.col); }
+            if (!exists) { candCols.Add(cName); }
         }
 
         for (int ci = 0; ci < candCols.Count; ci = ci + 1) {
@@ -227,7 +325,7 @@ public class CubeSqlOptimizer {
                 }
             }
 
-            // 聚合该列在所有合取子句中的等值 / 区间 / IN 约束
+            // 聚合该列在所有合取子句中的等值 / 区间 / IN / 同列 OR 等值链约束
             bool hasEq = false;
             long eqI = 0L;
             string eqS = "";
@@ -242,6 +340,21 @@ public class CubeSqlOptimizer {
 
             for (int i = 0; i < conjuncts.Count; i = i + 1) {
                 CubeSqlPred p = conjuncts[i];
+                if (p.kind == CubeSqlPred.PRED_OR) {
+                    string orCol = colName;
+                    List<CubeSqlVal> orVals = new List<CubeSqlVal>();
+                    if (!CubeSqlOptimizer.TryExtractOrEqChain(p, ref orCol, orVals) || orVals.Count == 0 || orVals.Count > 64) { continue; }
+                    if (isPk || isNativeInt) {
+                        List<long> tmpI = new List<long>(orVals.Count);
+                        for (int k = 0; k < orVals.Count; k = k + 1) { tmpI.Add(CubeSqlOptimizer.EvalIntVal(orVals[k], prms)); }
+                        hasIn = true; inI = tmpI;
+                    } else if (isNativeStr) {
+                        List<string> tmpS = new List<string>(orVals.Count);
+                        for (int k = 0; k < orVals.Count; k = k + 1) { tmpS.Add(CubeSqlOptimizer.EvalTextVal(orVals[k], prms)); }
+                        hasIn = true; inS = tmpS;
+                    }
+                    continue;
+                }
                 if (!CubeSqlOptimizer.SameCol(p.col, colName)) { continue; }
                 if (p.kind == CubeSqlPred.PRED_CMP && p.val != null) {
                     if (isPk || isNativeInt) {
@@ -312,6 +425,22 @@ public class CubeSqlOptimizer {
             }
 
             if (score > bestScore) {
+                if (bestScore >= 600 && bestKind != CubeExecPlan.ACCESS_SCAN) {
+                    secScore = bestScore;
+                    secKind = bestKind;
+                    secCol = bestCol;
+                    secPaged = bestPaged;
+                    secInt = bestInt;
+                    secPkIn = bestPkIn;
+                    secEqInt = bestEqInt;
+                    secEqStr = bestEqStr;
+                    secLo = bestLo;
+                    secHi = bestHi;
+                    secHasLo = bestHasLo;
+                    secHasHi = bestHasHi;
+                    secInInts = bestInInts;
+                    secInStrs = bestInStrs;
+                }
                 bestScore = score;
                 bestKind = candKind;
                 bestCol = canonicalCol;
@@ -326,6 +455,21 @@ public class CubeSqlOptimizer {
                 bestHasHi = hasHi;
                 bestInInts = inI;
                 bestInStrs = inS;
+            } else if (score >= 600 && score > secScore) {
+                secScore = score;
+                secKind = candKind;
+                secCol = canonicalCol;
+                secPaged = isPaged;
+                secInt = isPk || isNativeInt;
+                secPkIn = isPk && candKind == CubeExecPlan.ACCESS_IDX_IN;
+                secEqInt = eqI;
+                secEqStr = eqS;
+                secLo = lo;
+                secHi = hi;
+                secHasLo = hasLo;
+                secHasHi = hasHi;
+                secInInts = inI;
+                secInStrs = inS;
             }
         }
 
@@ -343,26 +487,29 @@ public class CubeSqlOptimizer {
         ep.inInts = bestInInts;
         ep.inStrs = bestInStrs;
 
-        // 谓词裁剪：剔除已被选定索引路径完全满足的合取子句，剩余保留在 residualPreds
+        if (bestKind != CubeExecPlan.ACCESS_SCAN && bestKind != CubeExecPlan.ACCESS_PK_EQ && secScore >= 600 && secKind != CubeExecPlan.ACCESS_SCAN) {
+            ep.hasSecondIndex = true;
+            ep.secondAccessKind = secKind;
+            ep.secondIndexCol = secCol;
+            ep.secondIsPagedIndex = secPaged;
+            ep.secondIsIntIndex = secInt;
+            ep.secondIsPkIn = secPkIn;
+            ep.secondEqInt = secEqInt;
+            ep.secondEqStr = secEqStr;
+            ep.secondLoInt = secLo;
+            ep.secondHiInt = secHi;
+            ep.secondHasLo = secHasLo;
+            ep.secondHasHi = secHasHi;
+            ep.secondInInts = secInInts;
+            ep.secondInStrs = secInStrs;
+        }
+
+        // 谓词裁剪：剔除已被主索引或第二交集索引完全满足的合取子句
         for (int i = 0; i < conjuncts.Count; i = i + 1) {
             CubeSqlPred p = conjuncts[i];
-            if (bestKind == CubeExecPlan.ACCESS_SCAN || !CubeSqlOptimizer.SameCol(p.col, bestCol)) {
-                ep.residualPreds.Add(p);
-                continue;
-            }
-            bool absorbed = false;
-            if (bestKind == CubeExecPlan.ACCESS_PK_EQ || bestKind == CubeExecPlan.ACCESS_IDX_EQ) {
-                if (p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ) { absorbed = true; }
-                else if (bestInt && (p.kind == CubeSqlPred.PRED_BETWEEN || (p.kind == CubeSqlPred.PRED_CMP && (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT || p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT)))) {
-                    absorbed = true; // 已在上方验证 eqI 满足 [lo, hi]
-                }
-            } else if (bestKind == CubeExecPlan.ACCESS_PK_RANGE || bestKind == CubeExecPlan.ACCESS_IDX_RANGE) {
-                if (p.kind == CubeSqlPred.PRED_BETWEEN) { absorbed = true; }
-                else if (p.kind == CubeSqlPred.PRED_CMP && (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT || p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT)) {
-                    absorbed = true;
-                }
-            } else if (bestKind == CubeExecPlan.ACCESS_IDX_IN) {
-                if (p.kind == CubeSqlPred.PRED_IN) { absorbed = true; }
+            bool absorbed = CubeSqlOptimizer.IsPredAbsorbed(p, bestKind, bestCol, bestInt);
+            if (!absorbed && ep.hasSecondIndex) {
+                absorbed = CubeSqlOptimizer.IsPredAbsorbed(p, ep.secondAccessKind, ep.secondIndexCol, ep.secondIsIntIndex);
             }
             if (!absorbed) {
                 ep.residualPreds.Add(p);
@@ -389,6 +536,7 @@ public class CubeSqlOptimizer {
                     if (it.kind == CubeSqlSelectItem.SEL_COL) {
                         if (CubeSqlOptimizer.IsRowId(it.colName) && schema.FindColumn(it.colName) == null) { continue; }
                         if ((ep.accessKind == CubeExecPlan.ACCESS_IDX_EQ) && CubeSqlOptimizer.SameCol(it.colName, ep.indexCol)) { continue; }
+                        if (ep.hasSecondIndex && ep.secondAccessKind == CubeExecPlan.ACCESS_IDX_EQ && CubeSqlOptimizer.SameCol(it.colName, ep.secondIndexCol)) { continue; }
                     }
                     allCovered = false;
                     break;
@@ -400,7 +548,7 @@ public class CubeSqlOptimizer {
         // 2. ORDER BY 序消除与 Top-K 有界堆检测
         List<CubeSqlOrderItem>? orders = sql.orderItems;
         if (orders != null && orders.Count > 0 && !sql.hasAggregate && sql.groupByCol.Length == 0 && !sql.distinct) {
-            if (orders.Count == 1) {
+            if (orders.Count == 1 && !ep.hasSecondIndex) {
                 CubeSqlOrderItem ord = orders[0];
                 bool ordIsPk = CubeSqlOptimizer.IsRowId(ord.colName) && schema.FindColumn(ord.colName) == null;
                 // 2a. ORDER BY id [ASC|DESC]：Scan 或 PK Range 天然按 id 有序
@@ -464,6 +612,9 @@ public class CubeSqlOptimizer {
             s = "SEARCH " + ep.tableName + " USING " + kind + " (" + ep.indexCol + " IN (...))";
         } else {
             s = "SCAN " + ep.tableName;
+        }
+        if (ep.hasSecondIndex) {
+            s = s + " AND INTERSECT " + ep.secondIndexCol;
         }
         if (ep.residualPreds.Count > 0) {
             s = s + " WITH RESIDUAL FILTER (" + Convert.ToString(ep.residualPreds.Count) + ")";

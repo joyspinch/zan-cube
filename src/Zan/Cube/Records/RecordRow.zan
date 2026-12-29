@@ -336,6 +336,15 @@ public class RecordRow {
             return cachedStr;
         }
         int off = col.offset;
+        int tag = (int)this.data[off + 7] & 255;
+        if ((tag & 128) != 0) {
+            int ssoLen = tag & 127;
+            if (ssoLen > 7) { ssoLen = 7; }
+            string ssoRes = ssoLen > 0 ? Encoding.GetString(this.data, off, ssoLen) : "";
+            if (this.varStrs == null) { this.varStrs = new Dictionary<string, string>(); }
+            this.varStrs[colName] = ssoRes;
+            return ssoRes;
+        }
         long bOff = (long)(this.data[off] & 255) | ((long)(this.data[off + 1] & 255) << 8) |
                     ((long)(this.data[off + 2] & 255) << 16) | ((long)(this.data[off + 3] & 255) << 24);
         int bLen = ((int)this.data[off + 4] & 255) | (((int)this.data[off + 5] & 255) << 8) |

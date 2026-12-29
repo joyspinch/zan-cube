@@ -162,6 +162,49 @@ public partial class RecordTable {
         }
     }
 
+    // 仅当索引列键值发生变化时才更新 PagedBTree，避免更新非索引列时触发无效 B+Tree 页重写
+    internal void PagedUpdateRowLocked(RecordRow prev, RecordRow next) {
+        if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || next == null) { return; }
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            PagedBTree bt = null;
+            if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                long newKv = col.dataType == RecordDataType.Int64 ? next.GetInt64Fast(col) : (long)next.GetInt32Fast(col);
+                if (prev != null) {
+                    long oldKv = col.dataType == RecordDataType.Int64 ? prev.GetInt64Fast(col) : (long)prev.GetInt32Fast(col);
+                    if (oldKv == newKv && prev.id == next.id) { continue; }
+                    bt.Delete(oldKv, prev.id);
+                }
+                bt.Insert(newKv, next.id);
+            }
+        }
+    }
+
+    internal void PagedUnindexRowsBulkLocked(List<RecordRow> rows) {
+        if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || rows == null || rows.Count == 0) { return; }
+        int n = rows.Count;
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            PagedBTree bt = null;
+            if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                long[] ks = new long[n];
+                int[] ids = new int[n];
+                int cnt = 0;
+                bool is64 = col.dataType == RecordDataType.Int64;
+                for (int r = 0; r < n; r = r + 1) {
+                    RecordRow row = rows[r];
+                    if (row == null) { continue; }
+                    ks[cnt] = is64 ? row.GetInt64Fast(col) : (long)row.GetInt32Fast(col);
+                    ids[cnt] = row.id;
+                    cnt = cnt + 1;
+                }
+                if (cnt > 0) {
+                    bt.DeleteBatch(ks, ids, cnt);
+                }
+            }
+        }
+    }
+
     internal void RebuildPagedIndexesLocked() {
         if (this.pagedIndexes == null || this.pagedIndexes.Count == 0) { return; }
         List<string> cols = new List<string>();
@@ -217,6 +260,30 @@ public partial class RecordTable {
 
     public List<int> FindIdsByPagedIndex(string colName, long val) {
         return this.FindIdsByPagedRange(colName, val, val);
+    }
+
+    public long CountByPagedRange(string colName, long lo, long hi) {
+        this.EnterTableRead((int)(lo & 2147483647L));
+        try {
+            PagedBTree bt = null;
+            if (this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(colName, out bt)) {
+                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                if (col == null || this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                    throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
+                }
+            }
+            if (this.tombstones.Count == 0) {
+                return bt.CountRange(lo, hi);
+            }
+            List<int> raw = bt.Range(lo, hi);
+            long cnt = 0L;
+            for (int i = 0; i < raw.Count; i = i + 1) {
+                if (!this.tombstones.ContainsKey(raw[i])) { cnt = cnt + 1L; }
+            }
+            return cnt;
+        } finally {
+            this.ExitTableRead((int)(lo & 2147483647L));
+        }
     }
 
     public List<int> FindIdsByPagedRange(string colName, long lo, long hi) {

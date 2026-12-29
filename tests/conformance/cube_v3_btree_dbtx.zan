@@ -58,7 +58,7 @@ public class Program {
             }
             Assert(bt.Count() == (long)N, "btree count == 12000");
             Assert(bt.Height() >= 2, "btree height >= 2 after splits");
-            Assert(bt.PageCount() > 35, "btree allocated > 35 pages");
+            Assert(bt.PageCount() >= 8 && bt.PageCount() < 35, "btree V2 delta+varint compressed pages in [8, 35)");
 
             // 等值查：每个 key 有 12000 / 2000 = 6 条记录
             List<int> eq = bt.Find(0L);

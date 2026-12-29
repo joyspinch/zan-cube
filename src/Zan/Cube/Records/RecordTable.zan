@@ -1024,7 +1024,14 @@ public partial class RecordTable {
                 string s = null;
                 if (row.varStrs != null && row.varStrs.TryGetValue(col.name, out s)) {
                     byte[] bytes = s != null && s.Length > 0 ? Encoding.GetBytes(s) : new byte[0];
-                    this.WriteBlobRefLocked(row, col.offset, bytes);
+                    if (bytes.Length <= 7) {
+                        int off = col.offset;
+                        for (int k = 0; k < bytes.Length; k = k + 1) { row.data[off + k] = bytes[k]; }
+                        for (int k = bytes.Length; k < 7; k = k + 1) { row.data[off + k] = 0; }
+                        row.data[off + 7] = (byte)(128 | bytes.Length);
+                    } else {
+                        this.WriteBlobRefLocked(row, col.offset, bytes);
+                    }
                 }
             } else if (col.dataType == RecordDataType.Blob) {
                 byte[] blob = null;
@@ -1286,8 +1293,12 @@ public partial class RecordTable {
             int rbytes = this.schema.rowBytes;
 
             this.WriteRowLocked(id, row.data, rbytes, "write row");
-            if (oldRow != null) { this.UnindexRowLocked(oldRow); }
-            this.IndexRowLocked(row);
+            if (this.indexes.Count == 0) {
+                this.PagedUpdateRowLocked(oldRow, row);
+            } else {
+                if (oldRow != null) { this.UnindexRowLocked(oldRow); }
+                this.IndexRowLocked(row);
+            }
             return true;
         } finally {
             this.ExitTableWrite();
@@ -1321,6 +1332,171 @@ public partial class RecordTable {
             this.activeRows = this.activeRows - 1;
             this.WriteHeaderLocked();
             return true;
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    // 批量就地更新：单次表写锁 + 单帧 OP_BATCH WAL 刷盘 + 批量索引同步
+    public int UpdateBulk(List<int> ids, List<RecordRow> rows) {
+        this.EnterTableWrite();
+        try {
+            this.RequireWritable();
+            if (ids == null || rows == null || ids.Count == 0 || ids.Count != rows.Count) { return 0; }
+            int n = ids.Count;
+            int rbytes = this.schema.rowBytes;
+            bool hasBlobs = this.HasBlobColumnsLocked();
+            bool hasAnyIdx = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
+            List<int> validIds = new List<int>(n);
+            List<RecordRow> validRows = new List<RecordRow>(n);
+            List<RecordRow> oldRows = hasAnyIdx ? new List<RecordRow>(n) : null;
+
+            for (int i = 0; i < n; i = i + 1) {
+                int id = ids[i];
+                RecordRow row = rows[i];
+                if (row == null || row.data == null || row.data.Length < rbytes) {
+                    throw new ArgumentException("UpdateBulk contains null or invalid row");
+                }
+                if (id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) { continue; }
+                row.id = id;
+                row.isActive = true;
+                row.table = this;
+                row.data[0] = 1;
+                this.ValidateUniqueForRowLocked(row, id);
+                if (hasBlobs) { this.FlushRowBlobsLocked(row); }
+                if (hasAnyIdx) {
+                    RecordRow oldRow = this.GetLocked(id);
+                    oldRows.Add(oldRow);
+                }
+                validIds.Add(id);
+                validRows.Add(row);
+            }
+            int m = validIds.Count;
+            if (m == 0) { return 0; }
+
+            if (this.inTx) {
+                for (int i = 0; i < m; i = i + 1) {
+                    this.StageWrite(OP_UPDATE, validIds[i], validRows[i]);
+                }
+                return m;
+            }
+
+            int maxPerFrame = (WAL_MAX_FRAME - 17) / (5 + rbytes);
+            if (maxPerFrame < 1) { maxPerFrame = 1; }
+            int offIdx = 0;
+            while (offIdx < m) {
+                int cnt = m - offIdx;
+                if (cnt > maxPerFrame) { cnt = maxPerFrame; }
+                this.lastTxSeq = this.lastTxSeq + 1L;
+                ByteBuffer b = ByteBuffer.Alloc(17 + cnt * (5 + rbytes));
+                try {
+                    b.WriteU64(this.lastTxSeq);
+                    b.WriteU8(OP_BATCH);
+                    b.WriteU32((long)cnt);
+                    for (int k = 0; k < cnt; k = k + 1) {
+                        b.WriteU8(OP_UPDATE);
+                        b.WriteU32((long)validIds[offIdx + k]);
+                        b.WriteRaw(validRows[offIdx + k].data, rbytes);
+                    }
+                    this.AppendWalFrameLocked(this.lastTxSeq, OP_BATCH, b);
+                } finally {
+                    b.Free();
+                }
+                offIdx = offIdx + cnt;
+            }
+
+            for (int i = 0; i < m; i = i + 1) {
+                this.WriteRowLocked(validIds[i], validRows[i].data, rbytes, "write bulk update row");
+                if (hasAnyIdx) {
+                    RecordRow prev = oldRows[i];
+                    if (this.indexes.Count == 0) {
+                        this.PagedUpdateRowLocked(prev, validRows[i]);
+                    } else {
+                        if (prev != null) { this.UnindexRowLocked(prev); }
+                        this.IndexRowLocked(validRows[i]);
+                    }
+                }
+            }
+            return m;
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    // 批量软删除：单次表写锁 + 单帧 OP_BATCH WAL 刷盘 + 单次头部写盘
+    public int DeleteBulk(List<int> ids) {
+        this.EnterTableWrite();
+        try {
+            this.RequireWritable();
+            if (ids == null || ids.Count == 0) { return 0; }
+            int n = ids.Count;
+            bool hasAnyIdx = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
+            List<int> validIds = new List<int>(n);
+            List<RecordRow> oldRows = (hasAnyIdx || this.inTx) ? new List<RecordRow>(n) : null;
+            Dict<int, bool> seen = new Dict<int, bool>();
+
+            for (int i = 0; i < n; i = i + 1) {
+                int id = ids[i];
+                if (id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id) || seen.ContainsKey(id)) { continue; }
+                seen[id] = true;
+                if (oldRows != null) { oldRows.Add(this.GetLocked(id)); }
+                validIds.Add(id);
+            }
+            int m = validIds.Count;
+            if (m == 0) { return 0; }
+
+            if (this.inTx) {
+                for (int i = 0; i < m; i = i + 1) {
+                    int id = validIds[i];
+                    RecordRow oldRow = oldRows[i];
+                    if (oldRow != null) { this.UnindexRowLocked(oldRow); }
+                    this.tombstones[id] = true;
+                    this.activeRows = this.activeRows - 1;
+                    this.txOps.Add(new RecordTxOp(OP_DELETE, id, oldRow));
+                }
+                return m;
+            }
+
+            int maxPerFrame = (WAL_MAX_FRAME - 17) / 5;
+            if (maxPerFrame < 1) { maxPerFrame = 1; }
+            int offIdx = 0;
+            while (offIdx < m) {
+                int cnt = m - offIdx;
+                if (cnt > maxPerFrame) { cnt = maxPerFrame; }
+                this.lastTxSeq = this.lastTxSeq + 1L;
+                ByteBuffer b = ByteBuffer.Alloc(17 + cnt * 5);
+                try {
+                    b.WriteU64(this.lastTxSeq);
+                    b.WriteU8(OP_BATCH);
+                    b.WriteU32((long)cnt);
+                    for (int k = 0; k < cnt; k = k + 1) {
+                        b.WriteU8(OP_DELETE);
+                        b.WriteU32((long)validIds[offIdx + k]);
+                    }
+                    this.AppendWalFrameLocked(this.lastTxSeq, OP_BATCH, b);
+                } finally {
+                    b.Free();
+                }
+                offIdx = offIdx + cnt;
+            }
+
+            byte[] zeroFlag = new byte[1];
+            bool hasMemIdx = this.indexes.Count > 0;
+            for (int i = 0; i < m; i = i + 1) {
+                int id = validIds[i];
+                this.WriteRowLocked(id, zeroFlag, 1, "write bulk tombstone");
+                if (hasMemIdx && oldRows != null) {
+                    RecordRow prev = oldRows[i];
+                    if (prev != null) { this.UnindexRowLocked(prev); }
+                }
+                this.tombstones[id] = true;
+                this.activeRows = this.activeRows - 1;
+            }
+            if (!hasMemIdx && this.pagedIndexes != null && this.pagedIndexes.Count > 0 && oldRows != null) {
+                this.PagedUnindexRowsBulkLocked(oldRows);
+            }
+            this.WriteHeaderLocked();
+            return m;
         } finally {
             this.ExitTableWrite();
         }

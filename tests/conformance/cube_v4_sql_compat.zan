@@ -307,11 +307,102 @@ public class Program {
         Console.WriteLine("PASS_SQL_OPTIMIZER_EXPLAIN_GROUP_JOIN");
     }
 
+    static void TestWave5StorageBulkAndOptimizer() {
+        string dir = "/tmp/cube_v5_wave5";
+        CleanDir(dir);
+        string dbPath = dir + "/w5";
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            // 1. SSO 短串 <= 7B 零 .zblob 写入 + VARCHAR(64) 映射 VarStr 8B 行槽
+            conn.Execute("CREATE TABLE sso_tbl (id INTEGER PRIMARY KEY, code VARCHAR(64), note VARCHAR(64))");
+            conn.BeginTransaction();
+            for (int i = 1; i <= 100; i = i + 1) {
+                conn.Execute("INSERT INTO sso_tbl (code, note) VALUES (?, ?)", DbParams.Of("k" + Convert.ToString(i), "ok"));
+            }
+            conn.Commit();
+            long blobSzShort = (long)File.ReadAllBytes(dbPath + ".sso_tbl.zblob").Length;
+            Assert(blobSzShort == 32L, "SSO <= 7B strings keep .zblob at 32-byte header");
+            Assert(conn.Query("SELECT code, note FROM sso_tbl WHERE id = 42").GetString(0, 0) == "k42", "SSO readback exact");
+
+            // 超过 7B 自动溢出到 .zblob 并完整回读
+            conn.Execute("INSERT INTO sso_tbl (code, note) VALUES (?, ?)", DbParams.Of("long_code_1234567890", "extended_payload_string"));
+            long blobSzLong = (long)File.ReadAllBytes(dbPath + ".sso_tbl.zblob").Length;
+            Assert(blobSzLong > 32L, "> 7B VarStr spills to .zblob");
+            DbResult rLong = conn.Query("SELECT code, note FROM sso_tbl WHERE id = 101");
+            Assert(rLong.RowCount() == 1 && rLong.GetString(0, 0) == "long_code_1234567890" && rLong.GetString(0, 1) == "extended_payload_string", "long VarStr readback exact");
+
+            // 2. OR-to-IN 下推 + 多索引交集 + 覆盖 COUNT(*) + 批量 UPDATE/DELETE + 直读聚合
+            conn.Execute("CREATE TABLE orders2 (id INTEGER PRIMARY KEY, grp INTEGER, tier INTEGER, bal INTEGER)");
+            conn.BeginTransaction();
+            for (int i = 1; i <= 500; i = i + 1) {
+                int grp = ((i - 1) % 10) + 1;
+                int tier = ((i - 1) % 5) + 1;
+                conn.Execute("INSERT INTO orders2 (grp, tier, bal) VALUES (?, ?, ?)", DbParams.Of(grp, tier, i * 10));
+            }
+            conn.Commit();
+            conn.Execute("CREATE INDEX idx_o2_grp ON orders2 (grp)");
+            conn.Execute("CREATE INDEX idx_o2_tier ON orders2 (tier)");
+
+            // OR-to-IN 下推校验
+            DbResult exOr = conn.Query("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM orders2 WHERE grp = 1 OR grp = 3 OR grp = 5");
+            Assert(exOr.RowCount() == 1 && exOr.GetString(0, "detail").Contains("IN (...)"), "explain OR-to-IN pushdown");
+            Assert(conn.Query("SELECT COUNT(*) FROM orders2 WHERE grp = 1 OR grp = 3 OR grp = 5").GetInt(0, 0) == 150, "OR-to-IN count == 150");
+
+            // 多索引交集校验（grp=1 与 tier=1 在 mod 10 & mod 5 上完全重合于 i%10==1 -> 50 行；grp=1 与 tier=2 -> 0 行）
+            DbResult exInter = conn.Query("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM orders2 WHERE grp = 1 AND tier = 1");
+            Assert(exInter.RowCount() == 1 && exInter.GetString(0, "detail").Contains("INTERSECT"), "explain multi-index intersect");
+            Assert(conn.Query("SELECT COUNT(*) FROM orders2 WHERE grp = 1 AND tier = 1").GetInt(0, 0) == 50, "multi-index intersect count == 50");
+            Assert(conn.Query("SELECT COUNT(*) FROM orders2 WHERE grp = 1 AND tier = 2").GetInt(0, 0) == 0, "multi-index intersect empty == 0");
+
+            DbResult rInterCov = conn.Query("SELECT id, grp, tier FROM orders2 WHERE grp = 1 AND tier = 1 LIMIT 3");
+            Assert(rInterCov.RowCount() == 3 && rInterCov.GetInt(0, 1) == 1 && rInterCov.GetInt(0, 2) == 1, "multi-index covering cols");
+
+            // 直读缓冲无委托聚合（SUM + 多聚合）
+            DbResult rSum = conn.Query("SELECT SUM(bal) FROM orders2");
+            Assert(rSum.RowCount() == 1 && rSum.GetLong(0, 0) == 1252500L, "direct SUM(bal) == 1252500");
+            DbResult rMultiAgg = conn.Query("SELECT COUNT(*), SUM(bal), MIN(bal), MAX(bal) FROM orders2");
+            Assert(rMultiAgg.RowCount() == 1 && rMultiAgg.GetLong(0, 0) == 500L && rMultiAgg.GetLong(0, 1) == 1252500L && rMultiAgg.GetLong(0, 2) == 10L && rMultiAgg.GetLong(0, 3) == 5000L, "direct multi-agg exact");
+
+            // 批量 UPDATE（走 RecordTable.UpdateBulk + 索引同步）与批量 DELETE（走 RecordTable.DeleteBulk）
+            int bulkUpd = conn.Execute("UPDATE orders2 SET bal = bal + 100 WHERE grp = 2");
+            Assert(bulkUpd == 50, "bulk UPDATE matched 50 rows");
+            Assert(conn.Query("SELECT SUM(bal) FROM orders2").GetLong(0, 0) == 1257500L, "direct SUM after bulk UPDATE == 1257500");
+
+            int bulkDel = conn.Execute("DELETE FROM orders2 WHERE grp = 10");
+            Assert(bulkDel == 50, "bulk DELETE matched 50 rows");
+            Assert(conn.Query("SELECT COUNT(*) FROM orders2").GetInt(0, 0) == 450, "count after bulk DELETE == 450");
+            Assert(conn.Query("SELECT COUNT(*) FROM orders2 WHERE grp = 10").GetInt(0, 0) == 0, "index synced after bulk DELETE");
+
+            // 3. 代价感知小表驱动 INNER JOIN（小左表 Hash Build + 大右表探测，以及左表 PK 小右表驱动）
+            conn.Execute("CREATE TABLE big_t (id INTEGER PRIMARY KEY, code INTEGER, val INTEGER)");
+            conn.Execute("CREATE TABLE small_t (id INTEGER PRIMARY KEY, bid INTEGER, code INTEGER, bonus INTEGER)");
+            conn.BeginTransaction();
+            for (int i = 1; i <= 400; i = i + 1) {
+                conn.Execute("INSERT INTO big_t (code, val) VALUES (?, ?)", DbParams.Of(i, i * 2));
+            }
+            for (int i = 1; i <= 10; i = i + 1) {
+                conn.Execute("INSERT INTO small_t (bid, code, bonus) VALUES (?, ?, ?)", DbParams.Of(i * 10, i * 10, 5));
+            }
+            conn.Commit();
+
+            DbResult rJoinRevPk = conn.Query("SELECT COUNT(*), SUM(b.val) FROM big_t b INNER JOIN small_t s ON b.id = s.bid");
+            Assert(rJoinRevPk.RowCount() == 1 && rJoinRevPk.GetInt(0, 0) == 10 && rJoinRevPk.GetLong(0, 1) == 1100L, "small-right PK INNER JOIN == 1100");
+
+            DbResult rJoinSmallL = conn.Query("SELECT COUNT(*), SUM(b.val) FROM small_t s INNER JOIN big_t b ON s.code = b.code");
+            Assert(rJoinSmallL.RowCount() == 1 && rJoinSmallL.GetInt(0, 0) == 10 && rJoinSmallL.GetLong(0, 1) == 1100L, "small-left hash INNER JOIN == 1100");
+        } finally {
+            conn.Close();
+            CleanDir(dir);
+        }
+        Console.WriteLine("PASS_WAVE5_STORAGE_BULK_OPTIMIZER");
+    }
+
     public static void Main() {
         TestSqlCrudAndQueries();
         TestSqlTransactionsAndDriverRegistry();
         TestSqlMemoryAndMultiConnConcurrency();
         TestSqlOptimizerExplainGroupJoin();
+        TestWave5StorageBulkAndOptimizer();
         Console.WriteLine("ALL_CUBE_V4_SQL_TESTS_PASSED");
     }
 }

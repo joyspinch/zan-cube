@@ -378,6 +378,42 @@ public partial class RecordTable {
         return n == rbytes;
     }
 
+    // 无锁检测指定行 ID 是否存活（供 FK->PK 聚合 JOIN 零分配探测使用）
+    public bool IsRowAlive(int id) {
+        if (id <= 0) { return false; }
+        if (this.directTableOpen && !this.directHasTombstones) {
+            int seq1 = Atomic.Load(ref this.directSeq, MemoryOrder.Acquire);
+            if ((seq1 & 1) == 0) {
+                nint ptr = this.directPtr;
+                int drows = this.directRows;
+                int rbytes = this.directRowBytes;
+                if (ptr != (nint)0 && id <= drows) {
+                    Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)rbytes), 1);
+                    byte alive = rowSp[0];
+                    Atomic.Fence(MemoryOrder.Acquire);
+                    if (Atomic.Load(ref this.directSeq, MemoryOrder.Relaxed) == seq1) {
+                        return alive != 0;
+                    }
+                }
+            }
+        }
+        int stripe = RecordTable.CurrentReadStripe();
+        this.readStripes[stripe].EnterRead();
+        try {
+            if (!this.IsOpen() || id > this.totalRows || (this.tombstones.Count > 0 && this.tombstones.ContainsKey(id))) {
+                return false;
+            }
+            nint ptr = this.directPtr;
+            if (ptr != (nint)0 && id <= this.directRows) {
+                Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)this.schema.rowBytes), 1);
+                return rowSp[0] != 0;
+            }
+            return true;
+        } finally {
+            this.readStripes[stripe].ExitRead();
+        }
+    }
+
     // 零分配读取整行到调用方复用的字节缓冲，返回是否命中活跃行。
     public bool ReadRowInto(int id, byte[] dst) {
         if (dst == null) { return false; }
@@ -612,5 +648,102 @@ public partial class RecordTable {
     // 零每行分配全表顺序扫描（复用单一 RecordRow 缓冲；回调不得缓存 row 引用）。
     public void ScanZeroAlloc(RecordRowVisitor visitor) {
         this.ScanOrdered(false, 0, 0, visitor, true);
+    }
+
+    // 直读缓冲零委托展开 SUM(Int64) 聚合：单次读锁 + 紧密 Span<byte> 顺序循环
+    public bool TrySumInt64Direct(int colOffset, out long sum) {
+        sum = 0L;
+        int stripe = RecordTable.CurrentReadStripe();
+        this.readStripes[stripe].EnterRead();
+        try {
+            if (!this.IsOpen() || this.schema == null) { return false; }
+            nint ptr = this.directPtr;
+            int drows = this.directRows;
+            int rbytes = this.schema.rowBytes;
+            if (ptr == (nint)0 || drows != this.totalRows || colOffset < 1 || colOffset + 8 > rbytes) {
+                return false;
+            }
+            if (drows == 0) { return true; }
+            int totalBytes = drows * rbytes;
+            Span<byte> sp = new Span<byte>(ptr, totalBytes);
+            long acc = 0L;
+            int baseOff = 0;
+            while (baseOff < totalBytes) {
+                if (sp[baseOff] != 0) {
+                    int o = baseOff + colOffset;
+                    long v = ((long)sp[o] & 255L)
+                           | (((long)sp[o + 1] & 255L) << 8)
+                           | (((long)sp[o + 2] & 255L) << 16)
+                           | (((long)sp[o + 3] & 255L) << 24)
+                           | (((long)sp[o + 4] & 255L) << 32)
+                           | (((long)sp[o + 5] & 255L) << 40)
+                           | (((long)sp[o + 6] & 255L) << 48)
+                           | (((long)sp[o + 7] & 255L) << 56);
+                    acc = acc + v;
+                }
+                baseOff = baseOff + rbytes;
+            }
+            sum = acc;
+            return true;
+        } finally {
+            this.readStripes[stripe].ExitRead();
+        }
+    }
+
+    // 直读缓冲零委托展开多聚合（SUM / MIN / MAX / COUNT）
+    public bool TryAggInt64Direct(int colOffset, out long sum, out long minVal, out long maxVal, out long count) {
+        sum = 0L;
+        minVal = 0L;
+        maxVal = 0L;
+        count = 0L;
+        int stripe = RecordTable.CurrentReadStripe();
+        this.readStripes[stripe].EnterRead();
+        try {
+            if (!this.IsOpen() || this.schema == null) { return false; }
+            nint ptr = this.directPtr;
+            int drows = this.directRows;
+            int rbytes = this.schema.rowBytes;
+            if (ptr == (nint)0 || drows != this.totalRows || colOffset < 1 || colOffset + 8 > rbytes) {
+                return false;
+            }
+            if (drows == 0) { return true; }
+            int totalBytes = drows * rbytes;
+            Span<byte> sp = new Span<byte>(ptr, totalBytes);
+            long acc = 0L;
+            long mn = 0L;
+            long mx = 0L;
+            long cnt = 0L;
+            int baseOff = 0;
+            while (baseOff < totalBytes) {
+                if (sp[baseOff] != 0) {
+                    int o = baseOff + colOffset;
+                    long v = ((long)sp[o] & 255L)
+                           | (((long)sp[o + 1] & 255L) << 8)
+                           | (((long)sp[o + 2] & 255L) << 16)
+                           | (((long)sp[o + 3] & 255L) << 24)
+                           | (((long)sp[o + 4] & 255L) << 32)
+                           | (((long)sp[o + 5] & 255L) << 40)
+                           | (((long)sp[o + 6] & 255L) << 48)
+                           | (((long)sp[o + 7] & 255L) << 56);
+                    acc = acc + v;
+                    if (cnt == 0L) {
+                        mn = v;
+                        mx = v;
+                    } else {
+                        if (v < mn) { mn = v; }
+                        if (v > mx) { mx = v; }
+                    }
+                    cnt = cnt + 1L;
+                }
+                baseOff = baseOff + rbytes;
+            }
+            sum = acc;
+            minVal = mn;
+            maxVal = mx;
+            count = cnt;
+            return true;
+        } finally {
+            this.readStripes[stripe].ExitRead();
+        }
     }
 }
