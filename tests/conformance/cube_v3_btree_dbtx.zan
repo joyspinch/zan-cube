@@ -1,0 +1,366 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using Zan.Cube;
+
+public class Program {
+    static void Assert(bool cond, string msg) {
+        if (!cond) {
+            throw new InvalidOperationException("ASSERT FAILED: " + msg);
+        }
+    }
+
+    static void CleanPrefix(string prefix) {
+        string[] exts = new string[6];
+        exts[0] = ".ztab";
+        exts[1] = ".zblob";
+        exts[2] = ".zidx";
+        exts[3] = ".zwal";
+        exts[4] = ".ts.zbpt";
+        exts[5] = ".bal.zbpt";
+        for (int i = 0; i < 6; i = i + 1) {
+            string p = prefix + exts[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static void CleanDir(string dir) {
+        if (Directory.Exists(dir)) {
+            List<string> files = Directory.GetFiles(dir);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                if (File.Exists(files[i])) { File.Delete(files[i]); }
+            }
+        } else {
+            Directory.CreateDirectory(dir);
+        }
+    }
+
+    static RecordRow RequireRow(RecordRow r, string msg) {
+        if (r == null) { throw new InvalidOperationException("NULL ROW: " + msg); }
+        return r;
+    }
+
+    static void TestPagedBTreeStandalone() {
+        Directory.CreateDirectory("/tmp/cube_v3_test");
+        string p = "/tmp/cube_v3_test/tree.zbpt";
+        if (File.Exists(p)) { File.Delete(p); }
+
+        // 仅给 64 KiB BlockCache 预算，强迫页缓存反复淘汰与磁盘回读
+        PagedBTree bt = PagedBTree.Open(p, null, 1L, 65536L, false, null);
+        try {
+            int N = 12000;
+            // 伪随机打乱顺序插入（含负数键与重复键）
+            for (int i = 0; i < N; i = i + 1) {
+                int id = ((i * 7919) % N) + 1;
+                long key = (long)((id % 2000) - 1000) * 10L;
+                bt.Insert(key, id);
+            }
+            Assert(bt.Count() == (long)N, "btree count == 12000");
+            Assert(bt.Height() >= 2, "btree height >= 2 after splits");
+            Assert(bt.PageCount() > 35, "btree allocated > 35 pages");
+
+            // 等值查：每个 key 有 12000 / 2000 = 6 条记录
+            List<int> eq = bt.Find(0L);
+            Assert(eq.Count == 6, "btree Find(0) == 6");
+            List<int> eqNeg = bt.Find(-5000L);
+            Assert(eqNeg.Count == 6, "btree Find(-5000) == 6");
+
+            // 范围查：[-100, 100] 共 21 个 distinct keys × 6 = 126 条
+            List<int> rng = bt.Range(-100L, 100L);
+            Assert(rng.Count == 126, "btree Range(-100, 100) == 126");
+
+            // 精确删除 2,000 条（删掉所有 id <= 2000）
+            for (int id = 1; id <= 2000; id = id + 1) {
+                long key = (long)((id % 2000) - 1000) * 10L;
+                Assert(bt.Delete(key, id), "btree delete id");
+            }
+            Assert(bt.Count() == 10000L, "btree count == 10000 after deletes");
+            List<int> eqAfter = bt.Find(0L);
+            Assert(eqAfter.Count == 5, "btree Find(0) == 5 after delete");
+            bt.Flush();
+        } finally {
+            bt.Close();
+        }
+
+        // 重开 + 8 线程并发查验
+        PagedBTree bt2 = PagedBTree.Open(p, null, 2L, 65536L, false, null);
+        AtomicInt done = new AtomicInt(0);
+        AtomicInt bad = new AtomicInt(0);
+        try {
+            Assert(bt2.Count() == 10000L, "reopen count == 10000");
+            for (int t = 0; t < 8; t = t + 1) {
+                int tid = t;
+                Thread.Start(delegate() {
+                    for (int i = 0; i < 400; i = i + 1) {
+                        long k = (long)(((i * 31 + tid * 17) % 2000) - 1000) * 10L;
+                        List<int> ids = bt2.Find(k);
+                        if (ids.Count != 5) { bad.Add(1); }
+                    }
+                    done.Add(1);
+                });
+            }
+            while (done.Load() < 8) { Thread.Sleep(1); }
+            Assert(bad.Load() == 0, "8T concurrent PagedBTree Find integrity");
+        } finally {
+            done.Dispose();
+            bad.Dispose();
+            bt2.Close();
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+        Console.WriteLine("PASS_PAGED_BTREE_SPLITS_RANGE");
+    }
+
+    static void TestRecordTablePagedIndex() {
+        Directory.CreateDirectory("/tmp/cube_v3_test");
+        string basePath = "/tmp/cube_v3_test/rt_bpt";
+        CleanPrefix(basePath + ".events");
+
+        RecordSchema s = new RecordSchema();
+        s.AddInt64("ts");
+        s.AddInt32("v");
+
+        RecordTable rt = RecordTable.Open(basePath, "events", s);
+        try {
+            List<RecordRow> batch = new List<RecordRow>(3000);
+            for (int i = 1; i <= 3000; i = i + 1) {
+                RecordRow r = rt.NewRow();
+                r.SetInt64("ts", (long)((i * 37) % 500) * 100L - 25000L);
+                r.SetInt32("v", i);
+                batch.Add(r);
+            }
+            rt.AddBulk(batch);
+
+            // 同时建内存索引与磁盘页式 B+Tree 索引做严格差分校验
+            rt.EnsureIndex("ts");
+            rt.EnsurePagedIndex("ts", 131072L);
+
+            // 更新与删除
+            RecordRow u = rt.NewRow();
+            u.SetInt64("ts", 999999L);
+            u.SetInt32("v", 8888);
+            Assert(rt.Update(100, u), "update row 100");
+            Assert(rt.Delete(200), "delete row 200");
+
+            List<int> pEq = rt.FindIdsByPagedIndex("ts", 999999L);
+            Assert(pEq.Count == 1 && pEq[0] == 100, "paged eq after update");
+
+            List<int> pRng = rt.FindIdsByPagedRange("ts", -5000L, 5000L);
+            List<int> mRng = rt.FindIdsByRange("ts", "-5000", "5000");
+            Assert(pRng.Count == mRng.Count && pRng.Count > 100, "paged range matches memory index");
+
+            // Vacuum 后页式索引自动重建
+            rt.Vacuum();
+            List<int> pRngVac = rt.FindIdsByPagedRange("ts", -5000L, 5000L);
+            Assert(pRngVac.Count == mRng.Count, "paged range intact after Vacuum");
+            rt.Flush();
+        } finally {
+            rt.Close();
+        }
+
+        // 重开自动发现 .zbpt 文件
+        RecordTable rt2 = RecordTable.Open(basePath, "events");
+        try {
+            Assert(rt2.GetPagedIndex("ts") != null, "paged index auto-loaded on reopen");
+            List<int> pEq2 = rt2.FindIdsByPagedIndex("ts", 999999L);
+            Assert(pEq2.Count == 1, "paged index survives reopen");
+        } finally {
+            rt2.Close();
+            CleanPrefix(basePath + ".events");
+        }
+        Console.WriteLine("PASS_RECORDTABLE_PAGED_INDEX");
+    }
+
+    static void TestDbCrossTableAcidAndMvcc() {
+        string dir = "/tmp/cube_v3_db";
+        CleanDir(dir);
+        string dbPath = dir + "/bank";
+
+        ZanDatabase db = ZanDatabase.Open(dbPath);
+        try {
+            RecordSchema sAcct = new RecordSchema();
+            sAcct.AddInt64("bal");
+            RecordSchema sLed = new RecordSchema();
+            sLed.AddInt32("fromId");
+            sLed.AddInt32("toId");
+            sLed.AddInt64("amt");
+
+            RecordTable accounts = db.GetRecordTable("accounts", sAcct);
+            RecordTable ledger = db.GetRecordTable("ledger", sLed);
+            accounts.EnsurePagedIndex("bal", 65536L);
+
+            for (int i = 1; i <= 4; i = i + 1) {
+                RecordRow r = accounts.NewRow();
+                r.SetInt64("bal", 1000L);
+                accounts.Add(r);
+            }
+
+            // 1. 跨表一致快照 + 原子转账
+            CubeDbTx snap = db.BeginDbSnapshot();
+            CubeDbTx tx1 = db.BeginDbTransaction();
+            RecordRow a1 = RequireRow(tx1.Get("accounts", 1), "a1");
+            RecordRow a2 = RequireRow(tx1.Get("accounts", 2), "a2");
+            a1.SetInt64("bal", a1.GetInt64("bal") - 250L);
+            a2.SetInt64("bal", a2.GetInt64("bal") + 250L);
+            tx1.Update("accounts", 1, a1);
+            tx1.Update("accounts", 2, a2);
+            RecordRow l1 = ledger.NewRow();
+            l1.SetInt32("fromId", 1); l1.SetInt32("toId", 2); l1.SetInt64("amt", 250L);
+            tx1.Insert("ledger", l1);
+            Assert(tx1.Commit(), "tx1 cross-table commit");
+
+            // snap 仍看到转账前的双表一致态
+            Assert(RequireRow(snap.Get("accounts", 1), "snap1").GetInt64("bal") == 1000L, "snap sees old acct 1");
+            Assert(snap.Get("ledger", 1) == null, "snap does not see new ledger row");
+            Assert(snap.Commit(), "snap commit");
+
+            // 最新态校验 + 页式索引同步校验
+            Assert(accounts.Get(1).GetInt64("bal") == 750L, "acct 1 == 750");
+            Assert(accounts.Get(2).GetInt64("bal") == 1250L, "acct 2 == 1250");
+            Assert(ledger.Count() == 1, "ledger count == 1");
+            Assert(accounts.FindIdsByPagedIndex("bal", 1250L).Count == 1, "paged index updated via cross-table tx");
+
+            // 2. 跨表 MVCC 冲突回滚：冲突事务不得在任何一张表留下半写
+            CubeDbTx txC = db.BeginDbTransaction();
+            CubeDbTx txD = db.BeginDbTransaction();
+            RecordRow c1 = RequireRow(txC.Get("accounts", 1), "c1"); c1.SetInt64("bal", 700L);
+            txC.Update("accounts", 1, c1);
+            RecordRow lc = ledger.NewRow(); lc.SetInt32("fromId", 1); lc.SetInt32("toId", 3); lc.SetInt64("amt", 50L);
+            txC.Insert("ledger", lc);
+
+            RecordRow d1 = RequireRow(txD.Get("accounts", 1), "d1"); d1.SetInt64("bal", 600L);
+            txD.Update("accounts", 1, d1);
+            RecordRow ld = ledger.NewRow(); ld.SetInt32("fromId", 1); ld.SetInt32("toId", 4); ld.SetInt64("amt", 150L);
+            txD.Insert("ledger", ld);
+
+            Assert(txC.Commit(), "txC wins");
+            Assert(!txD.Commit() && txD.hasConflict, "txD rejected with conflict");
+            Assert(accounts.Get(1).GetInt64("bal") == 700L, "acct 1 remains txC value");
+            Assert(ledger.Count() == 2, "txD did not leak ledger row");
+
+            // 3. 4 线程反序访问双表（死锁免疫 + 总额守恒）
+            AtomicInt done = new AtomicInt(0);
+            AtomicInt okTransfers = new AtomicInt(0);
+            try {
+                for (int t = 0; t < 4; t = t + 1) {
+                    int tid = t;
+                    Thread.Start(delegate() {
+                        for (int k = 0; k < 15; k = k + 1) {
+                            int retries = 0;
+                            while (retries < 32) {
+                                CubeDbTx ttx = db.BeginDbTransaction();
+                                if ((tid & 1) == 0) {
+                                    // 先碰 accounts 再碰 ledger
+                                    RecordRow rA = RequireRow(ttx.Get("accounts", 3), "rA");
+                                    RecordRow rB = RequireRow(ttx.Get("accounts", 4), "rB");
+                                    rA.SetInt64("bal", rA.GetInt64("bal") - 10L);
+                                    rB.SetInt64("bal", rB.GetInt64("bal") + 10L);
+                                    ttx.Update("accounts", 3, rA);
+                                    ttx.Update("accounts", 4, rB);
+                                    RecordRow lr = ledger.NewRow();
+                                    lr.SetInt32("fromId", 3); lr.SetInt32("toId", 4); lr.SetInt64("amt", 10L);
+                                    ttx.Insert("ledger", lr);
+                                } else {
+                                    // 反序：先写 ledger 再改 accounts
+                                    RecordRow lr = ledger.NewRow();
+                                    lr.SetInt32("fromId", 4); lr.SetInt32("toId", 3); lr.SetInt64("amt", 10L);
+                                    ttx.Insert("ledger", lr);
+                                    RecordRow rB = RequireRow(ttx.Get("accounts", 4), "rB2");
+                                    RecordRow rA = RequireRow(ttx.Get("accounts", 3), "rA2");
+                                    rB.SetInt64("bal", rB.GetInt64("bal") - 10L);
+                                    rA.SetInt64("bal", rA.GetInt64("bal") + 10L);
+                                    ttx.Update("accounts", 4, rB);
+                                    ttx.Update("accounts", 3, rA);
+                                }
+                                if (ttx.Commit()) {
+                                    okTransfers.Add(1);
+                                    break;
+                                }
+                                retries = retries + 1;
+                            }
+                        }
+                        done.Add(1);
+                    });
+                }
+                while (done.Load() < 4) { Thread.Sleep(1); }
+                Assert(okTransfers.Load() == 60, "all 60 concurrent cross-table transfers committed");
+                long sum34 = accounts.Get(3).GetInt64("bal") + accounts.Get(4).GetInt64("bal");
+                Assert(sum34 == 2000L, "balance conserved across concurrent transfers");
+                Assert(ledger.Count() == 62, "ledger has exact 62 entries");
+            } finally {
+                done.Dispose();
+                okTransfers.Dispose();
+            }
+        } finally {
+            db.Close();
+            CleanDir(dir);
+        }
+        Console.WriteLine("PASS_DB_CROSS_TABLE_ACID");
+    }
+
+    static void TestDbCrossTableCrashRecovery() {
+        string dir = "/tmp/cube_v3_crash";
+        CleanDir(dir);
+        string dbPath = dir + "/crashdb";
+
+        ZanDatabase db = ZanDatabase.Open(dbPath);
+        try {
+            RecordSchema sAcct = new RecordSchema(); sAcct.AddInt64("bal");
+            RecordSchema sLed = new RecordSchema(); sLed.AddInt32("fromId"); sLed.AddInt64("amt");
+            RecordTable accounts = db.GetRecordTable("accounts", sAcct);
+            RecordTable ledger = db.GetRecordTable("ledger", sLed);
+
+            RecordRow r1 = accounts.NewRow(); r1.SetInt64("bal", 500L);
+            accounts.Add(r1);
+            db.Flush();
+
+            // 模拟在库级 WAL 已 fsync、accounts 已写盘但 ledger 尚未写盘的瞬间发生崩溃！
+            db.SetDbTxPhaseObserver((string phase) => {
+                if (phase == "mid-table-apply") {
+                    throw new IOException("SIMULATED_POWER_LOSS");
+                }
+            });
+
+            CubeDbTx tx = db.BeginDbTransaction();
+            RecordRow u1 = RequireRow(tx.Get("accounts", 1), "u1"); u1.SetInt64("bal", 300L);
+            tx.Update("accounts", 1, u1);
+            RecordRow l1 = ledger.NewRow(); l1.SetInt32("fromId", 1); l1.SetInt64("amt", 200L);
+            tx.Insert("ledger", l1);
+
+            bool crashed = false;
+            try {
+                tx.Commit();
+            } catch (IOException _ex) {
+                crashed = true;
+            }
+            Assert(crashed, "simulated crash triggered mid-apply");
+            // 此时 accounts 已被改为 300，但 ledger 还是 0 行（半提交分裂态），而 .tx.zwal 已落盘！
+            Assert(accounts.Get(1).GetInt64("bal") == 300L, "accounts updated before crash");
+            Assert(ledger.Count() == 0, "ledger not yet applied before crash");
+        } finally {
+            db.Close();
+        }
+
+        // 重启数据库：自动扫描 .tx.zwal 并跨表重放补齐 ledger！
+        ZanDatabase db2 = ZanDatabase.Open(dbPath);
+        try {
+            RecordTable accounts2 = db2.GetRecordTable("accounts");
+            RecordTable ledger2 = db2.GetRecordTable("ledger");
+            Assert(accounts2.Get(1).GetInt64("bal") == 300L, "recovered accounts bal == 300");
+            Assert(ledger2.Count() == 1, "recovered ledger count == 1");
+            Assert(ledger2.Get(1).GetInt64("amt") == 200L, "recovered ledger amt == 200");
+        } finally {
+            db2.Close();
+            CleanDir(dir);
+        }
+        Console.WriteLine("PASS_DB_CROSS_TABLE_CRASH_RECOVERY");
+    }
+
+    public static void Main() {
+        TestPagedBTreeStandalone();
+        TestRecordTablePagedIndex();
+        TestDbCrossTableAcidAndMvcc();
+        TestDbCrossTableCrashRecovery();
+        Console.WriteLine("ALL_CUBE_V3_TESTS_PASSED");
+    }
+}

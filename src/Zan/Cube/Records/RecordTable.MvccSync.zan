@@ -1,0 +1,707 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Interop;
+using System.Threading;
+
+namespace Zan.Cube;
+
+// 零装箱原生 Int64 有序索引：彻底消除 Int32/Int64 列的 string 格式化、PadLeft 与堆分配。
+internal class NativeInt64Index {
+    public Dictionary<long, List<int>> exact;
+    public List<long> sortedKeys;
+
+    public NativeInt64Index() {
+        this.exact = new Dictionary<long, List<int>>();
+        this.sortedKeys = new List<long>();
+    }
+
+    public void Add(long key, int rowId) {
+        List<int> bucket = null;
+        if (!this.exact.TryGetValue(key, out bucket)) {
+            bucket = new List<int>();
+            this.exact[key] = bucket;
+            this.InsertKeySorted(key);
+            bucket.Add(rowId);
+            return;
+        }
+        int n = bucket.Count;
+        if (n == 0 || bucket[n - 1] < rowId) {
+            bucket.Add(rowId);
+        } else if (bucket[n - 1] != rowId) {
+            int lo = 0;
+            int hi = n - 1;
+            int ins = n;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                int v = bucket[mid];
+                if (v == rowId) { return; }
+                if (v < rowId) { lo = mid + 1; }
+                else { ins = mid; hi = mid - 1; }
+            }
+            if (ins >= n) { bucket.Add(rowId); }
+            else { bucket.Insert(ins, rowId); }
+        }
+    }
+
+    public void Remove(long key, int rowId) {
+        List<int> bucket = null;
+        if (!this.exact.TryGetValue(key, out bucket)) { return; }
+        int lo = 0;
+        int hi = bucket.Count - 1;
+        int found = -1;
+        while (lo <= hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            int v = bucket[mid];
+            if (v == rowId) { found = mid; break; }
+            if (v < rowId) { lo = mid + 1; }
+            else { hi = mid - 1; }
+        }
+        if (found >= 0) { bucket.RemoveAt(found); }
+        if (bucket.Count == 0) {
+            this.exact.Remove(key);
+            this.RemoveKeySorted(key);
+        }
+    }
+
+    public int LowerBound(long target) {
+        int lo = 0;
+        int hi = this.sortedKeys.Count;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (this.sortedKeys[mid] < target) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        return lo;
+    }
+
+    private void InsertKeySorted(long key) {
+        int pos = this.LowerBound(key);
+        if (pos < this.sortedKeys.Count && this.sortedKeys[pos] == key) { return; }
+        if (pos >= this.sortedKeys.Count) { this.sortedKeys.Add(key); }
+        else { this.sortedKeys.Insert(pos, key); }
+    }
+
+    private void RemoveKeySorted(long key) {
+        int pos = this.LowerBound(key);
+        if (pos < this.sortedKeys.Count && this.sortedKeys[pos] == key) {
+            this.sortedKeys.RemoveAt(pos);
+        }
+    }
+}
+
+// MVCC 行版本链节点：只为发生并发写的新版本分配，未修改行零开销直读底层页缓存。
+internal class MvccVersion {
+    public long commitSeq;
+    public byte[] data;
+    public bool deleted;
+    public MvccVersion prev;
+
+    public MvccVersion(long commitSeq, byte[] data, bool deleted, MvccVersion prev) {
+        this.commitSeq = commitSeq;
+        this.data = data;
+        this.deleted = deleted;
+        this.prev = prev;
+    }
+}
+
+// MVCC 快照读 & 乐观并发写事务（对标 Turso BEGIN CONCURRENT）：
+// - 快照读全程不阻塞写，也不被写阻塞；
+// - 乐观写将变更暂存在事务本地，Commit 时按行级版本号校验冲突：写不同行零阻塞并发提交，同写一行精确冲突回滚。
+public class CubeMvccTx {
+    internal RecordTable owner;
+    public long readSeq;
+    public bool readOnly;
+    public bool committed;
+    public bool aborted;
+    public bool hasConflict;
+    internal Dictionary<int, RecordRow> stagedUpdates;
+    internal HashSet<int> stagedDeletes;
+    internal List<RecordRow> stagedInserts;
+
+    internal CubeMvccTx(RecordTable owner, long readSeq, bool readOnly) {
+        this.owner = owner;
+        this.readSeq = readSeq;
+        this.readOnly = readOnly;
+        this.committed = false;
+        this.aborted = false;
+        this.hasConflict = false;
+        this.stagedUpdates = readOnly ? null : new Dictionary<int, RecordRow>();
+        this.stagedDeletes = readOnly ? null : new HashSet<int>();
+        this.stagedInserts = readOnly ? null : new List<RecordRow>();
+    }
+
+    public RecordRow Get(int id) {
+        if (this.aborted) { throw new InvalidOperationException("MVCC transaction is aborted"); }
+        if (this.stagedDeletes != null && this.stagedDeletes.Contains(id)) { return null; }
+        RecordRow local = null;
+        if (this.stagedUpdates != null && this.stagedUpdates.TryGetValue(id, out local)) {
+            return local;
+        }
+        return this.owner.GetAtSeq(id, this.readSeq);
+    }
+
+    public void Insert(RecordRow row) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot write to read-only or finished MVCC transaction");
+        }
+        if (row == null || row.data == null) { throw new ArgumentException("row cannot be null"); }
+        byte[] copy = new byte[this.owner.schema.rowBytes];
+        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
+        RecordRow snap = new RecordRow(this.owner.schema, copy, 0, true, this.owner);
+        if (row.varStrs != null && row.varStrs.Count > 0) {
+            foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
+        }
+        if (row.blobs != null && row.blobs.Count > 0) {
+            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
+        }
+        this.stagedInserts.Add(snap);
+    }
+
+    public void Update(int id, RecordRow row) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot write to read-only or finished MVCC transaction");
+        }
+        if (id <= 0 || row == null || row.data == null) { throw new ArgumentException("invalid row update"); }
+        byte[] copy = new byte[this.owner.schema.rowBytes];
+        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
+        RecordRow snap = new RecordRow(this.owner.schema, copy, id, true, this.owner);
+        if (row.varStrs != null && row.varStrs.Count > 0) {
+            foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
+        }
+        if (row.blobs != null && row.blobs.Count > 0) {
+            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
+        }
+        this.stagedDeletes.Remove(id);
+        this.stagedUpdates[id] = snap;
+    }
+
+    public void Delete(int id) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot delete in read-only or finished MVCC transaction");
+        }
+        if (id <= 0) { return; }
+        this.stagedUpdates.Remove(id);
+        this.stagedDeletes.Add(id);
+    }
+
+    public bool Commit() {
+        if (this.committed) { return true; }
+        if (this.aborted) { return false; }
+        if (this.readOnly) { this.committed = true; return true; }
+        bool ok = this.owner.CommitMvccTx(this);
+        if (ok) { this.committed = true; }
+        else { this.aborted = true; }
+        return ok;
+    }
+
+    public void Rollback() {
+        this.aborted = true;
+        if (this.stagedUpdates != null) { this.stagedUpdates.Clear(); }
+        if (this.stagedDeletes != null) { this.stagedDeletes.Clear(); }
+        if (this.stagedInserts != null) { this.stagedInserts.Clear(); }
+    }
+}
+
+public partial class RecordTable {
+    internal long mvccSeq;
+    internal Dictionary<int, MvccVersion> mvccHeads;
+    internal Dictionary<string, NativeInt64Index> nativeIntIndexes;
+
+    internal void InitMvccAndNativeIdxLocked() {
+        this.mvccSeq = 0L;
+        this.mvccHeads = new Dictionary<int, MvccVersion>();
+        this.nativeIntIndexes = new Dictionary<string, NativeInt64Index>();
+    }
+
+    // ---- 1. 原生无装箱 Int64 索引通道 ----
+
+    internal void BuildNativeIntIndexLocked(RecordColumn col) {
+        if (col == null || (col.dataType != RecordDataType.Int32 && col.dataType != RecordDataType.Int64)) {
+            return;
+        }
+        NativeInt64Index nidx = new NativeInt64Index();
+        int rbytes = this.schema.rowBytes;
+        int total = this.totalRows;
+        if (total > 0 && rbytes > 0) {
+            int chunkRows = 65536 / rbytes;
+            if (chunkRows < 1) { chunkRows = 1; }
+            if (chunkRows > total) { chunkRows = total; }
+            byte[] chunk = new byte[chunkRows * rbytes];
+            int id = 1;
+            int colOff = col.offset;
+            bool is64 = col.dataType == RecordDataType.Int64;
+            while (id <= total) {
+                int batch = total - id + 1;
+                if (batch > chunkRows) { batch = chunkRows; }
+                int want = batch * rbytes;
+                long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
+                int got = this.file.ReadRaw(off, (nint)chunk, want);
+                int gotRows = got / rbytes;
+                if (gotRows <= 0) { break; }
+                bool hasTombs = this.tombstones.Count > 0;
+                for (int k = 0; k < gotRows; k = k + 1) {
+                    int curId = id + k;
+                    if (hasTombs && this.tombstones.ContainsKey(curId)) { continue; }
+                    int ro = k * rbytes;
+                    if (chunk[ro] == 0) { continue; }
+                    long kv = is64
+                        ? (((long)chunk[ro + colOff] & 255L)
+                          | (((long)chunk[ro + colOff + 1] & 255L) << 8)
+                          | (((long)chunk[ro + colOff + 2] & 255L) << 16)
+                          | (((long)chunk[ro + colOff + 3] & 255L) << 24)
+                          | (((long)chunk[ro + colOff + 4] & 255L) << 32)
+                          | (((long)chunk[ro + colOff + 5] & 255L) << 40)
+                          | (((long)chunk[ro + colOff + 6] & 255L) << 48)
+                          | (((long)chunk[ro + colOff + 7] & 255L) << 56))
+                        : (long)(((int)chunk[ro + colOff] & 255)
+                          | (((int)chunk[ro + colOff + 1] & 255) << 8)
+                          | (((int)chunk[ro + colOff + 2] & 255) << 16)
+                          | (((int)chunk[ro + colOff + 3] & 255) << 24));
+                    nidx.Add(kv, curId);
+                }
+                if (gotRows < batch) { break; }
+                id = id + gotRows;
+            }
+        }
+        this.nativeIntIndexes[col.name] = nidx;
+    }
+
+    internal void NativeIndexRowLocked(RecordRow r) {
+        if (this.nativeIntIndexes == null || this.nativeIntIndexes.Count == 0 || r == null) { return; }
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            NativeInt64Index nidx = null;
+            if (this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
+                long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
+                nidx.Add(kv, r.id);
+            }
+        }
+    }
+
+    internal void NativeUnindexRowLocked(RecordRow r) {
+        if (this.nativeIntIndexes == null || this.nativeIntIndexes.Count == 0 || r == null) { return; }
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            NativeInt64Index nidx = null;
+            if (this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
+                long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
+                nidx.Remove(kv, r.id);
+            }
+        }
+    }
+
+    // 原生 Int64/Int32 精确查找（零 string 分配）。
+    public List<int> FindIdsByInt64(string colName, long val) {
+        this.tlock.EnterRead();
+        try {
+            List<int> res = new List<int>();
+            NativeInt64Index nidx = null;
+            if (this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
+                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                if (col == null || this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
+                    throw new InvalidOperationException("native int index not found on column: " + colName);
+                }
+            }
+            List<int> ids = null;
+            if (!nidx.exact.TryGetValue(val, out ids)) { return res; }
+            res.Reserve(ids.Count);
+            bool hasTombs = this.tombstones.Count > 0;
+            for (int i = 0; i < ids.Count; i = i + 1) {
+                int id = ids[i];
+                if (!hasTombs || !this.tombstones.ContainsKey(id)) { res.Add(id); }
+            }
+            return res;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // 原生 Int64/Int32 闭区间范围查找（零 string 分配，直接二分 long[]）。
+    public List<int> FindIdsByInt64Range(string colName, long lo, long hi) {
+        this.tlock.EnterRead();
+        try {
+            List<int> res = new List<int>();
+            if (lo > hi) { return res; }
+            NativeInt64Index nidx = null;
+            if (this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
+                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                if (col == null || this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
+                    throw new InvalidOperationException("native int index not found on column: " + colName);
+                }
+            }
+            int pos = nidx.LowerBound(lo);
+            int totalKeys = nidx.sortedKeys.Count;
+            bool hasTombs = this.tombstones.Count > 0;
+            while (pos < totalKeys) {
+                long k = nidx.sortedKeys[pos];
+                if (k > hi) { break; }
+                List<int> ids = null;
+                if (nidx.exact.TryGetValue(k, out ids)) {
+                    for (int i = 0; i < ids.Count; i = i + 1) {
+                        int id = ids[i];
+                        if (!hasTombs || !this.tombstones.ContainsKey(id)) { res.Add(id); }
+                    }
+                }
+                pos = pos + 1;
+            }
+            return res;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // ---- 2. MVCC 快照读与乐观并发写 ----
+
+    public CubeMvccTx BeginSnapshot() {
+        this.tlock.EnterRead();
+        try {
+            return new CubeMvccTx(this, this.mvccSeq, true);
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    public CubeMvccTx BeginConcurrent() {
+        this.tlock.EnterRead();
+        try {
+            if (this.readOnly) { throw new InvalidOperationException("RecordTable is opened read-only"); }
+            return new CubeMvccTx(this, this.mvccSeq, false);
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    internal RecordRow GetAtSeq(int id, long readSeq) {
+        this.EnterTableRead(id);
+        try {
+            if (!this.IsOpen() || id <= 0) { return null; }
+            MvccVersion head = null;
+            if (this.mvccHeads != null && this.mvccHeads.TryGetValue(id, out head)) {
+                MvccVersion cur = head;
+                while (cur != null) {
+                    if (cur.commitSeq <= readSeq) {
+                        if (cur.deleted || cur.data == null) { return null; }
+                        byte[] copy = new byte[cur.data.Length];
+                        Buffer.BlockCopy(cur.data, 0, copy, 0, cur.data.Length);
+                        return new RecordRow(this.schema, copy, id, true, this);
+                    }
+                    cur = cur.prev;
+                }
+                // 所有已知版本都晚于 readSeq，说明该行是在 readSeq 之后插入的。
+                return null;
+            }
+            return this.GetLocked(id);
+        } finally {
+            this.ExitTableRead(id);
+        }
+    }
+
+    internal bool CommitMvccTx(CubeMvccTx tx) {
+        this.EnterTableWrite();
+        try {
+            this.RequireWritable();
+            if (this.inTx) { throw new InvalidOperationException("cannot commit MVCC tx while legacy table tx is active"); }
+            int updCount = tx.stagedUpdates != null ? tx.stagedUpdates.Count : 0;
+            int delCount = tx.stagedDeletes != null ? tx.stagedDeletes.Count() : 0;
+            int insCount = tx.stagedInserts != null ? tx.stagedInserts.Count : 0;
+            if (updCount == 0 && delCount == 0 && insCount == 0) { return true; }
+
+            // 1. 乐观并发冲突校验：所有修改/删除的已有行版本不得晚于 tx.readSeq
+            if (updCount > 0) {
+                foreach (int id in tx.stagedUpdates) {
+                    MvccVersion head = null;
+                    if (this.mvccHeads.TryGetValue(id, out head) && head.commitSeq > tx.readSeq) {
+                        tx.hasConflict = true;
+                        return false;
+                    }
+                    if (id > this.totalRows || this.tombstones.ContainsKey(id)) {
+                        tx.hasConflict = true;
+                        return false;
+                    }
+                }
+            }
+            if (delCount > 0) {
+                foreach (int id in tx.stagedDeletes) {
+                    MvccVersion head = null;
+                    if (this.mvccHeads.TryGetValue(id, out head) && head.commitSeq > tx.readSeq) {
+                        tx.hasConflict = true;
+                        return false;
+                    }
+                }
+            }
+
+            // 2. 分配新提交序号并构建单一原子 WAL 批帧
+            long newMvccSeq = this.mvccSeq + 1L;
+            int totalOps = updCount + delCount + insCount;
+            int rbytes = this.schema.rowBytes;
+            long frameCap = 17L + (long)totalOps * (5L + (long)rbytes);
+            if (frameCap > (long)WAL_MAX_FRAME) {
+                throw new InvalidOperationException("MVCC transaction WAL frame exceeds maximum size");
+            }
+
+            // 为变更行先保存旧基线快照，供并发旧快照继续读取
+            if (updCount > 0) {
+                foreach (int id in tx.stagedUpdates) {
+                    if (!this.mvccHeads.ContainsKey(id)) {
+                        RecordRow baseRow = this.GetLocked(id);
+                        if (baseRow != null) {
+                            this.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
+                        }
+                    }
+                    RecordRow urow = tx.stagedUpdates[id];
+                    urow.id = id;
+                    urow.isActive = true;
+                    urow.table = this;
+                    urow.data[0] = 1;
+                    this.FlushRowBlobsLocked(urow);
+                }
+            }
+            if (delCount > 0) {
+                foreach (int id in tx.stagedDeletes) {
+                    if (!this.mvccHeads.ContainsKey(id)) {
+                        RecordRow baseRow = this.GetLocked(id);
+                        if (baseRow != null) {
+                            this.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
+                        }
+                    }
+                }
+            }
+            int firstInsId = this.totalRows + 1;
+            for (int i = 0; i < insCount; i = i + 1) {
+                RecordRow irow = tx.stagedInserts[i];
+                irow.id = firstInsId + i;
+                irow.isActive = true;
+                irow.table = this;
+                irow.data[0] = 1;
+                this.FlushRowBlobsLocked(irow);
+            }
+
+            this.lastTxSeq = this.lastTxSeq + 1L;
+            ByteBuffer b = ByteBuffer.Alloc((int)frameCap);
+            try {
+                b.WriteU64(this.lastTxSeq);
+                b.WriteU8(OP_BATCH);
+                b.WriteU32((long)totalOps);
+                if (updCount > 0) {
+                    foreach (int id in tx.stagedUpdates) {
+                        RecordRow urow = tx.stagedUpdates[id];
+                        b.WriteU8(OP_UPDATE);
+                        b.WriteU32((long)id);
+                        b.WriteRaw(urow.data, rbytes);
+                    }
+                }
+                if (delCount > 0) {
+                    foreach (int id in tx.stagedDeletes) {
+                        b.WriteU8(OP_DELETE);
+                        b.WriteU32((long)id);
+                    }
+                }
+                for (int i = 0; i < insCount; i = i + 1) {
+                    RecordRow irow = tx.stagedInserts[i];
+                    b.WriteU8(OP_ADD);
+                    b.WriteU32((long)irow.id);
+                    b.WriteRaw(irow.data, rbytes);
+                }
+                this.AppendWalFrameLocked(this.lastTxSeq, OP_BATCH, b);
+            } finally {
+                b.Free();
+            }
+
+            // 3. 应用到物理表、页缓存、索引与 MVCC 版本链
+            bool hasAnyIdx = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
+            byte[] zeroFlag = new byte[1];
+            if (updCount > 0) {
+                foreach (int id in tx.stagedUpdates) {
+                    RecordRow urow = tx.stagedUpdates[id];
+                    RecordRow prevRow = hasAnyIdx ? this.GetLocked(id) : null;
+                    this.WriteRowLocked(id, urow.data, rbytes, "mvcc update row");
+                    if (prevRow != null) { this.UnindexRowLocked(prevRow); }
+                    if (hasAnyIdx) { this.IndexRowLocked(urow); }
+                    MvccVersion oldHead = null;
+                    this.mvccHeads.TryGetValue(id, out oldHead);
+                    this.mvccHeads[id] = new MvccVersion(newMvccSeq, urow.data, false, oldHead);
+                }
+            }
+            if (delCount > 0) {
+                foreach (int id in tx.stagedDeletes) {
+                    if (id > 0 && id <= this.totalRows && !this.tombstones.ContainsKey(id)) {
+                        RecordRow prevRow = hasAnyIdx ? this.GetLocked(id) : null;
+                        if (prevRow != null) { this.UnindexRowLocked(prevRow); }
+                        this.tombstones[id] = true;
+                        this.activeRows = this.activeRows - 1;
+                        this.WriteRowLocked(id, zeroFlag, 1, "mvcc delete tombstone");
+                        MvccVersion oldHead = null;
+                        this.mvccHeads.TryGetValue(id, out oldHead);
+                        this.mvccHeads[id] = new MvccVersion(newMvccSeq, null, true, oldHead);
+                    }
+                }
+            }
+            for (int i = 0; i < insCount; i = i + 1) {
+                RecordRow irow = tx.stagedInserts[i];
+                this.WriteRowLocked(irow.id, irow.data, rbytes, "mvcc insert row");
+                this.totalRows = irow.id;
+                this.activeRows = this.activeRows + 1;
+                if (hasAnyIdx) { this.IndexRowLocked(irow); }
+                this.mvccHeads[irow.id] = new MvccVersion(newMvccSeq, irow.data, false, null);
+            }
+
+            this.mvccSeq = newMvccSeq;
+            if (this.durability == RecordTable.DUR_SYNC) {
+                this.WriteHeaderLocked();
+            }
+            return true;
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    public void CompactMvccVersions() {
+        this.EnterTableWrite();
+        try {
+            if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    // ---- 3. Turso 风格 WAL 帧流复制（Embedded Replica 增量同步）----
+
+    public long LastTxSeq() {
+        this.tlock.EnterRead();
+        try { return this.lastTxSeq; }
+        finally { this.tlock.ExitRead(); }
+    }
+
+    // 导出 seq > afterSeq 的已提交 WAL 原始帧流（[u32 plen][u32 crc32][payload]...）。
+    public byte[] ExportWalFramesSince(long afterSeq) {
+        this.tlock.EnterRead();
+        try {
+            if (!this.IsOpen() || this.walFile == null || !this.walFile.IsOpen()) {
+                return new byte[0];
+            }
+            long fsize = this.walValidSize;
+            if (fsize <= (long)WAL_HEADER_SIZE) { return new byte[0]; }
+            ByteBuffer outBuf = ByteBuffer.Alloc(4096);
+            ByteBuffer hbuf = ByteBuffer.Alloc(8);
+            ByteBuffer payload = ByteBuffer.Alloc(256);
+            long off = (long)WAL_HEADER_SIZE;
+            try {
+                while (off + 8L <= fsize) {
+                    if (this.walFile.ReadAt(off, hbuf, 8) != 8) { break; }
+                    hbuf.SeekRead(0);
+                    long plenL = hbuf.ReadU32();
+                    long crc = hbuf.ReadU32();
+                    if (plenL <= 0L || plenL > (long)WAL_MAX_FRAME || off + 8L + plenL > fsize) { break; }
+                    int plen = (int)plenL;
+                    int pr = this.walFile.ReadAt(off + 8L, payload, plen);
+                    if (pr != plen) { break; }
+                    long c2 = payload.Crc32(plen);
+                    if (c2 != crc) { break; }
+                    payload.SeekRead(0);
+                    if (!payload.CanRead(9)) { break; }
+                    long seq = payload.ReadU64();
+                    if (seq > afterSeq) {
+                        outBuf.WriteU32((long)plen);
+                        outBuf.WriteU32(crc);
+                        outBuf.WriteRaw(payload.Raw(), plen);
+                    }
+                    off = off + 8L + (long)plen;
+                }
+                int totalLen = outBuf.Length();
+                byte[] result = new byte[totalLen];
+                if (totalLen > 0) {
+                    NativeMemory.Copy((nint)result, outBuf.Raw(), totalLen);
+                }
+                return result;
+            } finally {
+                payload.Free();
+                hbuf.Free();
+                outBuf.Free();
+            }
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    // 在副本表上增量重放来自主库的 WAL 帧流（逐帧 CRC32 校验 + 幂等跳过已应用序号）。
+    public int ApplyWalFrames(byte[] stream) {
+        if (stream == null || stream.Length == 0) { return 0; }
+        this.EnterTableWrite();
+        try {
+            this.RequireWritable();
+            int applied = 0;
+            int pos = 0;
+            int total = stream.Length;
+            ByteBuffer payload = ByteBuffer.Alloc(256);
+            try {
+                while (pos + 8 <= total) {
+                    long plenL = ((long)stream[pos] & 255L)
+                               | (((long)stream[pos + 1] & 255L) << 8)
+                               | (((long)stream[pos + 2] & 255L) << 16)
+                               | (((long)stream[pos + 3] & 255L) << 24);
+                    long crcL = ((long)stream[pos + 4] & 255L)
+                              | (((long)stream[pos + 5] & 255L) << 8)
+                              | (((long)stream[pos + 6] & 255L) << 16)
+                              | (((long)stream[pos + 7] & 255L) << 24);
+                    if (plenL <= 0L || plenL > (long)WAL_MAX_FRAME || pos + 8 + (int)plenL > total) {
+                        throw new IOException("truncated WAL frame in replication stream");
+                    }
+                    int plen = (int)plenL;
+                    byte[] pbytes = new byte[plen];
+                    Buffer.BlockCopy(stream, pos + 8, pbytes, 0, plen);
+                    payload.Clear();
+                    payload.EnsureCapacity(plen);
+                    payload.WriteRaw(pbytes, plen);
+                    if (payload.Crc32(plen) != crcL) {
+                        throw new IOException("corrupt WAL frame CRC in replication stream");
+                    }
+                    payload.SeekRead(0);
+                    if (!payload.CanRead(9)) {
+                        throw new IOException("invalid WAL frame header in replication stream");
+                    }
+                    long seq = payload.ReadU64();
+                    int op = payload.ReadU8();
+                    if (seq <= this.lastTxSeq) {
+                        pos = pos + 8 + plen;
+                        continue;
+                    }
+                    // 持久化到副本自身 WAL 再重放到物理表与索引
+                    this.AppendWalFrameLocked(seq, op, payload);
+                    payload.SeekRead(9);
+                    if (op == OP_ADD || op == OP_UPDATE || op == OP_DELETE) {
+                        int id = (int)payload.ReadU32();
+                        this.ReplaySingleOpLocked(op, id, payload);
+                    } else if (op == OP_BATCH) {
+                        int count = (int)payload.ReadU32();
+                        for (int k = 0; k < count; k = k + 1) {
+                            int subOp = payload.ReadU8();
+                            int id = (int)payload.ReadU32();
+                            this.ReplaySingleOpLocked(subOp, id, payload);
+                        }
+                    }
+                    this.lastTxSeq = seq;
+                    applied = applied + 1;
+                    pos = pos + 8 + plen;
+                }
+            } finally {
+                payload.Free();
+            }
+            if (applied > 0) {
+                this.activeRows = this.totalRows - this.tombstones.Count;
+                this.WriteHeaderLocked();
+            }
+            return applied;
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    // 一键从主库增量拉取并应用自本副本 lastTxSeq 以来的全部新帧（Embedded Replica 同步原语）。
+    public int SyncFrom(RecordTable primary) {
+        if (primary == null) { return 0; }
+        long cursor = this.LastTxSeq();
+        byte[] frames = primary.ExportWalFramesSince(cursor);
+        return this.ApplyWalFrames(frames);
+    }
+}

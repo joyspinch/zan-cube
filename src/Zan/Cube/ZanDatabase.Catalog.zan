@@ -40,12 +40,15 @@ public partial class ZanDatabase {
             kvStat.Put("revision", JsonValue.NewNum(Convert.ToString(this.kv.GetRevision())));
             kvStat.PutInt("memtableCount", this.kv.memtable != null ? this.kv.memtable.Count : 0);
             if (this.kv.cache != null) {
-                kvStat.Put("cacheBytes", JsonValue.NewNum(Convert.ToString(this.kv.cache.bytes)));
+                long cBytes = this.kv.cache.TotalBytes();
+                long cHits = this.kv.cache.TotalHits();
+                long cMisses = this.kv.cache.TotalMisses();
+                kvStat.Put("cacheBytes", JsonValue.NewNum(Convert.ToString(cBytes)));
                 kvStat.Put("cacheCap", JsonValue.NewNum(Convert.ToString(this.kv.cache.cap)));
-                kvStat.Put("cacheHits", JsonValue.NewNum(Convert.ToString(this.kv.cache.hits)));
-                kvStat.Put("cacheMisses", JsonValue.NewNum(Convert.ToString(this.kv.cache.misses)));
-                long totalReq = this.kv.cache.hits + this.kv.cache.misses;
-                double hitRate = totalReq > 0L ? (double)this.kv.cache.hits / (double)totalReq : 0.0;
+                kvStat.Put("cacheHits", JsonValue.NewNum(Convert.ToString(cHits)));
+                kvStat.Put("cacheMisses", JsonValue.NewNum(Convert.ToString(cMisses)));
+                long totalReq = cHits + cMisses;
+                double hitRate = totalReq > 0L ? (double)cHits / (double)totalReq : 0.0;
                 kvStat.PutDouble("cacheHitRate", hitRate);
             }
             root.Put("kv", kvStat);
@@ -449,12 +452,20 @@ internal class BackupPersistence {
         this.SyncFile(target);
     }
 
+    private static bool IsSystemContainerBoundary(string dir, string parent) {
+        if (parent == null || parent.Length == 0 || parent == dir) { return true; }
+        // POSIX 多租户与系统级顶层挂载容器 (/Users, /home, /private) 位于用户可写子树之上，
+        // 在最小权限/0711 或沙箱隔离环境下仅具遍历(+x)权限而不可打开刷盘，且备份过程绝不会在其中增删顶级目录项。
+        if (parent == "/Users" || parent == "/home" || parent == "/private") { return true; }
+        return false;
+    }
+
     internal void SyncParents(string path, string boundary) {
         string current = Path.GetFullPath(path);
         while (current != null && current.Length > 0) {
             this.SyncDirectory(current, boundary);
             string parent = ZanStore.DirOf(current);
-            if (parent == current) { break; }
+            if (BackupPersistence.IsSystemContainerBoundary(current, parent)) { break; }
             current = parent;
         }
     }

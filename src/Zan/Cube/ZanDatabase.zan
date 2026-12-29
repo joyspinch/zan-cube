@@ -24,6 +24,7 @@ public partial class ZanDatabase : IDisposable {
         this.recordTables = new List<RecordTableEntry>();
         this.lastError = "";
         this.readOnly = false;
+        this.InitDbTxWalLocked();
     }
 
     // 以默认参数打开（不存在则创建）：分组提交档、
@@ -63,6 +64,9 @@ public partial class ZanDatabase : IDisposable {
         if (!d.kv.IsOpen()) { d.lastError = d.kv.GetError(); }
         d.rw = new AsyncRwLock();
         d.tlock = new RwLock();
+        if (!d.readOnly && d.IsOpen()) {
+            d.RecoverDbTxWalLocked();
+        }
         return d;
     }
 
@@ -563,6 +567,7 @@ public partial class ZanDatabase : IDisposable {
             this.recordTables[i].table.Close();
         }
         this.recordTables.Clear();
+        this.CloseDbTxWalLocked();
         if (this.kv != null) {
             this.kv.Close();
         }

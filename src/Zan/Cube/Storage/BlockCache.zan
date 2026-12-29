@@ -1,41 +1,38 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Interop;
 using System.Threading;
+
 namespace Zan.Cube;
 
-public class BlockCache {
+internal class BlockCacheShard {
     public Dictionary<long, CachePin> map;
     public Queue<long> order;
     public long bytes;
     public long cap;
     public long hits;
     public long misses;
-    public nint mtx;
-    private object gate;
-    private bool closed;
+    public object gate;
+    public bool closed;
 
-    public BlockCache(long capBytes) {
+    public BlockCacheShard(long capBytes) {
         this.map = new Dictionary<long, CachePin>();
         this.order = new Queue<long>();
-        this.bytes = 0;
-        this.cap = capBytes > 0L ? capBytes : 0L;
+        this.bytes = 0L;
+        this.cap = capBytes;
         this.hits = 0L;
         this.misses = 0L;
-        this.mtx = 0;
         this.gate = new object();
         this.closed = false;
     }
 
-    // 调整字节上限（立即生效，下次驱逐执行）。
     public void SetCap(long capBytes) {
         lock (this.gate) {
-            this.cap = capBytes > 0L ? capBytes : 0L;
+            this.cap = capBytes;
         }
     }
 
-    // 取块：命中时 pin +1 返回；未命中返回 null。
-    // 用完必须 Release。
     public CachePin Acquire(long key) {
         lock (this.gate) {
             if (this.closed) { return null; }
@@ -50,10 +47,7 @@ public class BlockCache {
         }
     }
 
-    // 放入新块并返回已 pin 的条目（接管 buf 所有权，
-    // 含将来驱逐时的 Free）。同键已存在时释放新缓冲、返回旧条目。
-    public CachePin Insert(long key, ByteBuffer buf) {
-        if (buf == null) { return null; }
+    public CachePin Insert(long key, ByteBuffer buf, int shardIdx) {
         lock (this.gate) {
             if (this.closed) {
                 buf.Free();
@@ -66,15 +60,11 @@ public class BlockCache {
                 return old;
             }
             CachePin pin = new CachePin(buf, buf.Length());
-            // Insert 契约 = 返回已 pin 的条目：新块必须 pins=1，
-            // 否则插入即驱逐（cap 触发的回收循环把 pins==0 的
-            // 「使用中」新块当闲置块 buf.Free()），调用方拿到的是
-            // 已释放缓冲——块缓存超过 cap 后点查静默失败。
             pin.pins = 1;
+            pin.shardIdx = shardIdx;
             this.map.Add(key, pin);
             this.order.Enqueue(key);
-            this.bytes = this.bytes + pin.size;
-            // 驱逐：从队头起扫一轮，无 pin 的回收，被借用的挪到队尾（O(1) 环形队列）。
+            this.bytes = this.bytes + (long)pin.size;
             int budget = this.order.Count();
             while (this.bytes > this.cap && budget > 0) {
                 budget = budget - 1;
@@ -84,7 +74,7 @@ public class BlockCache {
                 if (vp == null) { continue; }
                 if (vp.pins == 0) {
                     this.map.Remove(vk);
-                    this.bytes = this.bytes - vp.size;
+                    this.bytes = this.bytes - (long)vp.size;
                     if (vp.buf != null) { vp.buf.Free(); vp.buf = null; }
                 } else {
                     this.order.Enqueue(vk);
@@ -94,9 +84,7 @@ public class BlockCache {
         }
     }
 
-    // 归还借用的条目。
     public void Release(CachePin pin) {
-        if (pin == null) { return; }
         lock (this.gate) {
             if (pin.pins > 0) {
                 pin.pins = pin.pins - 1;
@@ -108,22 +96,214 @@ public class BlockCache {
         }
     }
 
-    // 释放全部未借用缓冲并标记关闭（仍被借用的条目将在其最后一次 Release 时延迟释放，避免 UAF）。
+    public bool TryCopySlice(long key, int offset, nint dst, int len) {
+        lock (this.gate) {
+            if (this.closed) { return false; }
+            CachePin pin = null;
+            if (this.map.TryGetValue(key, out pin)) {
+                if (offset >= 0 && offset + len <= pin.size && pin.buf != null) {
+                    NativeMemory.Copy(dst, pin.buf.Raw() + (nint)offset, len);
+                    this.hits = this.hits + 1L;
+                    return true;
+                }
+            }
+            this.misses = this.misses + 1L;
+            return false;
+        }
+    }
+
+    public bool TryReadRowInt32(long key, int rowOff, int colOff, int rowBytes, out int val) {
+        val = 0;
+        lock (this.gate) {
+            if (this.closed) { return false; }
+            CachePin pin = null;
+            if (this.map.TryGetValue(key, out pin) && pin.buf != null && rowOff + rowBytes <= pin.size) {
+                Span<byte> sp = new Span<byte>(pin.buf.Raw() + (nint)rowOff, rowBytes);
+                this.hits = this.hits + 1L;
+                if (sp[0] == 0) { return false; }
+                val = ((int)sp[colOff] & 255)
+                    | (((int)sp[colOff + 1] & 255) << 8)
+                    | (((int)sp[colOff + 2] & 255) << 16)
+                    | (((int)sp[colOff + 3] & 255) << 24);
+                return true;
+            }
+            this.misses = this.misses + 1L;
+            return false;
+        }
+    }
+
+    public bool TryReadRowInt64(long key, int rowOff, int colOff, int rowBytes, out long val) {
+        val = 0L;
+        lock (this.gate) {
+            if (this.closed) { return false; }
+            CachePin pin = null;
+            if (this.map.TryGetValue(key, out pin) && pin.buf != null && rowOff + rowBytes <= pin.size) {
+                Span<byte> sp = new Span<byte>(pin.buf.Raw() + (nint)rowOff, rowBytes);
+                this.hits = this.hits + 1L;
+                if (sp[0] == 0) { return false; }
+                val = ((long)sp[colOff] & 255L)
+                    | (((long)sp[colOff + 1] & 255L) << 8)
+                    | (((long)sp[colOff + 2] & 255L) << 16)
+                    | (((long)sp[colOff + 3] & 255L) << 24)
+                    | (((long)sp[colOff + 4] & 255L) << 32)
+                    | (((long)sp[colOff + 5] & 255L) << 40)
+                    | (((long)sp[colOff + 6] & 255L) << 48)
+                    | (((long)sp[colOff + 7] & 255L) << 56);
+                return true;
+            }
+            this.misses = this.misses + 1L;
+            return false;
+        }
+    }
+
+    public void Invalidate(long key) {
+        lock (this.gate) {
+            if (this.closed) { return; }
+            CachePin vp = null;
+            if (this.map.TryGetValue(key, out vp)) {
+                this.map.Remove(key);
+                this.bytes = this.bytes - (long)vp.size;
+                if (vp.pins == 0 && vp.buf != null) {
+                    vp.buf.Free();
+                    vp.buf = null;
+                }
+            }
+        }
+    }
+
     public void Close() {
         lock (this.gate) {
             if (this.closed) { return; }
             this.closed = true;
-            List<CachePin> vals = this.map.Values;
-            for (int i = 0; i < vals.Count; i = i + 1) {
-                CachePin pin = vals[i];
-                if (pin != null && pin.pins == 0 && pin.buf != null) {
+            foreach (long k in this.map) {
+                CachePin pin = null;
+                if (this.map.TryGetValue(k, out pin) && pin != null && pin.pins == 0 && pin.buf != null) {
                     pin.buf.Free();
                     pin.buf = null;
                 }
             }
             this.map.Clear();
             this.order.Clear();
-            this.bytes = 0;
+            this.bytes = 0L;
         }
+    }
+}
+
+// 64 分片无全局锁块缓存：消除多核读热点的单锁争用与 Cache Line 乒乓，
+// 保持 pin 计数契约与关闭延迟释放（零 UAF / 零泄漏）。
+[ThreadSafe]
+public class BlockCache {
+    public static const int SHARD_COUNT = 64;
+    private static const long SHARD_MASK = 63L;
+
+    private BlockCacheShard[] shards;
+    public long cap;
+    public long bytes;
+    public long hits;
+    public long misses;
+    public nint mtx;
+
+    public BlockCache(long capBytes) {
+        this.cap = capBytes > 0L ? capBytes : 0L;
+        this.bytes = 0L;
+        this.hits = 0L;
+        this.misses = 0L;
+        this.mtx = 0;
+        long shardCap = BlockCache.ComputeShardCap(this.cap);
+        this.shards = new BlockCacheShard[SHARD_COUNT];
+        for (int i = 0; i < SHARD_COUNT; i = i + 1) {
+            this.shards[i] = new BlockCacheShard(shardCap);
+        }
+    }
+
+    private static long ComputeShardCap(long totalCap) {
+        if (totalCap <= 0L) { return 0L; }
+        long per = totalCap / (long)SHARD_COUNT;
+        return per > 0L ? per : 1L;
+    }
+
+    private static int ShardIndex(long key) {
+        // 混合高低位避免顺序页号或高 32 位段号聚集在少数分片。
+        long h = key ^ (key >> 16) ^ (key >> 32);
+        return (int)(h & SHARD_MASK);
+    }
+
+    // 调整字节上限（立即分发到各分片，下次驱逐生效）。
+    public void SetCap(long capBytes) {
+        long c = capBytes > 0L ? capBytes : 0L;
+        this.cap = c;
+        long shardCap = BlockCache.ComputeShardCap(c);
+        for (int i = 0; i < SHARD_COUNT; i = i + 1) {
+            this.shards[i].SetCap(shardCap);
+        }
+    }
+
+    // 取块：仅锁目标分片；命中时 pin +1 返回，未命中返回 null。用完必须 Release。
+    public CachePin Acquire(long key) {
+        return this.shards[BlockCache.ShardIndex(key)].Acquire(key);
+    }
+
+    // 放入新块并返回已 pin 的条目（接管 buf 所有权，含驱逐时的 Free）。
+    public CachePin Insert(long key, ByteBuffer buf) {
+        if (buf == null) { return null; }
+        int idx = BlockCache.ShardIndex(key);
+        return this.shards[idx].Insert(key, buf, idx);
+    }
+
+    // 归还借用的条目（直达原分片，零全局锁）。
+    public void Release(CachePin pin) {
+        if (pin == null) { return; }
+        int idx = pin.shardIdx;
+        if (idx >= 0 && idx < SHARD_COUNT) {
+            this.shards[idx].Release(pin);
+        }
+    }
+
+    // 单锁零分配切片拷贝（免二次加锁与 pin 计数更新，专供 RecordTable 热读路径）。
+    public bool TryCopySlice(long key, int offset, nint dst, int len) {
+        return this.shards[BlockCache.ShardIndex(key)].TryCopySlice(key, offset, dst, len);
+    }
+
+    public bool TryReadRowInt32(long key, int rowOff, int colOff, int rowBytes, out int val) {
+        return this.shards[BlockCache.ShardIndex(key)].TryReadRowInt32(key, rowOff, colOff, rowBytes, out val);
+    }
+
+    public bool TryReadRowInt64(long key, int rowOff, int colOff, int rowBytes, out long val) {
+        return this.shards[BlockCache.ShardIndex(key)].TryReadRowInt64(key, rowOff, colOff, rowBytes, out val);
+    }
+
+    // 使单块失效（供原地写穿/失效使用）。
+    public void Invalidate(long key) {
+        this.shards[BlockCache.ShardIndex(key)].Invalidate(key);
+    }
+
+    // 聚合全部 64 分片的统计值（诊断/巡检路径调用，热路径零跨核原子争用）。
+    public long TotalHits() {
+        long sum = 0L;
+        for (int i = 0; i < SHARD_COUNT; i = i + 1) { sum = sum + this.shards[i].hits; }
+        this.hits = sum;
+        return sum;
+    }
+
+    public long TotalMisses() {
+        long sum = 0L;
+        for (int i = 0; i < SHARD_COUNT; i = i + 1) { sum = sum + this.shards[i].misses; }
+        this.misses = sum;
+        return sum;
+    }
+
+    public long TotalBytes() {
+        long sum = 0L;
+        for (int i = 0; i < SHARD_COUNT; i = i + 1) { sum = sum + this.shards[i].bytes; }
+        this.bytes = sum;
+        return sum;
+    }
+
+    // 释放全部未借用缓冲并标记关闭（仍被借用的条目将在其最后一次 Release 时延迟释放，避免 UAF）。
+    public void Close() {
+        for (int i = 0; i < SHARD_COUNT; i = i + 1) {
+            this.shards[i].Close();
+        }
+        this.bytes = 0L;
     }
 }

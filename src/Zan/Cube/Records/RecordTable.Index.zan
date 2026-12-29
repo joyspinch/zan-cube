@@ -9,7 +9,7 @@ public partial class RecordTable {
     // 为列构建二级索引（复用 BuildSingleIndexDataLocked 分块扫描，避免代码重复）
     public void EnsureIndex(string colName) {
         if (colName == null || colName.Length == 0) { return; }
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             if (!this.IsOpen() || this.schema == null) { return; }
             RecordColumn col = this.schema.FindColumn(colName);
@@ -24,14 +24,17 @@ public partial class RecordTable {
             }
             this.indexes[colName] = idx;
             this.indexKeyTrees[colName] = SortedKeyTree.FromSorted(sortedKeys);
+            this.BuildNativeIntIndexLocked(col);
             this.SaveIndexesLocked();
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
     public void IndexRowLocked(RecordRow r) {
-        if (this.indexes.Count == 0 || r == null) { return; }
+        if (r == null) { return; }
+        this.PagedIndexRowLocked(r);
+        if (this.indexes.Count == 0) { return; }
         int colCount = this.schema.columns.Count;
         for (int i = 0; i < colCount; i = i + 1) {
             RecordColumn col = this.schema.columns[i];
@@ -113,10 +116,13 @@ public partial class RecordTable {
                 }
             }
         }
+        this.NativeIndexRowLocked(r);
     }
 
     public void UnindexRowLocked(RecordRow r) {
-        if (this.indexes.Count == 0 || r == null) { return; }
+        if (r == null) { return; }
+        this.PagedUnindexRowLocked(r);
+        if (this.indexes.Count == 0) { return; }
         int colCount = this.schema.columns.Count;
         for (int i = 0; i < colCount; i = i + 1) {
             RecordColumn col = this.schema.columns[i];
@@ -192,6 +198,7 @@ public partial class RecordTable {
                 }
             }
         }
+        this.NativeUnindexRowLocked(r);
     }
 
     public static string FormatIntKey(int v) {
@@ -797,6 +804,13 @@ public partial class RecordTable {
             this.indexKeyTrees = newTrees;
             this.uniqueIndexes = newUnique;
             this.compositeIndexes = newComposite;
+            if (this.nativeIntIndexes != null) { this.nativeIntIndexes.Clear(); }
+            if (this.schema != null) {
+                foreach (string ik in this.indexes) {
+                    RecordColumn rc = this.schema.FindColumn(ik);
+                    if (rc != null) { this.BuildNativeIntIndexLocked(rc); }
+                }
+            }
             return true;
         } finally {
             if (pf != null) { pf.Close(); }
@@ -940,13 +954,7 @@ public partial class RecordTable {
                 int id = descending ? total - consumed - batch + 1 : consumed + 1;
                 int wantBytes = batch * rbytes;
                 long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
-                int got = 0;
-                Mutex.Lock(this.ioMtx);
-                try {
-                    got = this.file.ReadRaw(off, chunkPtr, wantBytes);
-                } finally {
-                    Mutex.Unlock(this.ioMtx);
-                }
+                int got = this.file.ReadRaw(off, chunkPtr, wantBytes);
                 int gotRows = got / rbytes;
                 if (gotRows <= 0) { break; }
 
@@ -996,7 +1004,7 @@ public partial class RecordTable {
 
     // 物理整理（Vacuum）：回收墓碑空洞与 .zblob 垃圾空间，并重建并持久化二级索引
     public void Vacuum() {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             if (!this.IsOpen()) { return; }
             if (this.inTx) { throw new InvalidOperationException("cannot vacuum RecordTable during transaction"); }
@@ -1115,7 +1123,10 @@ public partial class RecordTable {
                 this.totalRows = newTotalRows;
                 this.activeRows = newActiveRows;
                 this.tombstones.Clear();
+                this.ResetRowCacheLocked();
+                if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
                 this.LoadIndexesLocked();
+                this.RebuildPagedIndexesLocked();
             } catch (Exception ex) {
                 if (this.file != null && this.file.IsOpen()) { this.file.Close(); }
                 if (this.blobFile != null && this.blobFile.IsOpen()) { this.blobFile.Close(); }
@@ -1143,7 +1154,7 @@ public partial class RecordTable {
             if (File.Exists(bakBlob)) { File.Delete(bakBlob); }
             if (File.Exists(bakIdx)) { File.Delete(bakIdx); }
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
@@ -1164,26 +1175,27 @@ public partial class RecordTable {
             Mutex.Unlock(this.ioMtx);
         }
         this.SaveIndexesLocked();
+        this.FlushPagedIndexesLocked();
         this.ResetWalLocked();
     }
 
     public void Flush() {
         if (this.readOnly) { throw new InvalidOperationException("RecordTable " + this.name + " is opened read-only"); }
         if (this.ioMtx == 0) { return; }
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             this.CheckpointLocked();
         } catch (IOException ex) {
             if (this.lastError == "") { this.lastError = "checkpoint failed: " + ex.Message; }
             throw;
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
     public void Close() {
         if (this.ioMtx == 0) { return; }
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             // Failed/active-transaction handles release resources without publishing staged state.
             if (!this.readOnly && this.lastError == "" && !this.inTx && this.schema != null && this.file != null) {
@@ -1193,15 +1205,19 @@ public partial class RecordTable {
             // Close is also used by facade cleanup: retain the failure without stopping other releases.
             if (this.lastError == "") { this.lastError = "close checkpoint failed: " + ex.Message; }
         } finally {
+            this.CloseRowCacheLocked();
+            this.ClosePagedIndexesLocked();
+            if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
             if (this.file != null) { this.file.Close(); }
             if (this.blobFile != null) { this.blobFile.Close(); }
             if (this.walFile != null) { this.walFile.Close(); }
             this.txOps.Clear();
             this.inTx = false;
             this.beforePersistenceIo = null;
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
             Mutex.Destroy(this.ioMtx);
             this.ioMtx = 0;
+            this.CloseReadStripes();
             this.tlock.Close();
         }
     }

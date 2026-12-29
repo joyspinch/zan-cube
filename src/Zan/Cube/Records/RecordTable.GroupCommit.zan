@@ -1,0 +1,178 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+
+namespace Zan.Cube;
+
+internal class GroupWriteTicket {
+    public RecordRow row;
+    public int assignedId;
+    public bool done;
+    public string error;
+
+    public GroupWriteTicket(RecordRow row) {
+        this.row = row;
+        this.assignedId = 0;
+        this.done = false;
+        this.error = "";
+    }
+}
+
+// RecordTable 持久化档位与多线程领导者组提交（Group Commit）：
+// 1. DUR_SYNC(默认)/DUR_GROUP/DUR_NONE 三档持久化，并精确跟踪 blobDirty 避免无变长列写入时的多余 fsync；
+// 2. AddGroupCommit 允许多个写线程并发提交，由领导者一次性合并为单 WAL 帧 + 单次 fsync 后批量唤醒，
+//    在严格 ACID 持久性下将并发写 TPS 提升一个数量级。
+public partial class RecordTable {
+    public static const int DUR_SYNC = 0;
+    public static const int DUR_GROUP = 1;
+    public static const int DUR_NONE = 2;
+    public static const long GROUP_SYNC_BYTES = 524288L; // 512 KiB
+
+    public int durability;
+    public int walSyncEvery;
+    internal int walCommitsSinceSync;
+    internal long walBytesSinceSync;
+    internal bool blobDirty;
+
+    private object groupLock;
+    private List<GroupWriteTicket> groupQueue;
+    private bool groupLeaderActive;
+
+    internal void InitGroupCommitLocked() {
+        this.durability = RecordTable.DUR_SYNC;
+        this.walSyncEvery = 64;
+        this.walCommitsSinceSync = 0;
+        this.walBytesSinceSync = 0L;
+        this.blobDirty = false;
+        this.groupLock = new object();
+        this.groupQueue = new List<GroupWriteTicket>();
+        this.groupLeaderActive = false;
+    }
+
+    public void SetDurability(int mode, int syncEvery = 64) {
+        this.EnterTableWrite();
+        try {
+            if (mode == DUR_SYNC || mode == DUR_GROUP || mode == DUR_NONE) {
+                this.durability = mode;
+            }
+            if (syncEvery >= 1) {
+                this.walSyncEvery = syncEvery;
+            }
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    // 决定本次 WAL 追加是否立即 fsync（DUR_SYNC 每次同步；DUR_GROUP 按窗口合并；DUR_NONE 仅在 Flush/Close 同步）。
+    internal bool ShouldSyncWalNowLocked(int frameBytes) {
+        if (this.durability == RecordTable.DUR_SYNC) {
+            this.walCommitsSinceSync = 0;
+            this.walBytesSinceSync = 0L;
+            return true;
+        }
+        if (this.durability == RecordTable.DUR_GROUP) {
+            this.walCommitsSinceSync = this.walCommitsSinceSync + 1;
+            this.walBytesSinceSync = this.walBytesSinceSync + (long)frameBytes;
+            if (this.walCommitsSinceSync >= this.walSyncEvery || this.walBytesSinceSync >= RecordTable.GROUP_SYNC_BYTES) {
+                this.walCommitsSinceSync = 0;
+                this.walBytesSinceSync = 0L;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // 多线程并发组提交插入：多个并发写线程入队后由单一领导者合并为一次 AddBulk（单 WAL 帧 + 单 fsync）。
+    public int AddGroupCommit(RecordRow row) {
+        if (row == null) { throw new ArgumentException("row cannot be null"); }
+        GroupWriteTicket ticket = new GroupWriteTicket(row);
+        bool becomeLeader = false;
+        lock (this.groupLock) {
+            this.groupQueue.Add(ticket);
+            if (!this.groupLeaderActive) {
+                this.groupLeaderActive = true;
+                becomeLeader = true;
+            }
+        }
+
+        if (!becomeLeader) {
+            int spins = 0;
+            while (true) {
+                bool finished = false;
+                lock (this.groupLock) { finished = ticket.done; }
+                if (finished) { break; }
+                spins = spins + 1;
+                if (spins < 64) { Thread.Sleep(0); }
+                else { Thread.Sleep(1); }
+            }
+            if (ticket.error != "") { throw new IOException(ticket.error); }
+            return ticket.assignedId;
+        }
+
+        // 领导者循环排空队列，直到本批次及并发到达的后续批次全部落盘。
+        try {
+            while (true) {
+                List<GroupWriteTicket> batchTickets = null;
+                lock (this.groupLock) {
+                    if (this.groupQueue.Count == 0) {
+                        this.groupLeaderActive = false;
+                        break;
+                    }
+                    int take = this.groupQueue.Count;
+                    if (take > 512) { take = 512; }
+                    batchTickets = new List<GroupWriteTicket>(take);
+                    for (int i = 0; i < take; i = i + 1) {
+                        batchTickets.Add(this.groupQueue[i]);
+                    }
+                    if (take == this.groupQueue.Count) {
+                        this.groupQueue.Clear();
+                    } else {
+                        List<GroupWriteTicket> rest = new List<GroupWriteTicket>(this.groupQueue.Count - take);
+                        for (int i = take; i < this.groupQueue.Count; i = i + 1) {
+                            rest.Add(this.groupQueue[i]);
+                        }
+                        this.groupQueue = rest;
+                    }
+                }
+
+                List<RecordRow> rows = new List<RecordRow>(batchTickets.Count);
+                for (int i = 0; i < batchTickets.Count; i = i + 1) {
+                    rows.Add(batchTickets[i].row);
+                }
+                int firstId = 0;
+                string batchErr = "";
+                try {
+                    this.AddBulk(rows, out firstId);
+                } catch (Exception ex) {
+                    batchErr = ex.Message != null && ex.Message.Length > 0 ? ex.Message : "group commit failed";
+                }
+                lock (this.groupLock) {
+                    for (int i = 0; i < batchTickets.Count; i = i + 1) {
+                        GroupWriteTicket gt = batchTickets[i];
+                        if (batchErr == "") {
+                            gt.assignedId = firstId + i;
+                        } else {
+                            gt.error = batchErr;
+                        }
+                        gt.done = true;
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            lock (this.groupLock) {
+                this.groupLeaderActive = false;
+                for (int i = 0; i < this.groupQueue.Count; i = i + 1) {
+                    this.groupQueue[i].error = ex.Message;
+                    this.groupQueue[i].done = true;
+                }
+                this.groupQueue.Clear();
+            }
+            throw;
+        }
+
+        if (ticket.error != "") { throw new IOException(ticket.error); }
+        return ticket.assignedId;
+    }
+}

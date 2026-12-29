@@ -1,0 +1,439 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using Zan.Cube;
+
+public class Program {
+    static void Assert(bool cond, string msg) {
+        if (!cond) {
+            throw new InvalidOperationException("ASSERT FAILED: " + msg);
+        }
+    }
+
+    static void CleanPrefix(string prefix) {
+        string[] exts = new string[4];
+        exts[0] = ".ztab";
+        exts[1] = ".zblob";
+        exts[2] = ".zidx";
+        exts[3] = ".zwal";
+        for (int i = 0; i < 4; i = i + 1) {
+            string p = prefix + exts[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+    }
+
+    static void TestBlockCacheShards() {
+        BlockCache cache = new BlockCache(4L * 1024L * 1024L);
+        for (long k = 0L; k < 256L; k = k + 1L) {
+            ByteBuffer b = ByteBuffer.Alloc(64);
+            b.WriteU64(k * 13L + 7L);
+            for (int j = 0; j < 7; j = j + 1) { b.WriteU64(k); }
+            CachePin p = cache.Insert(k, b);
+            Assert(p != null, "cache insert");
+            cache.Release(p);
+        }
+
+        AtomicInt done = new AtomicInt(0);
+        AtomicInt bad = new AtomicInt(0);
+        try {
+            for (int t = 0; t < 8; t = t + 1) {
+                int tid = t;
+                Thread.Start(delegate() {
+                    byte[] slice = new byte[8];
+                    for (int i = 0; i < 4000; i = i + 1) {
+                        long key = (long)((i * 31 + tid * 17) & 255);
+                        if (!cache.TryCopySlice(key, 0, (nint)slice, 8)) {
+                            bad.Add(1);
+                        } else {
+                            long got = ((long)slice[0] & 255L)
+                                     | (((long)slice[1] & 255L) << 8)
+                                     | (((long)slice[2] & 255L) << 16)
+                                     | (((long)slice[3] & 255L) << 24)
+                                     | (((long)slice[4] & 255L) << 32)
+                                     | (((long)slice[5] & 255L) << 40)
+                                     | (((long)slice[6] & 255L) << 48)
+                                     | (((long)slice[7] & 255L) << 56);
+                            if (got != key * 13L + 7L) { bad.Add(1); }
+                        }
+                    }
+                    done.Add(1);
+                });
+            }
+            while (done.Load() < 8) { Thread.Sleep(1); }
+            Assert(bad.Load() == 0, "8T BlockCache TryCopySlice integrity");
+            Assert(cache.TotalHits() == 32000L, "BlockCache TotalHits == 32000");
+            cache.Invalidate(42L);
+            byte[] check = new byte[8];
+            Assert(!cache.TryCopySlice(42L, 0, (nint)check, 8), "BlockCache Invalidate works");
+        } finally {
+            done.Dispose();
+            bad.Dispose();
+            cache.Close();
+        }
+        Console.WriteLine("PASS_BLOCKCACHE_64SHARD");
+    }
+
+    static void TestPageCacheAndZeroAlloc() {
+        Directory.CreateDirectory("/tmp/cube_v2_test");
+        string basePath = "/tmp/cube_v2_test/pc";
+        CleanPrefix(basePath + ".items");
+        RecordSchema schema = new RecordSchema();
+        schema.AddInt64("uid");
+        schema.AddInt32("score");
+        schema.AddFloat64("ratio");
+        schema.AddFixedStr("tag", 16);
+
+        RecordColumn cUid = schema.FindColumn("uid");
+        RecordColumn cScore = schema.FindColumn("score");
+        RecordColumn cRatio = schema.FindColumn("ratio");
+        if (cUid == null || cScore == null || cRatio == null) {
+            throw new InvalidOperationException("columns missing");
+        }
+        int uidOff = cUid.offset;
+        int scoreOff = cScore.offset;
+        int ratioOff = cRatio.offset;
+
+        RecordTable rt = RecordTable.Open(basePath, "items", schema);
+        try {
+            List<RecordRow> batch = new List<RecordRow>(1000);
+            long expectedUidSum = 0L;
+            for (int i = 1; i <= 1000; i = i + 1) {
+                RecordRow r = rt.NewRow();
+                long uid = (long)i * 100L;
+                r.SetInt64("uid", uid);
+                r.SetInt32("score", i * 3);
+                r.SetFloat64("ratio", (double)i * 0.5);
+                r.SetStr("tag", "T" + Convert.ToString(i));
+                batch.Add(r);
+                expectedUidSum = expectedUidSum + uid;
+            }
+            rt.AddBulk(batch);
+
+            // 8 线程并发零分配标量读 + ReadRowInto
+            AtomicInt done = new AtomicInt(0);
+            AtomicInt bad = new AtomicInt(0);
+            try {
+                for (int t = 0; t < 8; t = t + 1) {
+                    int tid = t;
+                    Thread.Start(delegate() {
+                        byte[] rowBuf = new byte[rt.Schema().rowBytes];
+                        for (int i = 0; i < 2000; i = i + 1) {
+                            int id = ((i * 7 + tid * 13) % 1000) + 1;
+                            long u = 0L;
+                            int sc = 0;
+                            double ra = 0.0;
+                            if (!rt.TryReadInt64(id, uidOff, out u) || u != (long)id * 100L) { bad.Add(1); }
+                            if (!rt.TryReadInt32(id, scoreOff, out sc) || sc != id * 3) { bad.Add(1); }
+                            if (!rt.TryReadFloat64(id, ratioOff, out ra) || ra != (double)id * 0.5) { bad.Add(1); }
+                            if (!rt.ReadRowInto(id, rowBuf) || rowBuf[0] != 1) { bad.Add(1); }
+                        }
+                        done.Add(1);
+                    });
+                }
+                while (done.Load() < 8) { Thread.Sleep(1); }
+                Assert(bad.Load() == 0, "8T zero-alloc read integrity");
+                Assert(rt.RowCacheHits() > 10000L, "RowCache hits > 10000");
+            } finally {
+                done.Dispose();
+                bad.Dispose();
+            }
+
+            // ScanZeroAlloc 校验
+            long scanSum = 0L;
+            int scanCnt = 0;
+            RecordColumn uidCol = schema.FindColumn("uid");
+            rt.ScanZeroAlloc((int id, RecordRow row) => {
+                scanSum = scanSum + row.GetInt64Fast(uidCol);
+                scanCnt = scanCnt + 1;
+                return true;
+            });
+            Assert(scanCnt == 1000 && scanSum == expectedUidSum, "ScanZeroAlloc matches");
+
+            // 更新与删除的页缓存失效一致性
+            RecordRow upd = rt.NewRow();
+            upd.SetInt64("uid", 777777L);
+            upd.SetInt32("score", 999);
+            upd.SetFloat64("ratio", 9.5);
+            upd.SetStr("tag", "UPD");
+            Assert(rt.Update(500, upd), "update row 500");
+            long u500 = 0L;
+            Assert(rt.TryReadInt64(500, uidOff, out u500) && u500 == 777777L, "cache invalidated after update");
+
+            Assert(rt.Delete(501), "delete row 501");
+            long u501 = 0L;
+            Assert(!rt.TryReadInt64(501, uidOff, out u501), "cache invalidated after delete");
+        } finally {
+            rt.Close();
+            CleanPrefix(basePath + ".items");
+        }
+        Console.WriteLine("PASS_PAGECACHE_ZEROALLOC");
+    }
+
+    static void TestGroupCommitAndDurability() {
+        Directory.CreateDirectory("/tmp/cube_v2_test");
+        string basePath = "/tmp/cube_v2_test/gc";
+        CleanPrefix(basePath + ".gc");
+        RecordSchema schema = new RecordSchema();
+        schema.AddInt32("worker");
+        schema.AddInt32("seq");
+
+        RecordTable rt = RecordTable.Open(basePath, "gc", schema);
+        AtomicInt done = new AtomicInt(0);
+        AtomicInt inserted = new AtomicInt(0);
+        try {
+            for (int t = 0; t < 8; t = t + 1) {
+                int tid = t;
+                Thread.Start(delegate() {
+                    for (int i = 0; i < 25; i = i + 1) {
+                        RecordRow r = rt.NewRow();
+                        r.SetInt32("worker", tid);
+                        r.SetInt32("seq", i);
+                        int id = rt.AddGroupCommit(r);
+                        if (id > 0) { inserted.Add(1); }
+                    }
+                    done.Add(1);
+                });
+            }
+            while (done.Load() < 8) { Thread.Sleep(1); }
+            Assert(inserted.Load() == 200, "200 group-committed rows");
+            Assert(rt.Count() == 200, "table count == 200");
+
+            // DUR_GROUP & DUR_NONE
+            rt.SetDurability(RecordTable.DUR_GROUP, 8);
+            for (int i = 0; i < 12; i = i + 1) {
+                RecordRow r = rt.NewRow();
+                r.SetInt32("worker", 99);
+                r.SetInt32("seq", i);
+                rt.Add(r);
+            }
+            rt.SetDurability(RecordTable.DUR_NONE, 1);
+            for (int i = 0; i < 5; i = i + 1) {
+                RecordRow r = rt.NewRow();
+                r.SetInt32("worker", 100);
+                r.SetInt32("seq", i);
+                rt.Add(r);
+            }
+            rt.Flush();
+        } finally {
+            done.Dispose();
+            inserted.Dispose();
+            rt.Close();
+        }
+
+        // 重开验证持久化完整性
+        RecordTable rt2 = RecordTable.Open(basePath, "gc");
+        try {
+            Assert(rt2.Count() == 217, "reopen count == 217");
+            RecordRow last = rt2.Get(217);
+            Assert(last != null && last.GetInt32("worker") == 100 && last.GetInt32("seq") == 4, "reopen tail row intact");
+        } finally {
+            rt2.Close();
+            CleanPrefix(basePath + ".gc");
+        }
+        Console.WriteLine("PASS_GROUP_COMMIT_DURABILITY");
+    }
+
+    static void TestMvccSnapshotAndConflict() {
+        Directory.CreateDirectory("/tmp/cube_v2_test");
+        string basePath = "/tmp/cube_v2_test/mvcc";
+        CleanPrefix(basePath + ".acct");
+        RecordSchema schema = new RecordSchema();
+        schema.AddInt32("bal");
+
+        RecordTable rt = RecordTable.Open(basePath, "acct", schema);
+        try {
+            for (int i = 1; i <= 5; i = i + 1) {
+                RecordRow r = rt.NewRow();
+                r.SetInt32("bal", i * 100);
+                rt.Add(r);
+            }
+
+            // 快照读隔离 + 两个无冲突并发写事务同时提交
+            CubeMvccTx snap0 = rt.BeginSnapshot();
+            CubeMvccTx txA = rt.BeginConcurrent();
+            CubeMvccTx txB = rt.BeginConcurrent();
+
+            RecordRow u1 = rt.NewRow(); u1.SetInt32("bal", 9001);
+            txA.Update(1, u1);
+            RecordRow u2 = rt.NewRow(); u2.SetInt32("bal", 9002);
+            txB.Update(2, u2);
+            RecordRow ins = rt.NewRow(); ins.SetInt32("bal", 600);
+            txB.Insert(ins);
+
+            Assert(txA.Commit(), "txA disjoint commit");
+            Assert(txB.Commit(), "txB disjoint commit");
+
+            // snap0 仍然看到旧快照，且看不到新插入的 row 6
+            RecordRow s1 = snap0.Get(1);
+            RecordRow s2 = snap0.Get(2);
+            RecordRow s6 = snap0.Get(6);
+            Assert(s1 != null && s1.GetInt32("bal") == 100, "snap0 sees old row 1");
+            Assert(s2 != null && s2.GetInt32("bal") == 200, "snap0 sees old row 2");
+            Assert(s6 == null, "snap0 does not see future insert");
+            Assert(snap0.Commit(), "snap0 commit");
+
+            // 最新态验证
+            Assert(rt.Get(1).GetInt32("bal") == 9001, "latest row 1 == 9001");
+            Assert(rt.Get(2).GetInt32("bal") == 9002, "latest row 2 == 9002");
+            Assert(rt.Get(6).GetInt32("bal") == 600, "latest row 6 == 600");
+
+            // 同行写写冲突精确拒绝
+            CubeMvccTx txC = rt.BeginConcurrent();
+            CubeMvccTx txD = rt.BeginConcurrent();
+            RecordRow uc = rt.NewRow(); uc.SetInt32("bal", 7777);
+            RecordRow ud = rt.NewRow(); ud.SetInt32("bal", 8888);
+            txC.Update(1, uc);
+            txD.Update(1, ud);
+            Assert(txC.Commit(), "txC wins row 1");
+            Assert(!txD.Commit() && txD.hasConflict, "txD rejected with conflict");
+            Assert(rt.Get(1).GetInt32("bal") == 7777, "row 1 remains txC value");
+
+            rt.CompactMvccVersions();
+        } finally {
+            rt.Close();
+            CleanPrefix(basePath + ".acct");
+        }
+        Console.WriteLine("PASS_MVCC_CONCURRENT");
+    }
+
+    static void TestNativeInt64Index() {
+        Directory.CreateDirectory("/tmp/cube_v2_test");
+        string basePath = "/tmp/cube_v2_test/nidx";
+        CleanPrefix(basePath + ".idx");
+        RecordSchema schema = new RecordSchema();
+        schema.AddInt64("ts");
+        schema.AddInt32("score");
+
+        RecordTable rt = RecordTable.Open(basePath, "idx", schema);
+        try {
+            rt.EnsureIndex("ts");
+            rt.EnsureIndex("score");
+            for (int i = 1; i <= 200; i = i + 1) {
+                RecordRow r = rt.NewRow();
+                r.SetInt64("ts", (long)(i % 40) * 1000L - 15000L);
+                r.SetInt32("score", (i * 17) % 100);
+                rt.Add(r);
+            }
+            // 更新与删除测试
+            RecordRow u = rt.NewRow();
+            u.SetInt64("ts", 999999L);
+            u.SetInt32("score", 555);
+            rt.Update(10, u);
+            rt.Delete(20);
+
+            // 差分校验：原生 Int64 索引 vs 字符串编码索引
+            List<int> nEq = rt.FindIdsByInt64("ts", 5000L);
+            List<int> sEq = rt.FindIdsByIndex("ts", "5000");
+            Assert(nEq.Count == sEq.Count && nEq.Count > 0, "native eq count matches string index");
+            for (int i = 0; i < nEq.Count; i = i + 1) {
+                Assert(nEq[i] == sEq[i], "native eq id matches");
+            }
+
+            List<int> nRng = rt.FindIdsByInt64Range("ts", -5000L, 5000L);
+            List<int> sRng = rt.FindIdsByRange("ts", "-5000", "5000");
+            Assert(nRng.Count == sRng.Count && nRng.Count > 0, "native range count matches");
+
+            List<int> uEq = rt.FindIdsByInt64("ts", 999999L);
+            Assert(uEq.Count == 1 && uEq[0] == 10, "native index tracks update");
+
+            List<int> scEq = rt.FindIdsByInt64("score", 555L);
+            Assert(scEq.Count == 1 && scEq[0] == 10, "native int32 index tracks update");
+            rt.Flush();
+        } finally {
+            rt.Close();
+        }
+
+        // 重开后 .zidx 自动重建 nativeIntIndexes 验证
+        RecordTable rt2 = RecordTable.Open(basePath, "idx");
+        try {
+            List<int> uEq2 = rt2.FindIdsByInt64("ts", 999999L);
+            Assert(uEq2.Count == 1 && uEq2[0] == 10, "native index survives reopen");
+        } finally {
+            rt2.Close();
+            CleanPrefix(basePath + ".idx");
+        }
+        Console.WriteLine("PASS_NATIVE_INT64_INDEX");
+    }
+
+    static void TestWalFrameStreamReplication() {
+        Directory.CreateDirectory("/tmp/cube_v2_test");
+        string pBase = "/tmp/cube_v2_test/pri";
+        string rBase = "/tmp/cube_v2_test/rep";
+        CleanPrefix(pBase + ".orders");
+        CleanPrefix(rBase + ".orders");
+
+        RecordSchema s1 = new RecordSchema();
+        s1.AddInt64("oid");
+        s1.AddInt32("amt");
+        RecordSchema s2 = new RecordSchema();
+        s2.AddInt64("oid");
+        s2.AddInt32("amt");
+
+        RecordTable primary = RecordTable.Open(pBase, "orders", s1);
+        RecordTable replica = RecordTable.Open(rBase, "orders", s2);
+        try {
+            for (int i = 1; i <= 10; i = i + 1) {
+                RecordRow r = primary.NewRow();
+                r.SetInt64("oid", (long)(1000 + i));
+                r.SetInt32("amt", i * 50);
+                primary.Add(r);
+            }
+            RecordRow u = primary.NewRow();
+            u.SetInt64("oid", 1003L);
+            u.SetInt32("amt", 9999);
+            primary.Update(3, u);
+            primary.Delete(5);
+
+            int f1 = replica.SyncFrom(primary);
+            Assert(f1 == 12, "initial sync applied 12 frames");
+            Assert(replica.Count() == 9, "replica count == 9");
+            Assert(replica.Get(3).GetInt32("amt") == 9999, "replica row 3 updated");
+            Assert(replica.Get(5) == null, "replica row 5 deleted");
+
+            // 幂等性
+            int f2 = replica.SyncFrom(primary);
+            Assert(f2 == 0, "idempotent sync applied 0 frames");
+
+            // 增量追平
+            for (int i = 11; i <= 13; i = i + 1) {
+                RecordRow r = primary.NewRow();
+                r.SetInt64("oid", (long)(1000 + i));
+                r.SetInt32("amt", i * 50);
+                primary.Add(r);
+            }
+            int f3 = replica.SyncFrom(primary);
+            Assert(f3 == 3, "incremental sync applied 3 frames");
+            Assert(replica.Count() == 12, "replica count == 12");
+            Assert(replica.Get(13).GetInt64("oid") == 1013L, "replica row 13 synced");
+
+            // CRC 篡改拒绝
+            byte[] badStream = primary.ExportWalFramesSince(0L);
+            Assert(badStream.Length > 12, "exported stream non-empty");
+            badStream[10] = (byte)(badStream[10] ^ 255);
+            bool rejected = false;
+            try {
+                replica.ApplyWalFrames(badStream);
+            } catch (IOException _ex) {
+                rejected = true;
+            }
+            Assert(rejected, "corrupt WAL stream rejected by CRC32");
+        } finally {
+            primary.Close();
+            replica.Close();
+            CleanPrefix(pBase + ".orders");
+            CleanPrefix(rBase + ".orders");
+        }
+        Console.WriteLine("PASS_WAL_STREAM_REPL");
+    }
+
+    public static void Main() {
+        TestBlockCacheShards();
+        TestPageCacheAndZeroAlloc();
+        TestGroupCommitAndDurability();
+        TestMvccSnapshotAndConflict();
+        TestNativeInt64Index();
+        TestWalFrameStreamReplication();
+        Console.WriteLine("ALL_CUBE_V2_TESTS_PASSED");
+    }
+}

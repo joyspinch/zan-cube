@@ -1,0 +1,227 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+
+namespace Zan.Cube;
+
+// RecordTable 磁盘页式 B+Tree 索引扩展（.zbpt）：
+// - 所有 Int32 / Int64 列可按需开启磁盘页式 B+Tree 索引，共享一张表级 64 分片 BlockCache；
+// - 索引体积不再受物理内存上限约束，同时在 Add/AddBulk/Update/Delete/MVCC/WAL重放/Vacuum/Open 间自动同步。
+public partial class RecordTable {
+    internal Dictionary<string, PagedBTree> pagedIndexes;
+    internal BlockCache pagedIdxCache;
+    internal long pagedIdxNextNs;
+
+    internal void InitPagedIndexesLocked() {
+        this.pagedIndexes = new Dictionary<string, PagedBTree>();
+        this.pagedIdxCache = null;
+        this.pagedIdxNextNs = 1L;
+    }
+
+    internal string PagedIndexPath(string colName) {
+        return this.basePath + "." + this.name + "." + colName + ".zbpt";
+    }
+
+    internal void EnsurePagedIdxCacheLocked(long cacheBudgetBytes) {
+        if (this.pagedIdxCache == null) {
+            long budget = cacheBudgetBytes < 65536L ? 65536L : cacheBudgetBytes;
+            this.pagedIdxCache = new BlockCache(budget);
+        }
+    }
+
+    // 打开已有表时自动挂载磁盘上已存在的 .zbpt 页式索引文件。
+    internal void LoadExistingPagedIndexesLocked() {
+        if (this.schema == null || this.schema.columns == null) { return; }
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            if (col.dataType != RecordDataType.Int32 && col.dataType != RecordDataType.Int64) { continue; }
+            string p = this.PagedIndexPath(col.name);
+            if (!File.Exists(p)) { continue; }
+            this.EnsurePagedIdxCacheLocked(4194304L);
+            long ns = this.pagedIdxNextNs;
+            this.pagedIdxNextNs = this.pagedIdxNextNs + 1L;
+            PagedBTree bt = PagedBTree.Open(p, this.pagedIdxCache, ns, 4194304L, this.readOnly, this.cipher);
+            this.pagedIndexes[col.name] = bt;
+        }
+    }
+
+    // 为 Int32 / Int64 列启用磁盘页式 B+Tree 索引（首次创建时自动从现存数据行全量构建）。
+    public void EnsurePagedIndex(string colName, long cacheBudgetBytes = 4194304L) {
+        this.EnterTableWrite();
+        try {
+            this.RequireWritable();
+            RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+            if (col == null) {
+                throw new ArgumentException("column not found: " + colName);
+            }
+            if (col.dataType != RecordDataType.Int32 && col.dataType != RecordDataType.Int64) {
+                throw new ArgumentException("PagedBTree index currently supports Int32/Int64 columns only: " + colName);
+            }
+            if (this.pagedIndexes.ContainsKey(col.name)) { return; }
+
+            this.EnsurePagedIdxCacheLocked(cacheBudgetBytes);
+            string p = this.PagedIndexPath(col.name);
+            bool existed = File.Exists(p);
+            long ns = this.pagedIdxNextNs;
+            this.pagedIdxNextNs = this.pagedIdxNextNs + 1L;
+            PagedBTree bt = PagedBTree.Open(p, this.pagedIdxCache, ns, cacheBudgetBytes, false, this.cipher);
+            if (!existed || (bt.Count() == 0L && this.activeRows > 0)) {
+                this.PopulatePagedIndexLocked(col, bt);
+                bt.Flush();
+            }
+            this.pagedIndexes[col.name] = bt;
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    private void PopulatePagedIndexLocked(RecordColumn col, PagedBTree bt) {
+        int rbytes = this.schema.rowBytes;
+        int total = this.totalRows;
+        if (total <= 0 || rbytes <= 0) { return; }
+        int chunkRows = 65536 / rbytes;
+        if (chunkRows < 1) { chunkRows = 1; }
+        if (chunkRows > total) { chunkRows = total; }
+        byte[] chunk = new byte[chunkRows * rbytes];
+        int id = 1;
+        int colOff = col.offset;
+        bool is64 = col.dataType == RecordDataType.Int64;
+        bool hasTombs = this.tombstones.Count > 0;
+        while (id <= total) {
+            int batch = total - id + 1;
+            if (batch > chunkRows) { batch = chunkRows; }
+            int want = batch * rbytes;
+            long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
+            int got = this.file.ReadRaw(off, (nint)chunk, want);
+            int gotRows = got / rbytes;
+            if (gotRows <= 0) { break; }
+            for (int k = 0; k < gotRows; k = k + 1) {
+                int curId = id + k;
+                if (hasTombs && this.tombstones.ContainsKey(curId)) { continue; }
+                int ro = k * rbytes;
+                if (chunk[ro] == 0) { continue; }
+                long kv = is64
+                    ? (((long)chunk[ro + colOff] & 255L)
+                      | (((long)chunk[ro + colOff + 1] & 255L) << 8)
+                      | (((long)chunk[ro + colOff + 2] & 255L) << 16)
+                      | (((long)chunk[ro + colOff + 3] & 255L) << 24)
+                      | (((long)chunk[ro + colOff + 4] & 255L) << 32)
+                      | (((long)chunk[ro + colOff + 5] & 255L) << 40)
+                      | (((long)chunk[ro + colOff + 6] & 255L) << 48)
+                      | (((long)chunk[ro + colOff + 7] & 255L) << 56))
+                    : (long)(((int)chunk[ro + colOff] & 255)
+                      | (((int)chunk[ro + colOff + 1] & 255) << 8)
+                      | (((int)chunk[ro + colOff + 2] & 255) << 16)
+                      | (((int)chunk[ro + colOff + 3] & 255) << 24));
+                bt.Insert(kv, curId);
+            }
+            if (gotRows < batch) { break; }
+            id = id + gotRows;
+        }
+    }
+
+    internal void PagedIndexRowLocked(RecordRow r) {
+        if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || r == null) { return; }
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            PagedBTree bt = null;
+            if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
+                bt.Insert(kv, r.id);
+            }
+        }
+    }
+
+    internal void PagedUnindexRowLocked(RecordRow r) {
+        if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || r == null) { return; }
+        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema.columns[i];
+            PagedBTree bt = null;
+            if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
+                bt.Delete(kv, r.id);
+            }
+        }
+    }
+
+    internal void RebuildPagedIndexesLocked() {
+        if (this.pagedIndexes == null || this.pagedIndexes.Count == 0) { return; }
+        List<string> cols = new List<string>();
+        foreach (string k in this.pagedIndexes) { cols.Add(k); }
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            string colName = cols[i];
+            PagedBTree old = this.pagedIndexes[colName];
+            old.Close();
+            string p = this.PagedIndexPath(colName);
+            if (File.Exists(p)) { File.Delete(p); }
+            RecordColumn col = this.schema.FindColumn(colName);
+            if (col != null) {
+                long ns = this.pagedIdxNextNs;
+                this.pagedIdxNextNs = this.pagedIdxNextNs + 1L;
+                PagedBTree fresh = PagedBTree.Open(p, this.pagedIdxCache, ns, 4194304L, false, this.cipher);
+                this.PopulatePagedIndexLocked(col, fresh);
+                fresh.Flush();
+                this.pagedIndexes[colName] = fresh;
+            }
+        }
+    }
+
+    internal void FlushPagedIndexesLocked() {
+        if (this.pagedIndexes == null || this.pagedIndexes.Count == 0) { return; }
+        foreach (string k in this.pagedIndexes) {
+            this.pagedIndexes[k].Flush();
+        }
+    }
+
+    internal void ClosePagedIndexesLocked() {
+        if (this.pagedIndexes != null) {
+            foreach (string k in this.pagedIndexes) {
+                this.pagedIndexes[k].Close();
+            }
+            this.pagedIndexes.Clear();
+        }
+        if (this.pagedIdxCache != null) {
+            this.pagedIdxCache.Close();
+            this.pagedIdxCache = null;
+        }
+    }
+
+    public PagedBTree GetPagedIndex(string colName) {
+        this.tlock.EnterRead();
+        try {
+            PagedBTree bt = null;
+            if (this.pagedIndexes != null && this.pagedIndexes.TryGetValue(colName, out bt)) { return bt; }
+            return null;
+        } finally {
+            this.tlock.ExitRead();
+        }
+    }
+
+    public List<int> FindIdsByPagedIndex(string colName, long val) {
+        return this.FindIdsByPagedRange(colName, val, val);
+    }
+
+    public List<int> FindIdsByPagedRange(string colName, long lo, long hi) {
+        this.EnterTableRead((int)(lo & 2147483647L));
+        try {
+            PagedBTree bt = null;
+            if (this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(colName, out bt)) {
+                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                if (col == null || this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                    throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
+                }
+            }
+            List<int> raw = bt.Range(lo, hi);
+            if (this.tombstones.Count == 0) { return raw; }
+            List<int> filtered = new List<int>(raw.Count);
+            for (int i = 0; i < raw.Count; i = i + 1) {
+                int id = raw[i];
+                if (!this.tombstones.ContainsKey(id)) { filtered.Add(id); }
+            }
+            return filtered;
+        } finally {
+            this.ExitTableRead((int)(lo & 2147483647L));
+        }
+    }
+}

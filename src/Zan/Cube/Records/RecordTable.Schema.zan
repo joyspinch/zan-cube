@@ -18,7 +18,7 @@ public partial class RecordTable {
         if (colName == null || colName.Length == 0) {
             throw new ArgumentException("column name cannot be empty");
         }
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             if (!this.IsOpen() || this.schema == null) {
                 throw new InvalidOperationException("RecordTable is not open");
@@ -44,9 +44,10 @@ public partial class RecordTable {
             this.indexes[colName] = idx;
             this.indexKeyTrees[colName] = SortedKeyTree.FromSorted(sortedKeys);
             this.uniqueIndexes[colName] = true;
+            this.BuildNativeIntIndexLocked(col);
             this.SaveIndexesLocked();
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
@@ -76,7 +77,7 @@ public partial class RecordTable {
         if (colNames == null || colNames.Length < 2) {
             throw new ArgumentException("composite index requires at least 2 columns");
         }
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             if (!this.IsOpen() || this.schema == null) {
                 throw new InvalidOperationException("RecordTable is not open");
@@ -121,7 +122,7 @@ public partial class RecordTable {
             }
             this.SaveIndexesLocked();
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
@@ -238,7 +239,7 @@ public partial class RecordTable {
         if (dataType == RecordDataType.FixedStr && fixedLen <= 0) {
             throw new ArgumentException("FixedStr column requires positive fixedLen");
         }
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             this.RequireWritable();
             if (this.inTx) {
@@ -360,6 +361,8 @@ public partial class RecordTable {
                 this.file = reopened;
                 this.schema = newSchema;
                 this.dataOffset = newDataOffset;
+                this.ResetRowCacheLocked();
+                if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
                 this.ResetWalLocked();
                 this.SaveIndexesLocked();
             } catch (Exception ex) {
@@ -378,7 +381,7 @@ public partial class RecordTable {
             if (dir == "") { dir = "."; }
             PageFile.DirSync(dir);
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 

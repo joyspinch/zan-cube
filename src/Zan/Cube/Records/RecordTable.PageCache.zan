@@ -1,0 +1,294 @@
+using System;
+using System.IO;
+using System.Interop;
+using System.Threading;
+
+namespace Zan.Cube;
+
+// RecordTable 高并发条带读写锁、只读页缓存与零分配直读通道：
+// 1. 32 路条带读写锁（readStripes）彻底消除 8+ 核并发点查在单一 RwLock 上的 Cache Line 乒乓；
+// 2. 64 分片 4 KiB 页缓存 + 单锁零分配切片拷贝（TryCopySlice / TryReadRowInt64），消除 ioMtx 串行化与逐行 pread；
+// 3. 提供 ReadRowInto / TryReadInt32 / TryReadInt64 / TryReadFloat64 / ScanZeroAlloc 零堆分配 API。
+public partial class RecordTable {
+    public static const int ROW_PAGE_SIZE = 4096;
+    public static const long DEFAULT_ROW_CACHE_CAP = 16777216L; // 16 MiB
+    public static const int READ_STRIPE_COUNT = 32;
+
+    internal BlockCache rowCache;
+    internal RwLock[] readStripes;
+
+    internal void InitRowCacheLocked() {
+        if (this.rowCache == null) {
+            this.rowCache = new BlockCache(RecordTable.DEFAULT_ROW_CACHE_CAP);
+        }
+        if (this.readStripes == null) {
+            this.readStripes = new RwLock[RecordTable.READ_STRIPE_COUNT];
+            for (int i = 0; i < RecordTable.READ_STRIPE_COUNT; i = i + 1) {
+                this.readStripes[i] = new RwLock();
+            }
+        }
+    }
+
+    internal void EnterTableRead(int hint) {
+        int idx = (hint ^ (hint >> 5)) & 31;
+        this.readStripes[idx].EnterRead();
+    }
+
+    internal void ExitTableRead(int hint) {
+        int idx = (hint ^ (hint >> 5)) & 31;
+        this.readStripes[idx].ExitRead();
+    }
+
+    internal void EnterTableWrite() {
+        this.tlock.EnterWrite();
+        RwLock[] stripes = this.readStripes;
+        if (stripes != null) {
+            for (int i = 0; i < RecordTable.READ_STRIPE_COUNT; i = i + 1) {
+                stripes[i].EnterWrite();
+            }
+        }
+    }
+
+    internal void ExitTableWrite() {
+        RwLock[] stripes = this.readStripes;
+        if (stripes != null) {
+            for (int i = RecordTable.READ_STRIPE_COUNT - 1; i >= 0; i = i - 1) {
+                stripes[i].ExitWrite();
+            }
+        }
+        this.tlock.ExitWrite();
+    }
+
+    internal void CloseReadStripes() {
+        RwLock[] stripes = this.readStripes;
+        if (stripes != null) {
+            for (int i = 0; i < RecordTable.READ_STRIPE_COUNT; i = i + 1) {
+                if (stripes[i] != null) { stripes[i].Close(); }
+            }
+            this.readStripes = null;
+        }
+    }
+
+    public void SetRowCacheCap(long capBytes) {
+        this.EnterTableWrite();
+        try {
+            if (this.rowCache != null) { this.rowCache.SetCap(capBytes); }
+        } finally {
+            this.ExitTableWrite();
+        }
+    }
+
+    public long RowCacheHits() {
+        BlockCache c = this.rowCache;
+        return c != null ? c.TotalHits() : 0L;
+    }
+
+    public long RowCacheMisses() {
+        BlockCache c = this.rowCache;
+        return c != null ? c.TotalMisses() : 0L;
+    }
+
+    internal void InvalidateRowPagesLocked(long off, int count) {
+        BlockCache c = this.rowCache;
+        if (c == null || count <= 0) { return; }
+        long firstPage = off >> 12;
+        long lastPage = (off + (long)count - 1L) >> 12;
+        for (long p = firstPage; p <= lastPage; p = p + 1L) {
+            c.Invalidate(p);
+        }
+    }
+
+    internal void ResetRowCacheLocked() {
+        if (this.rowCache != null) {
+            long cap = this.rowCache.cap;
+            this.rowCache.Close();
+            this.rowCache = new BlockCache(cap);
+        }
+    }
+
+    internal void CloseRowCacheLocked() {
+        if (this.rowCache != null) {
+            this.rowCache.Close();
+            this.rowCache = null;
+        }
+    }
+
+    // 在读锁下通过 64 分片页缓存定位并拷贝单行原始字节（单锁零分配命中路径 + 无 ioMtx 并发 pread）。
+    internal bool ReadRowBytesCachedLocked(int id, byte[] dst) {
+        int rbytes = this.schema.rowBytes;
+        long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
+        BlockCache c = this.rowCache;
+        if (c != null && rbytes <= ROW_PAGE_SIZE) {
+            long pageNo = off >> 12;
+            int inPage = (int)(off & 4095L);
+            if (inPage + rbytes <= ROW_PAGE_SIZE) {
+                if (c.TryCopySlice(pageNo, inPage, (nint)dst, rbytes)) {
+                    return true;
+                }
+                // 缓存未命中：无 ioMtx 并发 pread 整页后插入分片缓存
+                long pageOff = pageNo << 12;
+                ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
+                int got = this.file.ReadRaw(pageOff, pbuf.Raw(), ROW_PAGE_SIZE);
+                if (got < inPage + rbytes) {
+                    pbuf.Free();
+                    return false;
+                }
+                pbuf.SetLength(got);
+                CachePin inserted = c.Insert(pageNo, pbuf);
+                if (inserted != null) {
+                    try {
+                        if (inPage + rbytes <= inserted.size) {
+                            NativeMemory.Copy((nint)dst, inserted.buf.Raw() + (nint)inPage, rbytes);
+                            return true;
+                        }
+                    } finally {
+                        c.Release(inserted);
+                    }
+                }
+            }
+        }
+        int n = this.file.ReadRaw(off, (nint)dst, rbytes);
+        return n == rbytes;
+    }
+
+    // 零分配读取整行到调用方复用的字节缓冲，返回是否命中活跃行。
+    public bool ReadRowInto(int id, byte[] dst) {
+        if (dst == null) { return false; }
+        this.EnterTableRead(id);
+        try {
+            if (!this.IsOpen() || id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
+                return false;
+            }
+            if (dst.Length < this.schema.rowBytes) { return false; }
+            if (!this.ReadRowBytesCachedLocked(id, dst)) { return false; }
+            return dst[0] != 0;
+        } finally {
+            this.ExitTableRead(id);
+        }
+    }
+
+    // 零堆分配单列标量直读（直接从 4 KiB 缓存页单锁读取，零 byte[] / 零 RecordRow / 零 CachePin 分配）。
+    public bool TryReadInt32(int id, int colOffset, out int value) {
+        value = 0;
+        this.EnterTableRead(id);
+        try {
+            if (!this.IsOpen() || id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
+                return false;
+            }
+            int rbytes = this.schema.rowBytes;
+            if (colOffset < 1 || colOffset + 4 > rbytes) { return false; }
+            long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
+            BlockCache c = this.rowCache;
+            if (c != null && rbytes <= ROW_PAGE_SIZE) {
+                long pageNo = off >> 12;
+                int inPage = (int)(off & 4095L);
+                if (inPage + rbytes <= ROW_PAGE_SIZE) {
+                    if (c.TryReadRowInt32(pageNo, inPage, colOffset, rbytes, out value)) {
+                        return true;
+                    }
+                    // 未命中或已删除：装载页后重读一次
+                    ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
+                    int got = this.file.ReadRaw(pageNo << 12, pbuf.Raw(), ROW_PAGE_SIZE);
+                    if (got < inPage + rbytes) { pbuf.Free(); return false; }
+                    pbuf.SetLength(got);
+                    CachePin inserted = c.Insert(pageNo, pbuf);
+                    if (inserted != null) {
+                        try {
+                            Span<byte> rowSp = new Span<byte>(inserted.buf.Raw() + (nint)inPage, rbytes);
+                            if (rowSp[0] == 0) { return false; }
+                            value = ((int)rowSp[colOffset] & 255)
+                                  | (((int)rowSp[colOffset + 1] & 255) << 8)
+                                  | (((int)rowSp[colOffset + 2] & 255) << 16)
+                                  | (((int)rowSp[colOffset + 3] & 255) << 24);
+                            return true;
+                        } finally {
+                            c.Release(inserted);
+                        }
+                    }
+                }
+            }
+            byte[] tmp = new byte[rbytes];
+            if (this.file.ReadRaw(off, (nint)tmp, rbytes) != rbytes || tmp[0] == 0) { return false; }
+            value = ((int)tmp[colOffset] & 255)
+                  | (((int)tmp[colOffset + 1] & 255) << 8)
+                  | (((int)tmp[colOffset + 2] & 255) << 16)
+                  | (((int)tmp[colOffset + 3] & 255) << 24);
+            return true;
+        } finally {
+            this.ExitTableRead(id);
+        }
+    }
+
+    public bool TryReadInt64(int id, int colOffset, out long value) {
+        value = 0L;
+        this.EnterTableRead(id);
+        try {
+            if (!this.IsOpen() || id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
+                return false;
+            }
+            int rbytes = this.schema.rowBytes;
+            if (colOffset < 1 || colOffset + 8 > rbytes) { return false; }
+            long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
+            BlockCache c = this.rowCache;
+            if (c != null && rbytes <= ROW_PAGE_SIZE) {
+                long pageNo = off >> 12;
+                int inPage = (int)(off & 4095L);
+                if (inPage + rbytes <= ROW_PAGE_SIZE) {
+                    if (c.TryReadRowInt64(pageNo, inPage, colOffset, rbytes, out value)) {
+                        return true;
+                    }
+                    ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
+                    int got = this.file.ReadRaw(pageNo << 12, pbuf.Raw(), ROW_PAGE_SIZE);
+                    if (got < inPage + rbytes) { pbuf.Free(); return false; }
+                    pbuf.SetLength(got);
+                    CachePin inserted = c.Insert(pageNo, pbuf);
+                    if (inserted != null) {
+                        try {
+                            Span<byte> rowSp = new Span<byte>(inserted.buf.Raw() + (nint)inPage, rbytes);
+                            if (rowSp[0] == 0) { return false; }
+                            value = ((long)rowSp[colOffset] & 255L)
+                                  | (((long)rowSp[colOffset + 1] & 255L) << 8)
+                                  | (((long)rowSp[colOffset + 2] & 255L) << 16)
+                                  | (((long)rowSp[colOffset + 3] & 255L) << 24)
+                                  | (((long)rowSp[colOffset + 4] & 255L) << 32)
+                                  | (((long)rowSp[colOffset + 5] & 255L) << 40)
+                                  | (((long)rowSp[colOffset + 6] & 255L) << 48)
+                                  | (((long)rowSp[colOffset + 7] & 255L) << 56);
+                            return true;
+                        } finally {
+                            c.Release(inserted);
+                        }
+                    }
+                }
+            }
+            byte[] tmp = new byte[rbytes];
+            if (this.file.ReadRaw(off, (nint)tmp, rbytes) != rbytes || tmp[0] == 0) { return false; }
+            value = ((long)tmp[colOffset] & 255L)
+                  | (((long)tmp[colOffset + 1] & 255L) << 8)
+                  | (((long)tmp[colOffset + 2] & 255L) << 16)
+                  | (((long)tmp[colOffset + 3] & 255L) << 24)
+                  | (((long)tmp[colOffset + 4] & 255L) << 32)
+                  | (((long)tmp[colOffset + 5] & 255L) << 40)
+                  | (((long)tmp[colOffset + 6] & 255L) << 48)
+                  | (((long)tmp[colOffset + 7] & 255L) << 56);
+            return true;
+        } finally {
+            this.ExitTableRead(id);
+        }
+    }
+
+    public bool TryReadFloat64(int id, int colOffset, out double value) {
+        long bits = 0L;
+        if (!this.TryReadInt64(id, colOffset, out bits)) {
+            value = 0.0;
+            return false;
+        }
+        value = BitConverter.Int64BitsToDouble(bits);
+        return true;
+    }
+
+    // 零每行分配全表顺序扫描（复用单一 RecordRow 缓冲；回调不得缓存 row 引用）。
+    public void ScanZeroAlloc(RecordRowVisitor visitor) {
+        this.ScanOrdered(false, 0, 0, visitor, true);
+    }
+}

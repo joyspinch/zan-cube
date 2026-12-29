@@ -9,6 +9,7 @@ namespace Zan.Cube;
 // 纯二进制结构化表格引擎（RecordTable）：
 // .ztab 定长行寻址 + .zblob 变长池 + .zidx 二级索引 + .zwal（CRC32/撕裂尾截断自愈/事务）
 // + 表级 RwLock / CRT I/O 锁 + 软删除墓碑与 Linq 表达式下推。
+[ThreadSafe]
 public partial class RecordTable {
     public static string MAGIC_TAB = "ZTAB";
     public static string MAGIC_BLOB = "ZBLB";
@@ -112,6 +113,10 @@ public partial class RecordTable {
         this.indexKeyTrees = new Dictionary<string, SortedKeyTree>();
         this.uniqueIndexes = new Dictionary<string, bool>();
         this.compositeIndexes = new Dictionary<string, List<string>>();
+        this.InitRowCacheLocked();
+        this.InitGroupCommitLocked();
+        this.InitMvccAndNativeIdxLocked();
+        this.InitPagedIndexesLocked();
     }
 
     public bool IsOpen() {
@@ -214,6 +219,7 @@ public partial class RecordTable {
                 // 主写进程新增行但尚未 Flush 时，.zidx 行数落后：按 .zidx 元数据在内存中只读重建索引，绝不写盘
                 rt.RebuildStaleIndexesReadOnlyLocked();
             }
+            rt.LoadExistingPagedIndexesLocked();
             return rt;
         } finally {
             if (rt.lastError != "") { rt.Close(); }
@@ -466,6 +472,7 @@ public partial class RecordTable {
 
         this.OpenOrCreateBlobFileLocked();
         this.LoadIndexesLocked();
+        this.LoadExistingPagedIndexesLocked();
         this.OpenOrCreateWalFileLocked();
         return true;
     }
@@ -652,6 +659,7 @@ public partial class RecordTable {
             this.BeforePersistenceIo("replay-table-write");
             this.RequireIo(this.file.WriteAt(offset, bytes, count) == count, "write replay row", this.file);
         } finally { Mutex.Unlock(this.ioMtx); }
+        this.InvalidateRowPagesLocked(offset, count);
     }
 
     private void RepairWalTailLocked(long offset) {
@@ -791,9 +799,15 @@ public partial class RecordTable {
         if (plen <= 0 || plen > WAL_MAX_FRAME) {
             throw new InvalidOperationException("WAL frame exceeds maximum size");
         }
-        this.WriteBlobHeaderLocked();
-        this.BeforePersistenceIo("blob-commit-sync");
-        this.RequireIo(this.blobFile.Sync(), "sync blob before WAL", this.blobFile);
+        bool doSync = this.ShouldSyncWalNowLocked(8 + plen);
+        if (this.blobDirty) {
+            this.WriteBlobHeaderLocked();
+            if (doSync) {
+                this.BeforePersistenceIo("blob-commit-sync");
+                this.RequireIo(this.blobFile.Sync(), "sync blob before WAL", this.blobFile);
+            }
+            this.blobDirty = false;
+        }
         int crc = payload.Crc32(plen);
         ByteBuffer frame = ByteBuffer.Alloc(8 + plen);
         try {
@@ -805,8 +819,10 @@ public partial class RecordTable {
             try {
                 this.BeforePersistenceIo("wal-append-write");
                 this.RequireIo(this.walFile.WriteAt(off, frame.Raw(), 8 + plen) == 8 + plen, "append WAL frame", this.walFile);
-                this.BeforePersistenceIo("wal-append-sync");
-                this.RequireIo(this.walFile.Sync(), "sync WAL frame", this.walFile);
+                if (doSync) {
+                    this.BeforePersistenceIo("wal-append-sync");
+                    this.RequireIo(this.walFile.Sync(), "sync WAL frame", this.walFile);
+                }
                 this.walValidSize = off + 8L + (long)plen;
             } finally {
                 Mutex.Unlock(this.ioMtx);
@@ -843,19 +859,19 @@ public partial class RecordTable {
 
     // 开启事务
     public void BeginTransaction() {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             this.RequireWritable();
             if (this.inTx) { throw new InvalidOperationException("transaction already active"); }
             this.inTx = true;
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
     // 提交事务：将事务内所有暂存操作打包为一个原子 WAL 帧落盘并应用
     public void Commit() {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             this.RequireWritable();
             if (!this.inTx || this.txOps == null || this.txOps.Count == 0) {
@@ -912,13 +928,13 @@ public partial class RecordTable {
             this.txOps.Clear();
             this.inTx = false;
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
     // 回滚事务：丢弃全部暂存，零磁盘脏写，并恢复事务内暂存删除所移除的索引
     public void Rollback() {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             if (!this.inTx) { return; }
             if (this.txOps != null) {
@@ -939,7 +955,7 @@ public partial class RecordTable {
             }
             this.inTx = false;
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
@@ -960,12 +976,13 @@ public partial class RecordTable {
         }
         this.RequireIo(this.blobFile.WriteAt(off, (nint)bytes, len) == len, "write blob", this.blobFile);
         this.blobTotalBytes = off + (long)len;
+        this.blobDirty = true;
         this.WriteBlobHeaderLocked();
         blobOffset = (int)off;
         blobLen = len;
     }
 
-    // 从 .zblob 读取 Blob 字节（防大内存 OOM 与越界读安全防护）
+    // 从 .zblob 读取 Blob 字节（无 ioMtx 并发 pread + 防 OOM 与越界读安全防护）
     public byte[] ReadBlobBytesLocked(long offset, int len) {
         if (len <= 0 || len > 67108864 || offset < (long)BLOB_HEADER_SIZE) { return new byte[0]; }
         if (this.blobFile == null || !this.blobFile.IsOpen()) {
@@ -976,13 +993,8 @@ public partial class RecordTable {
             return new byte[0];
         }
         byte[] buf = new byte[len];
-        Mutex.Lock(this.ioMtx);
-        try {
-            int n = this.blobFile.ReadRaw(offset, (nint)buf, len);
-            if (n != len) { return new byte[0]; }
-        } finally {
-            Mutex.Unlock(this.ioMtx);
-        }
+        int n = this.blobFile.ReadRaw(offset, (nint)buf, len);
+        if (n != len) { return new byte[0]; }
         return buf;
     }
 
@@ -1038,6 +1050,7 @@ public partial class RecordTable {
         try {
             this.RequireIo(this.file.WriteAt(off, (nint)data, count) == count, operation, this.file);
         } finally { Mutex.Unlock(this.ioMtx); }
+        this.InvalidateRowPagesLocked(off, count);
     }
 
     // FlushRowBlobsLocked 已写入变长数据，只需保留行字节和其中的偏移。
@@ -1051,7 +1064,7 @@ public partial class RecordTable {
 
     // 单行插入：分配自增 ID，纯二进制直写盘，WAL 顺序预写保障防撕裂
     public int Add(RecordRow row) {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             this.RequireWritable();
             if (row == null || row.data == null || row.data.Length < this.schema.rowBytes) {
@@ -1092,13 +1105,13 @@ public partial class RecordTable {
             this.IndexRowLocked(row);
             return id;
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
     // 批量直写盘：顺序物理写，WAL 批次帧保障原子性
     public void AddBulk(List<RecordRow> rows, out int firstId) {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             firstId = 0;
             this.RequireWritable();
@@ -1174,17 +1187,17 @@ public partial class RecordTable {
             this.activeRows = this.totalRows - this.tombstones.Count;
             this.WriteHeaderLocked();
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
     // O(1) 绝对寻址点查：单次 ReadAt 物理直读
     public RecordRow Get(int id) {
-        this.tlock.EnterRead();
+        this.EnterTableRead(id);
         try {
             return this.GetLocked(id);
         } finally {
-            this.tlock.ExitRead();
+            this.ExitTableRead(id);
         }
     }
 
@@ -1194,16 +1207,9 @@ public partial class RecordTable {
         }
         int rbytes = this.schema.rowBytes;
         byte[] buf = new byte[rbytes];
-        long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
-
-        Mutex.Lock(this.ioMtx);
-        try {
-            int n = this.file.ReadRaw(off, (nint)buf, rbytes);
-            if (n != rbytes) { return null; }
-        } finally {
-            Mutex.Unlock(this.ioMtx);
+        if (!this.ReadRowBytesCachedLocked(id, buf)) {
+            return null;
         }
-
         if (buf[0] == 0) {
             return null;
         }
@@ -1212,7 +1218,7 @@ public partial class RecordTable {
 
     // 按主键就地更新：修改物理文件对应槽位
     public bool Update(int id, RecordRow row) {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             this.RequireWritable();
             if (row == null || row.data == null || row.data.Length < this.schema.rowBytes) {
@@ -1245,13 +1251,13 @@ public partial class RecordTable {
             this.IndexRowLocked(row);
             return true;
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 
     // 软删除（墓碑机制）：置 flags = 0，保持物理槽位稳定，零 ID 漂移
     public bool Delete(int id) {
-        this.tlock.EnterWrite();
+        this.EnterTableWrite();
         try {
             this.RequireWritable();
             if (id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
@@ -1277,7 +1283,7 @@ public partial class RecordTable {
             this.WriteHeaderLocked();
             return true;
         } finally {
-            this.tlock.ExitWrite();
+            this.ExitTableWrite();
         }
     }
 

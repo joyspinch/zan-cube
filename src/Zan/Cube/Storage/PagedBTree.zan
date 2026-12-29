@@ -1,0 +1,628 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Interop;
+using System.Threading;
+
+namespace Zan.Cube;
+
+// 基于 64 分片 BlockCache 的 4 KiB 磁盘页式 B+Tree 索引（.zbpt）：
+// - 打破“二级索引必须全量常驻内存”的天花板，有界内存预算即可支撑千万～十亿级有序索引；
+// - 复合键 (i64 key, i32 rowId) 天然支持重复键、精确删除与双向叶链表顺序范围扫描；
+// - 叶页容量 340 条/页，内部页扇出 251 路/页，3 层即可覆盖 2,100 万行。
+[ThreadSafe]
+public class PagedBTree {
+    public static string MAGIC = "ZBPT";
+    public static int VERSION = 1;
+    public static int PAGE_SIZE = 4096;
+    public static int PAGE_TYPE_LEAF = 1;
+    public static int PAGE_TYPE_INTERNAL = 2;
+
+    public static int LEAF_HEADER_SIZE = 16;
+    public static int ENTRY_SIZE = 12;
+    public static int LEAF_MAX = 340; // 16 + 340 * 12 = 4096
+
+    public static int INTERNAL_KEYS_OFF = 16;
+    public static int INTERNAL_MAX = 250;
+    public static int INTERNAL_CHILDREN_OFF = 3016; // 16 + 250 * 12 = 3016; 3016 + 251 * 4 = 4020 <= 4096
+
+    public string path;
+    private PageFile file;
+    private BlockCache cache;
+    private bool ownsCache;
+    private long cacheNs;
+    private RwLock rwlock;
+    private bool readOnly;
+
+    private int rootPageId;
+    private int pageCount;
+    private long entryCount;
+    private int height;
+    private bool metaDirty;
+
+    public PagedBTree() {
+        this.path = "";
+        this.file = null;
+        this.cache = null;
+        this.ownsCache = false;
+        this.cacheNs = 0L;
+        this.rwlock = new RwLock();
+        this.readOnly = false;
+        this.rootPageId = 0;
+        this.pageCount = 1;
+        this.entryCount = 0L;
+        this.height = 0;
+        this.metaDirty = false;
+    }
+
+    public static PagedBTree Open(string path, BlockCache sharedCache = null, long cacheNamespace = 1L,
+        long cacheBudgetBytes = 4194304L, bool readOnly = false, DbCipher cipher = null) {
+        if (path == null || path.Length == 0) {
+            throw new ArgumentException("PagedBTree path cannot be empty");
+        }
+        PagedBTree bt = new PagedBTree();
+        bt.path = path;
+        bt.readOnly = readOnly;
+        bt.cacheNs = cacheNamespace;
+        if (sharedCache != null) {
+            bt.cache = sharedCache;
+            bt.ownsCache = false;
+        } else {
+            long budget = cacheBudgetBytes < 65536L ? 65536L : cacheBudgetBytes;
+            bt.cache = new BlockCache(budget);
+            bt.ownsCache = true;
+        }
+
+        bool exists = File.Exists(path);
+        if (readOnly) {
+            if (!exists) {
+                bt.Close();
+                throw new IOException("PagedBTree file not found: " + path);
+            }
+            bt.file = PageFile.OpenReadOnly(path).Protect(cipher, path, false);
+        } else if (exists) {
+            bt.file = PageFile.OpenExisting(path).Protect(cipher, path, false);
+        } else {
+            bt.file = PageFile.Open(path).Protect(cipher, path, true);
+        }
+
+        if (bt.file == null || !bt.file.IsOpen()) {
+            string err = bt.file == null ? "open failed" : bt.file.GetError();
+            bt.Close();
+            throw new IOException("cannot open PagedBTree " + path + ": " + err);
+        }
+
+        long fsize = bt.file.Size();
+        if (exists && fsize >= (long)PAGE_SIZE) {
+            if (!bt.LoadMetaLocked()) {
+                bt.Close();
+                throw new IOException("corrupted PagedBTree header: " + path);
+            }
+        } else {
+            if (readOnly) {
+                bt.Close();
+                throw new IOException("truncated PagedBTree header: " + path);
+            }
+            bt.rootPageId = 0;
+            bt.pageCount = 1;
+            bt.entryCount = 0L;
+            bt.height = 0;
+            bt.WriteMetaLocked();
+        }
+        return bt;
+    }
+
+    public bool IsOpen() { return this.file != null && this.file.IsOpen(); }
+    public long Count() {
+        this.rwlock.EnterRead();
+        try { return this.entryCount; }
+        finally { this.rwlock.ExitRead(); }
+    }
+    public int Height() {
+        this.rwlock.EnterRead();
+        try { return this.height; }
+        finally { this.rwlock.ExitRead(); }
+    }
+    public int PageCount() {
+        this.rwlock.EnterRead();
+        try { return this.pageCount; }
+        finally { this.rwlock.ExitRead(); }
+    }
+    public long CacheHits() { return this.cache != null ? this.cache.TotalHits() : 0L; }
+    public long CacheMisses() { return this.cache != null ? this.cache.TotalMisses() : 0L; }
+
+    private long CacheKey(int pageId) {
+        return (this.cacheNs << 32) | ((long)pageId & 4294967295L);
+    }
+
+    // ---- 小端编解码辅助 ----
+
+    private static int ReadU16(byte[] b, int off) {
+        return ((int)b[off] & 255) | (((int)b[off + 1] & 255) << 8);
+    }
+
+    private static void WriteU16(byte[] b, int off, int v) {
+        b[off] = (byte)(v & 255);
+        b[off + 1] = (byte)((v >> 8) & 255);
+    }
+
+    private static int ReadI32(byte[] b, int off) {
+        return ((int)b[off] & 255)
+             | (((int)b[off + 1] & 255) << 8)
+             | (((int)b[off + 2] & 255) << 16)
+             | (((int)b[off + 3] & 255) << 24);
+    }
+
+    private static void WriteI32(byte[] b, int off, int v) {
+        b[off] = (byte)(v & 255);
+        b[off + 1] = (byte)((v >> 8) & 255);
+        b[off + 2] = (byte)((v >> 16) & 255);
+        b[off + 3] = (byte)((v >> 24) & 255);
+    }
+
+    private static long ReadI64(byte[] b, int off) {
+        return ((long)b[off] & 255L)
+             | (((long)b[off + 1] & 255L) << 8)
+             | (((long)b[off + 2] & 255L) << 16)
+             | (((long)b[off + 3] & 255L) << 24)
+             | (((long)b[off + 4] & 255L) << 32)
+             | (((long)b[off + 5] & 255L) << 40)
+             | (((long)b[off + 6] & 255L) << 48)
+             | (((long)b[off + 7] & 255L) << 56);
+    }
+
+    private static void WriteI64(byte[] b, int off, long v) {
+        b[off] = (byte)(v & 255L);
+        b[off + 1] = (byte)((v >> 8) & 255L);
+        b[off + 2] = (byte)((v >> 16) & 255L);
+        b[off + 3] = (byte)((v >> 24) & 255L);
+        b[off + 4] = (byte)((v >> 32) & 255L);
+        b[off + 5] = (byte)((v >> 40) & 255L);
+        b[off + 6] = (byte)((v >> 48) & 255L);
+        b[off + 7] = (byte)((v >> 56) & 255L);
+    }
+
+    private static int ComparePair(long k1, int id1, long k2, int id2) {
+        if (k1 < k2) { return -1; }
+        if (k1 > k2) { return 1; }
+        if (id1 < id2) { return -1; }
+        if (id1 > id2) { return 1; }
+        return 0;
+    }
+
+    private bool LoadMetaLocked() {
+        byte[] meta = new byte[PAGE_SIZE];
+        int got = this.file.ReadRaw(0L, (nint)meta, PAGE_SIZE);
+        if (got != PAGE_SIZE) { return false; }
+        if (meta[0] != (byte)'Z' || meta[1] != (byte)'B' || meta[2] != (byte)'P' || meta[3] != (byte)'T') {
+            return false;
+        }
+        int ver = ReadI32(meta, 4);
+        if (ver != VERSION) { return false; }
+        this.rootPageId = ReadI32(meta, 8);
+        this.pageCount = ReadI32(meta, 12);
+        this.entryCount = ReadI64(meta, 16);
+        this.height = ReadI32(meta, 24);
+        if (this.pageCount < 1 || this.rootPageId < 0 || this.rootPageId >= this.pageCount || this.entryCount < 0L) {
+            return false;
+        }
+        this.metaDirty = false;
+        return true;
+    }
+
+    private void WriteMetaLocked() {
+        byte[] meta = new byte[PAGE_SIZE];
+        meta[0] = (byte)'Z';
+        meta[1] = (byte)'B';
+        meta[2] = (byte)'P';
+        meta[3] = (byte)'T';
+        WriteI32(meta, 4, VERSION);
+        WriteI32(meta, 8, this.rootPageId);
+        WriteI32(meta, 12, this.pageCount);
+        WriteI64(meta, 16, this.entryCount);
+        WriteI32(meta, 24, this.height);
+        int wrote = this.file.WriteAt(0L, (nint)meta, PAGE_SIZE);
+        if (wrote != PAGE_SIZE) {
+            throw new IOException("failed to write PagedBTree meta page: " + this.file.GetError());
+        }
+        this.metaDirty = false;
+    }
+
+    private void ReadPageLocked(int pageId, byte[] dst) {
+        long ckey = this.CacheKey(pageId);
+        if (this.cache != null && this.cache.TryCopySlice(ckey, 0, (nint)dst, PAGE_SIZE)) {
+            return;
+        }
+        long off = (long)pageId * (long)PAGE_SIZE;
+        int got = this.file.ReadRaw(off, (nint)dst, PAGE_SIZE);
+        if (got != PAGE_SIZE) {
+            throw new IOException("failed to read PagedBTree page " + Convert.ToString(pageId));
+        }
+        if (this.cache != null) {
+            ByteBuffer bb = ByteBuffer.Alloc(PAGE_SIZE);
+            NativeMemory.Copy(bb.Raw(), (nint)dst, PAGE_SIZE);
+            bb.SetLength(PAGE_SIZE);
+            CachePin pin = this.cache.Insert(ckey, bb);
+            if (pin != null) { this.cache.Release(pin); }
+        }
+    }
+
+    private void WritePageLocked(int pageId, byte[] src) {
+        long off = (long)pageId * (long)PAGE_SIZE;
+        int wrote = this.file.WriteAt(off, (nint)src, PAGE_SIZE);
+        if (wrote != PAGE_SIZE) {
+            throw new IOException("failed to write PagedBTree page " + Convert.ToString(pageId));
+        }
+        if (this.cache != null) {
+            long ckey = this.CacheKey(pageId);
+            this.cache.Invalidate(ckey);
+            ByteBuffer bb = ByteBuffer.Alloc(PAGE_SIZE);
+            NativeMemory.Copy(bb.Raw(), (nint)src, PAGE_SIZE);
+            bb.SetLength(PAGE_SIZE);
+            CachePin pin = this.cache.Insert(ckey, bb);
+            if (pin != null) { this.cache.Release(pin); }
+        }
+    }
+
+    private int AllocPageLocked() {
+        int id = this.pageCount;
+        this.pageCount = this.pageCount + 1;
+        this.metaDirty = true;
+        return id;
+    }
+
+    // ---- 页内二分查找 ----
+
+    private static int LeafLowerBound(byte[] page, int count, long key, int rowId) {
+        int lo = 0;
+        int hi = count;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            int off = LEAF_HEADER_SIZE + mid * ENTRY_SIZE;
+            long mk = ReadI64(page, off);
+            int midId = ReadI32(page, off + 8);
+            if (ComparePair(mk, midId, key, rowId) < 0) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        return lo;
+    }
+
+    private static int InternalFindChildSlot(byte[] page, int count, long key, int rowId) {
+        int lo = 0;
+        int hi = count;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            int off = INTERNAL_KEYS_OFF + mid * ENTRY_SIZE;
+            long mk = ReadI64(page, off);
+            int midId = ReadI32(page, off + 8);
+            if (ComparePair(key, rowId, mk, midId) < 0) { hi = mid; }
+            else { lo = mid + 1; }
+        }
+        return lo;
+    }
+
+    // ---- 写入（支持叶分裂、内部分裂与根分裂）----
+
+    public void Insert(long key, int rowId) {
+        if (this.readOnly) { throw new InvalidOperationException("PagedBTree is read-only"); }
+        this.rwlock.EnterWrite();
+        try {
+            this.InsertLocked(key, rowId);
+        } finally {
+            this.rwlock.ExitWrite();
+        }
+    }
+
+    private void InsertLocked(long key, int rowId) {
+        if (this.rootPageId == 0) {
+            int rpid = this.AllocPageLocked();
+            byte[] leaf = new byte[PAGE_SIZE];
+            leaf[0] = (byte)PAGE_TYPE_LEAF;
+            WriteU16(leaf, 4, 1);
+            WriteI32(leaf, 8, 0);
+            WriteI32(leaf, 12, 0);
+            WriteI64(leaf, LEAF_HEADER_SIZE, key);
+            WriteI32(leaf, LEAF_HEADER_SIZE + 8, rowId);
+            this.WritePageLocked(rpid, leaf);
+            this.rootPageId = rpid;
+            this.height = 1;
+            this.entryCount = 1L;
+            this.metaDirty = true;
+            return;
+        }
+
+        int[] pathPages = new int[16];
+        int[] pathSlots = new int[16];
+        int depth = 0;
+        int curId = this.rootPageId;
+        byte[] page = new byte[PAGE_SIZE];
+
+        while (true) {
+            this.ReadPageLocked(curId, page);
+            int ptype = (int)page[0];
+            if (ptype == PAGE_TYPE_LEAF) { break; }
+            int kcnt = ReadU16(page, 4);
+            int slot = InternalFindChildSlot(page, kcnt, key, rowId);
+            pathPages[depth] = curId;
+            pathSlots[depth] = slot;
+            depth = depth + 1;
+            curId = ReadI32(page, INTERNAL_CHILDREN_OFF + slot * 4);
+        }
+
+        int lcnt = ReadU16(page, 4);
+        int pos = LeafLowerBound(page, lcnt, key, rowId);
+        if (pos < lcnt) {
+            int off = LEAF_HEADER_SIZE + pos * ENTRY_SIZE;
+            if (ReadI64(page, off) == key && ReadI32(page, off + 8) == rowId) {
+                return;
+            }
+        }
+
+        if (lcnt < LEAF_MAX) {
+            if (pos < lcnt) {
+                int srcOff = LEAF_HEADER_SIZE + pos * ENTRY_SIZE;
+                int moveBytes = (lcnt - pos) * ENTRY_SIZE;
+                Buffer.BlockCopy(page, srcOff, page, srcOff + ENTRY_SIZE, moveBytes);
+            }
+            int insOff = LEAF_HEADER_SIZE + pos * ENTRY_SIZE;
+            WriteI64(page, insOff, key);
+            WriteI32(page, insOff + 8, rowId);
+            WriteU16(page, 4, lcnt + 1);
+            this.WritePageLocked(curId, page);
+            this.entryCount = this.entryCount + 1L;
+            this.metaDirty = true;
+            return;
+        }
+
+        // 叶页已满：组装有序 (LEAF_MAX + 1) 数组后一分为二
+        int total = lcnt + 1;
+        byte[] merged = new byte[total * ENTRY_SIZE];
+        if (pos > 0) {
+            Buffer.BlockCopy(page, LEAF_HEADER_SIZE, merged, 0, pos * ENTRY_SIZE);
+        }
+        WriteI64(merged, pos * ENTRY_SIZE, key);
+        WriteI32(merged, pos * ENTRY_SIZE + 8, rowId);
+        if (pos < lcnt) {
+            Buffer.BlockCopy(page, LEAF_HEADER_SIZE + pos * ENTRY_SIZE, merged, (pos + 1) * ENTRY_SIZE, (lcnt - pos) * ENTRY_SIZE);
+        }
+
+        int leftCnt = total / 2;
+        int rightCnt = total - leftCnt;
+        int rightId = this.AllocPageLocked();
+        int oldNext = ReadI32(page, 8);
+
+        byte[] leftPage = new byte[PAGE_SIZE];
+        leftPage[0] = (byte)PAGE_TYPE_LEAF;
+        WriteU16(leftPage, 4, leftCnt);
+        WriteI32(leftPage, 8, rightId);
+        WriteI32(leftPage, 12, ReadI32(page, 12));
+        Buffer.BlockCopy(merged, 0, leftPage, LEAF_HEADER_SIZE, leftCnt * ENTRY_SIZE);
+
+        byte[] rightPage = new byte[PAGE_SIZE];
+        rightPage[0] = (byte)PAGE_TYPE_LEAF;
+        WriteU16(rightPage, 4, rightCnt);
+        WriteI32(rightPage, 8, oldNext);
+        WriteI32(rightPage, 12, curId);
+        Buffer.BlockCopy(merged, leftCnt * ENTRY_SIZE, rightPage, LEAF_HEADER_SIZE, rightCnt * ENTRY_SIZE);
+
+        this.WritePageLocked(curId, leftPage);
+        this.WritePageLocked(rightId, rightPage);
+
+        if (oldNext != 0) {
+            byte[] nextPage = new byte[PAGE_SIZE];
+            this.ReadPageLocked(oldNext, nextPage);
+            WriteI32(nextPage, 12, rightId);
+            this.WritePageLocked(oldNext, nextPage);
+        }
+
+        this.entryCount = this.entryCount + 1L;
+        this.metaDirty = true;
+
+        long promoKey = ReadI64(rightPage, LEAF_HEADER_SIZE);
+        int promoId = ReadI32(rightPage, LEAF_HEADER_SIZE + 8);
+        int leftChild = curId;
+        int rightChild = rightId;
+
+        while (depth > 0) {
+            depth = depth - 1;
+            int parentId = pathPages[depth];
+            int slot = pathSlots[depth];
+            byte[] parent = new byte[PAGE_SIZE];
+            this.ReadPageLocked(parentId, parent);
+            int pkcnt = ReadU16(parent, 4);
+
+            if (pkcnt < INTERNAL_MAX) {
+                if (slot < pkcnt) {
+                    Buffer.BlockCopy(parent, INTERNAL_KEYS_OFF + slot * ENTRY_SIZE,
+                        parent, INTERNAL_KEYS_OFF + (slot + 1) * ENTRY_SIZE, (pkcnt - slot) * ENTRY_SIZE);
+                    Buffer.BlockCopy(parent, INTERNAL_CHILDREN_OFF + (slot + 1) * 4,
+                        parent, INTERNAL_CHILDREN_OFF + (slot + 2) * 4, (pkcnt - slot) * 4);
+                }
+                WriteI64(parent, INTERNAL_KEYS_OFF + slot * ENTRY_SIZE, promoKey);
+                WriteI32(parent, INTERNAL_KEYS_OFF + slot * ENTRY_SIZE + 8, promoId);
+                WriteI32(parent, INTERNAL_CHILDREN_OFF + (slot + 1) * 4, rightChild);
+                WriteU16(parent, 4, pkcnt + 1);
+                this.WritePageLocked(parentId, parent);
+                return;
+            }
+
+            int kTotal = pkcnt + 1;
+            byte[] allKeys = new byte[kTotal * ENTRY_SIZE];
+            int[] allChildren = new int[kTotal + 1];
+            if (slot > 0) {
+                Buffer.BlockCopy(parent, INTERNAL_KEYS_OFF, allKeys, 0, slot * ENTRY_SIZE);
+            }
+            WriteI64(allKeys, slot * ENTRY_SIZE, promoKey);
+            WriteI32(allKeys, slot * ENTRY_SIZE + 8, promoId);
+            if (slot < pkcnt) {
+                Buffer.BlockCopy(parent, INTERNAL_KEYS_OFF + slot * ENTRY_SIZE,
+                    allKeys, (slot + 1) * ENTRY_SIZE, (pkcnt - slot) * ENTRY_SIZE);
+            }
+            for (int c = 0; c <= slot; c = c + 1) {
+                allChildren[c] = ReadI32(parent, INTERNAL_CHILDREN_OFF + c * 4);
+            }
+            allChildren[slot + 1] = rightChild;
+            for (int c = slot + 1; c <= pkcnt; c = c + 1) {
+                allChildren[c + 1] = ReadI32(parent, INTERNAL_CHILDREN_OFF + c * 4);
+            }
+
+            int mid = kTotal / 2;
+            long nextPromoKey = ReadI64(allKeys, mid * ENTRY_SIZE);
+            int nextPromoId = ReadI32(allKeys, mid * ENTRY_SIZE + 8);
+            int rKeys = kTotal - mid - 1;
+            int newIntId = this.AllocPageLocked();
+
+            byte[] leftInt = new byte[PAGE_SIZE];
+            leftInt[0] = (byte)PAGE_TYPE_INTERNAL;
+            WriteU16(leftInt, 4, mid);
+            Buffer.BlockCopy(allKeys, 0, leftInt, INTERNAL_KEYS_OFF, mid * ENTRY_SIZE);
+            for (int c = 0; c <= mid; c = c + 1) {
+                WriteI32(leftInt, INTERNAL_CHILDREN_OFF + c * 4, allChildren[c]);
+            }
+
+            byte[] rightInt = new byte[PAGE_SIZE];
+            rightInt[0] = (byte)PAGE_TYPE_INTERNAL;
+            WriteU16(rightInt, 4, rKeys);
+            Buffer.BlockCopy(allKeys, (mid + 1) * ENTRY_SIZE, rightInt, INTERNAL_KEYS_OFF, rKeys * ENTRY_SIZE);
+            for (int c = 0; c <= rKeys; c = c + 1) {
+                WriteI32(rightInt, INTERNAL_CHILDREN_OFF + c * 4, allChildren[mid + 1 + c]);
+            }
+
+            this.WritePageLocked(parentId, leftInt);
+            this.WritePageLocked(newIntId, rightInt);
+
+            promoKey = nextPromoKey;
+            promoId = nextPromoId;
+            leftChild = parentId;
+            rightChild = newIntId;
+        }
+
+        int newRootId = this.AllocPageLocked();
+        byte[] newRoot = new byte[PAGE_SIZE];
+        newRoot[0] = (byte)PAGE_TYPE_INTERNAL;
+        WriteU16(newRoot, 4, 1);
+        WriteI64(newRoot, INTERNAL_KEYS_OFF, promoKey);
+        WriteI32(newRoot, INTERNAL_KEYS_OFF + 8, promoId);
+        WriteI32(newRoot, INTERNAL_CHILDREN_OFF, leftChild);
+        WriteI32(newRoot, INTERNAL_CHILDREN_OFF + 4, rightChild);
+        this.WritePageLocked(newRootId, newRoot);
+        this.rootPageId = newRootId;
+        this.height = this.height + 1;
+        this.metaDirty = true;
+    }
+
+    // ---- 精确删除 (key, rowId) ----
+
+    public bool Delete(long key, int rowId) {
+        if (this.readOnly) { throw new InvalidOperationException("PagedBTree is read-only"); }
+        this.rwlock.EnterWrite();
+        try {
+            if (this.rootPageId == 0) { return false; }
+            int curId = this.rootPageId;
+            byte[] page = new byte[PAGE_SIZE];
+            while (true) {
+                this.ReadPageLocked(curId, page);
+                if ((int)page[0] == PAGE_TYPE_LEAF) { break; }
+                int kcnt = ReadU16(page, 4);
+                int slot = InternalFindChildSlot(page, kcnt, key, rowId);
+                curId = ReadI32(page, INTERNAL_CHILDREN_OFF + slot * 4);
+            }
+            int lcnt = ReadU16(page, 4);
+            int pos = LeafLowerBound(page, lcnt, key, rowId);
+            if (pos >= lcnt) { return false; }
+            int off = LEAF_HEADER_SIZE + pos * ENTRY_SIZE;
+            if (ReadI64(page, off) != key || ReadI32(page, off + 8) != rowId) {
+                return false;
+            }
+            if (pos + 1 < lcnt) {
+                Buffer.BlockCopy(page, off + ENTRY_SIZE, page, off, (lcnt - pos - 1) * ENTRY_SIZE);
+            }
+            WriteU16(page, 4, lcnt - 1);
+            this.WritePageLocked(curId, page);
+            if (this.entryCount > 0L) { this.entryCount = this.entryCount - 1L; }
+            this.metaDirty = true;
+            return true;
+        } finally {
+            this.rwlock.ExitWrite();
+        }
+    }
+
+    // ---- 等值查找与闭区间范围扫描（走 64 分片 BlockCache 零分配直读）----
+
+    public List<int> Find(long key) {
+        return this.Range(key, key);
+    }
+
+    public List<int> Range(long lo, long hi) {
+        List<int> res = new List<int>();
+        if (lo > hi) { return res; }
+        this.rwlock.EnterRead();
+        try {
+            if (this.rootPageId == 0) { return res; }
+            int curId = this.rootPageId;
+            byte[] page = new byte[PAGE_SIZE];
+            while (true) {
+                this.ReadPageLocked(curId, page);
+                if ((int)page[0] == PAGE_TYPE_LEAF) { break; }
+                int kcnt = ReadU16(page, 4);
+                int slot = InternalFindChildSlot(page, kcnt, lo, -2147483648);
+                curId = ReadI32(page, INTERNAL_CHILDREN_OFF + slot * 4);
+            }
+
+            bool firstLeaf = true;
+            while (curId != 0) {
+                if (!firstLeaf) { this.ReadPageLocked(curId, page); }
+                int lcnt = ReadU16(page, 4);
+                int start = firstLeaf ? LeafLowerBound(page, lcnt, lo, -2147483648) : 0;
+                firstLeaf = false;
+                for (int i = start; i < lcnt; i = i + 1) {
+                    int off = LEAF_HEADER_SIZE + i * ENTRY_SIZE;
+                    long k = ReadI64(page, off);
+                    if (k > hi) { return res; }
+                    if (k >= lo) { res.Add(ReadI32(page, off + 8)); }
+                }
+                curId = ReadI32(page, 8);
+            }
+            return res;
+        } finally {
+            this.rwlock.ExitRead();
+        }
+    }
+
+    public void Flush() {
+        if (this.readOnly) { return; }
+        this.rwlock.EnterWrite();
+        try {
+            if (this.file != null && this.file.IsOpen()) {
+                if (this.metaDirty) { this.WriteMetaLocked(); }
+                this.file.Sync();
+            }
+        } finally {
+            this.rwlock.ExitWrite();
+        }
+    }
+
+    public void Close() {
+        if (this.rwlock != null) {
+            this.rwlock.EnterWrite();
+            try {
+                if (this.file != null && this.file.IsOpen()) {
+                    if (!this.readOnly && this.metaDirty) { this.WriteMetaLocked(); }
+                    this.file.Close();
+                }
+                this.file = null;
+                if (this.ownsCache && this.cache != null) {
+                    this.cache.Close();
+                    this.cache = null;
+                }
+            } finally {
+                this.rwlock.ExitWrite();
+            }
+            this.rwlock.Close();
+            this.rwlock = null;
+        } else {
+            if (this.file != null) { this.file.Close(); this.file = null; }
+            if (this.ownsCache && this.cache != null) { this.cache.Close(); this.cache = null; }
+        }
+    }
+}
