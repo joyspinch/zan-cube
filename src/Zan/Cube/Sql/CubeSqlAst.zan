@@ -1,0 +1,262 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Cube;
+
+// SQL 字面量或参数占位符值节点
+public class CubeSqlVal {
+    public static const int KIND_NULL = 0;
+    public static const int KIND_INT = 1;
+    public static const int KIND_DOUBLE = 2;
+    public static const int KIND_TEXT = 3;
+    public static const int KIND_PARAM = 4;
+
+    public int kind;
+    public long ival;
+    public double dval;
+    public string sval;
+    public int paramIdx;
+
+    public CubeSqlVal() {
+        this.kind = CubeSqlVal.KIND_NULL;
+        this.ival = 0L;
+        this.dval = 0.0;
+        this.sval = "";
+        this.paramIdx = -1;
+    }
+
+    public static CubeSqlVal NullVal() {
+        return new CubeSqlVal();
+    }
+
+    public static CubeSqlVal IntVal(long v) {
+        CubeSqlVal x = new CubeSqlVal();
+        x.kind = CubeSqlVal.KIND_INT;
+        x.ival = v;
+        return x;
+    }
+
+    public static CubeSqlVal DoubleVal(double v) {
+        CubeSqlVal x = new CubeSqlVal();
+        x.kind = CubeSqlVal.KIND_DOUBLE;
+        x.dval = v;
+        return x;
+    }
+
+    public static CubeSqlVal TextVal(string v) {
+        CubeSqlVal x = new CubeSqlVal();
+        x.kind = CubeSqlVal.KIND_TEXT;
+        x.sval = v != null ? v : "";
+        return x;
+    }
+
+    public static CubeSqlVal ParamVal(int idx) {
+        CubeSqlVal x = new CubeSqlVal();
+        x.kind = CubeSqlVal.KIND_PARAM;
+        x.paramIdx = idx;
+        return x;
+    }
+}
+
+// CREATE TABLE 列定义
+public class CubeSqlColDef {
+    public string name;
+    public int dataType; // RecordDataType.*
+    public int fixedLen;
+    public bool isPrimaryKey;
+    public bool autoIncrement;
+
+    public CubeSqlColDef(string name, int dataType, int fixedLen, bool isPrimaryKey, bool autoIncrement) {
+        this.name = name != null ? name : "";
+        this.dataType = dataType;
+        this.fixedLen = fixedLen;
+        this.isPrimaryKey = isPrimaryKey;
+        this.autoIncrement = autoIncrement;
+    }
+}
+
+// UPDATE SET 赋值项（支持 col = val 以及 col = col +/-/* val）
+public class CubeSqlSetItem {
+    public static const int ARITH_NONE = 0;
+    public static const int ARITH_ADD = 1;
+    public static const int ARITH_SUB = 2;
+    public static const int ARITH_MUL = 3;
+
+    public string colName;
+    public CubeSqlVal val;
+    public int arithOp;
+    public string arithBaseCol;
+
+    public CubeSqlSetItem(string colName, CubeSqlVal val, int arithOp, string arithBaseCol) {
+        this.colName = colName != null ? colName : "";
+        this.val = val;
+        this.arithOp = arithOp;
+        this.arithBaseCol = arithBaseCol != null ? arithBaseCol : "";
+    }
+}
+
+// WHERE 条件谓词树
+public class CubeSqlPred {
+    public static const int PRED_CMP = 0;
+    public static const int PRED_AND = 1;
+    public static const int PRED_OR = 2;
+    public static const int PRED_NOT = 3;
+    public static const int PRED_BETWEEN = 4;
+    public static const int PRED_IN = 5;
+    public static const int PRED_IS_NULL = 6;
+    public static const int PRED_IS_NOT_NULL = 7;
+    public static const int PRED_LIKE = 8;
+
+    public static const int OP_EQ = 0;
+    public static const int OP_NE = 1;
+    public static const int OP_LT = 2;
+    public static const int OP_LE = 3;
+    public static const int OP_GT = 4;
+    public static const int OP_GE = 5;
+
+    public int kind;
+    public string col;
+    public int op;
+    public CubeSqlVal? val;
+    public CubeSqlVal? val2;
+    public List<CubeSqlVal>? inVals;
+    public CubeSqlPred? left;
+    public CubeSqlPred? right;
+
+    public CubeSqlPred(int kind) {
+        this.kind = kind;
+        this.col = "";
+        this.op = CubeSqlPred.OP_EQ;
+        this.val = null;
+        this.val2 = null;
+        this.inVals = null;
+        this.left = null;
+        this.right = null;
+    }
+}
+
+// SELECT 投影项
+public class CubeSqlSelectItem {
+    public static const int SEL_STAR = 0;
+    public static const int SEL_COL = 1;
+    public static const int SEL_COUNT_STAR = 2;
+    public static const int SEL_COUNT_COL = 3;
+    public static const int SEL_SUM = 4;
+    public static const int SEL_AVG = 5;
+    public static const int SEL_MIN = 6;
+    public static const int SEL_MAX = 7;
+    public static const int SEL_CONST_INT = 8;
+    public static const int SEL_CONST_TEXT = 9;
+
+    public int kind;
+    public string colName;
+    public string alias;
+    public long constInt;
+    public string constText;
+
+    public CubeSqlSelectItem(int kind, string colName, string alias) {
+        this.kind = kind;
+        this.colName = colName != null ? colName : "";
+        this.alias = alias != null ? alias : "";
+        this.constInt = 0L;
+        this.constText = "";
+    }
+}
+
+// ORDER BY 排序项
+public class CubeSqlOrderItem {
+    public string colName;
+    public bool desc;
+
+    public CubeSqlOrderItem(string colName, bool desc) {
+        this.colName = colName != null ? colName : "";
+        this.desc = desc;
+    }
+}
+
+// 预编译 SQL 语句执行计划（单连接缓存复用，消除重复词法与语法解析开销）
+public class CubeSqlPlan {
+    public static const int STMT_NOOP = 0;
+    public static const int STMT_CREATE_TABLE = 1;
+    public static const int STMT_DROP_TABLE = 2;
+    public static const int STMT_CREATE_INDEX = 3;
+    public static const int STMT_DROP_INDEX = 4;
+    public static const int STMT_INSERT = 5;
+    public static const int STMT_UPDATE = 6;
+    public static const int STMT_DELETE = 7;
+    public static const int STMT_SELECT = 8;
+    public static const int STMT_BEGIN = 9;
+    public static const int STMT_COMMIT = 10;
+    public static const int STMT_ROLLBACK = 11;
+    public static const int STMT_PRAGMA = 12;
+
+    public int stmtKind;
+    public string tableName;
+    public string indexName;
+    public string indexCol;
+    public bool ifNotExists;
+    public bool ifExists;
+    public bool orReplace;
+    public bool orIgnore;
+    public bool distinct;
+    public List<CubeSqlColDef>? colDefs;
+    public List<string>? insertCols;
+    public List<List<CubeSqlVal>>? insertRows;
+    public List<CubeSqlSetItem>? setItems;
+    public List<CubeSqlSelectItem>? selectItems;
+    public CubeSqlPred? wherePred;
+    public string groupByCol;
+    public List<CubeSqlOrderItem>? orderItems;
+    public bool hasLimit;
+    public CubeSqlVal? limitVal;
+    public bool hasOffset;
+    public CubeSqlVal? offsetVal;
+    public string pragmaName;
+    public string pragmaVal;
+
+    // 预分析快路径标记（编译期判定，执行期零分支解析）
+    public bool hasAggregate;
+    public bool fastPkEq;
+    public CubeSqlVal? fastPkVal;
+    public bool fastColEq;
+    public string fastIdxCol;
+    public CubeSqlVal? fastIdxVal;
+    public bool fastColRange;
+    public CubeSqlVal? fastIdxLo;
+    public CubeSqlVal? fastIdxHi;
+
+    public CubeSqlPlan(int stmtKind) {
+        this.stmtKind = stmtKind;
+        this.tableName = "";
+        this.indexName = "";
+        this.indexCol = "";
+        this.ifNotExists = false;
+        this.ifExists = false;
+        this.orReplace = false;
+        this.orIgnore = false;
+        this.distinct = false;
+        this.colDefs = null;
+        this.insertCols = null;
+        this.insertRows = null;
+        this.setItems = null;
+        this.selectItems = null;
+        this.wherePred = null;
+        this.groupByCol = "";
+        this.orderItems = null;
+        this.hasLimit = false;
+        this.limitVal = null;
+        this.hasOffset = false;
+        this.offsetVal = null;
+        this.pragmaName = "";
+        this.pragmaVal = "";
+        this.hasAggregate = false;
+        this.fastPkEq = false;
+        this.fastPkVal = null;
+        this.fastColEq = false;
+        this.fastIdxCol = "";
+        this.fastIdxVal = null;
+        this.fastColRange = false;
+        this.fastIdxLo = null;
+        this.fastIdxHi = null;
+    }
+}

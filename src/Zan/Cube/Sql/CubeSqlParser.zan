@@ -1,0 +1,927 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// 轻量 SQLite 方言词法与递归下降解析器（支持语句缓存复用、参数占位符与快路径预分析）
+public class CubeSqlParser {
+    private static const int TOK_EOF = 0;
+    private static const int TOK_IDENT = 1;
+    private static const int TOK_INT = 2;
+    private static const int TOK_FLOAT = 3;
+    private static const int TOK_STR = 4;
+    private static const int TOK_PARAM = 5;
+    private static const int TOK_PUNCT = 6;
+
+    private string src;
+    private int len;
+    private int pos;
+    private int curKind;
+    private string curText;
+    private string curUpper;
+    private long curInt;
+    private double curFloat;
+    private int curParamIdx;
+    private int nextParamIdx;
+
+    private CubeSqlParser(string sql) {
+        this.src = sql != null ? sql : "";
+        this.len = this.src.Length;
+        this.pos = 0;
+        this.curKind = CubeSqlParser.TOK_EOF;
+        this.curText = "";
+        this.curUpper = "";
+        this.curInt = 0L;
+        this.curFloat = 0.0;
+        this.curParamIdx = -1;
+        this.nextParamIdx = 0;
+        this.Advance();
+    }
+
+    internal static string AsciiUpper(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        int n = s.Length;
+        bool hasLower = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 97 && c <= 122) { hasLower = true; break; }
+        }
+        if (!hasLower) { return s; }
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 97 && c <= 122) { c = c - 32; }
+            b[i] = (byte)c;
+        }
+        return b.ToStr(0, n);
+    }
+
+    internal static string AsciiLower(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        int n = s.Length;
+        bool hasUpper = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 65 && c <= 90) { hasUpper = true; break; }
+        }
+        if (!hasUpper) { return s; }
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            b[i] = (byte)c;
+        }
+        return b.ToStr(0, n);
+    }
+
+    private static bool IsIdentStart(int c) {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128;
+    }
+
+    private static bool IsIdentCont(int c) {
+        return CubeSqlParser.IsIdentStart(c) || (c >= 48 && c <= 57);
+    }
+
+    // 按顶层分号拆分多语句 SQL（忽略引号与注释中的分号）
+    public static List<string> SplitStatements(string sql) {
+        List<string> outList = new List<string>();
+        if (sql == null || sql.Length == 0) { return outList; }
+        int n = sql.Length;
+        int start = 0;
+        bool inSingle = false;
+        bool inDouble = false;
+        int i = 0;
+        while (i < n) {
+            int c = sql[i] & 255;
+            if (inSingle) {
+                if (c == 39) {
+                    if (i + 1 < n && (sql[i + 1] & 255) == 39) { i = i + 2; continue; }
+                    inSingle = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inDouble) {
+                if (c == 34) { inDouble = false; }
+                i = i + 1;
+                continue;
+            }
+            if (c == 39) { inSingle = true; i = i + 1; continue; }
+            if (c == 34) { inDouble = true; i = i + 1; continue; }
+            if (c == 45 && i + 1 < n && (sql[i + 1] & 255) == 45) {
+                i = i + 2;
+                while (i < n && (sql[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            if (c == 47 && i + 1 < n && (sql[i + 1] & 255) == 42) {
+                i = i + 2;
+                while (i + 1 < n && !((sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47)) { i = i + 1; }
+                if (i + 1 < n) { i = i + 2; }
+                continue;
+            }
+            if (c == 59) {
+                string part = sql.Substring(start, i - start).Trim();
+                if (part.Length > 0) { outList.Add(part); }
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        if (start < n) {
+            string tail = sql.Substring(start, n - start).Trim();
+            if (tail.Length > 0) { outList.Add(tail); }
+        }
+        return outList;
+    }
+
+    public static CubeSqlPlan ParseSingle(string sql) {
+        CubeSqlParser p = new CubeSqlParser(sql);
+        CubeSqlPlan plan = p.ParseStatement();
+        CubeSqlParser.AnalyzeFastPaths(plan);
+        return plan;
+    }
+
+    private void SyntaxError(string msg) {
+        throw new DbException("CubeSql syntax error: " + msg, 1, DbProvider.SQLite);
+    }
+
+    private void SkipWhitespaceAndComments() {
+        while (this.pos < this.len) {
+            int c = this.src[this.pos] & 255;
+            if (c <= 32) {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if (c == 45 && this.pos + 1 < this.len && (this.src[this.pos + 1] & 255) == 45) {
+                this.pos = this.pos + 2;
+                while (this.pos < this.len && (this.src[this.pos] & 255) != 10) {
+                    this.pos = this.pos + 1;
+                }
+                continue;
+            }
+            if (c == 47 && this.pos + 1 < this.len && (this.src[this.pos + 1] & 255) == 42) {
+                this.pos = this.pos + 2;
+                while (this.pos + 1 < this.len && !((this.src[this.pos] & 255) == 42 && (this.src[this.pos + 1] & 255) == 47)) {
+                    this.pos = this.pos + 1;
+                }
+                if (this.pos + 1 < this.len) { this.pos = this.pos + 2; }
+                continue;
+            }
+            break;
+        }
+    }
+
+    private void Advance() {
+        this.SkipWhitespaceAndComments();
+        this.curText = "";
+        this.curUpper = "";
+        this.curInt = 0L;
+        this.curFloat = 0.0;
+        this.curParamIdx = -1;
+        if (this.pos >= this.len) {
+            this.curKind = CubeSqlParser.TOK_EOF;
+            return;
+        }
+        int c = this.src[this.pos] & 255;
+
+        // 单引号字符串字面量
+        if (c == 39) {
+            this.pos = this.pos + 1;
+            StringBuilder sb = new StringBuilder();
+            while (this.pos < this.len) {
+                int ch = this.src[this.pos] & 255;
+                if (ch == 39) {
+                    if (this.pos + 1 < this.len && (this.src[this.pos + 1] & 255) == 39) {
+                        sb.Append("'");
+                        this.pos = this.pos + 2;
+                        continue;
+                    }
+                    this.pos = this.pos + 1;
+                    break;
+                }
+                sb.Append(this.src.Substring(this.pos, 1));
+                this.pos = this.pos + 1;
+            }
+            this.curKind = CubeSqlParser.TOK_STR;
+            this.curText = sb.ToString();
+            return;
+        }
+
+        // 双引号/反引号/方括号标识符
+        if (c == 34 || c == 96 || c == 91) {
+            int closeCh = c == 91 ? 93 : c;
+            this.pos = this.pos + 1;
+            int start = this.pos;
+            while (this.pos < this.len && (this.src[this.pos] & 255) != closeCh) {
+                this.pos = this.pos + 1;
+            }
+            this.curText = this.src.Substring(start, this.pos - start);
+            if (this.pos < this.len) { this.pos = this.pos + 1; }
+            this.curUpper = CubeSqlParser.AsciiUpper(this.curText);
+            this.curKind = CubeSqlParser.TOK_IDENT;
+            return;
+        }
+
+        // 参数占位符 ?, ?N, @name, :name, $name
+        if (c == 63) {
+            this.pos = this.pos + 1;
+            int dStart = this.pos;
+            while (this.pos < this.len && (this.src[this.pos] & 255) >= 48 && (this.src[this.pos] & 255) <= 57) {
+                this.pos = this.pos + 1;
+            }
+            this.curKind = CubeSqlParser.TOK_PARAM;
+            if (this.pos > dStart) {
+                int explicitOne = Convert.ToInt(this.src.Substring(dStart, this.pos - dStart));
+                this.curParamIdx = explicitOne > 0 ? explicitOne - 1 : 0;
+                if (this.curParamIdx + 1 > this.nextParamIdx) { this.nextParamIdx = this.curParamIdx + 1; }
+            } else {
+                this.curParamIdx = this.nextParamIdx;
+                this.nextParamIdx = this.nextParamIdx + 1;
+            }
+            return;
+        }
+        if ((c == 64 || c == 58 || c == 36) && this.pos + 1 < this.len && CubeSqlParser.IsIdentStart(this.src[this.pos + 1] & 255)) {
+            this.pos = this.pos + 1;
+            while (this.pos < this.len && CubeSqlParser.IsIdentCont(this.src[this.pos] & 255)) {
+                this.pos = this.pos + 1;
+            }
+            this.curKind = CubeSqlParser.TOK_PARAM;
+            this.curParamIdx = this.nextParamIdx;
+            this.nextParamIdx = this.nextParamIdx + 1;
+            return;
+        }
+
+        // 数字字面量
+        if (c >= 48 && c <= 57) {
+            int start = this.pos;
+            bool isFloat = false;
+            while (this.pos < this.len && (this.src[this.pos] & 255) >= 48 && (this.src[this.pos] & 255) <= 57) {
+                this.pos = this.pos + 1;
+            }
+            if (this.pos < this.len && (this.src[this.pos] & 255) == 46) {
+                isFloat = true;
+                this.pos = this.pos + 1;
+                while (this.pos < this.len && (this.src[this.pos] & 255) >= 48 && (this.src[this.pos] & 255) <= 57) {
+                    this.pos = this.pos + 1;
+                }
+            }
+            this.curText = this.src.Substring(start, this.pos - start);
+            if (isFloat) {
+                this.curKind = CubeSqlParser.TOK_FLOAT;
+                this.curFloat = this.curText.ToDouble();
+            } else {
+                this.curKind = CubeSqlParser.TOK_INT;
+                this.curInt = Convert.ToInt64(this.curText);
+            }
+            return;
+        }
+
+        // 标识符或关键字
+        if (CubeSqlParser.IsIdentStart(c)) {
+            int start = this.pos;
+            while (this.pos < this.len && CubeSqlParser.IsIdentCont(this.src[this.pos] & 255)) {
+                this.pos = this.pos + 1;
+            }
+            this.curText = this.src.Substring(start, this.pos - start);
+            this.curUpper = CubeSqlParser.AsciiUpper(this.curText);
+            this.curKind = CubeSqlParser.TOK_IDENT;
+            return;
+        }
+
+        // 双字符运算符 <=, >=, !=, <>
+        if (this.pos + 1 < this.len) {
+            int c2 = this.src[this.pos + 1] & 255;
+            if ((c == 60 && (c2 == 61 || c2 == 62)) || (c == 62 && c2 == 61) || (c == 33 && c2 == 61)) {
+                this.curText = this.src.Substring(this.pos, 2);
+                this.pos = this.pos + 2;
+                this.curKind = CubeSqlParser.TOK_PUNCT;
+                return;
+            }
+        }
+
+        // 单字符标点/运算符
+        this.curText = this.src.Substring(this.pos, 1);
+        this.pos = this.pos + 1;
+        this.curKind = CubeSqlParser.TOK_PUNCT;
+    }
+
+    private bool IsKw(string kw) {
+        return this.curKind == CubeSqlParser.TOK_IDENT && this.curUpper == kw;
+    }
+
+    private bool MatchKw(string kw) {
+        if (this.IsKw(kw)) { this.Advance(); return true; }
+        return false;
+    }
+
+    private bool IsPunct(string p) {
+        return this.curKind == CubeSqlParser.TOK_PUNCT && this.curText == p;
+    }
+
+    private bool MatchPunct(string p) {
+        if (this.IsPunct(p)) { this.Advance(); return true; }
+        return false;
+    }
+
+    private void ExpectPunct(string p) {
+        if (!this.MatchPunct(p)) { this.SyntaxError("expected '" + p + "', got '" + this.curText + "'"); }
+    }
+
+    private string ExpectIdent() {
+        if (this.curKind != CubeSqlParser.TOK_IDENT) {
+            this.SyntaxError("expected identifier, got '" + this.curText + "'");
+        }
+        string name = this.curText;
+        this.Advance();
+        // 支持 schema.table 形式，取最后一段
+        if (this.MatchPunct(".")) {
+            if (this.curKind != CubeSqlParser.TOK_IDENT) {
+                this.SyntaxError("expected identifier after '.'");
+            }
+            name = this.curText;
+            this.Advance();
+        }
+        return name;
+    }
+
+    private CubeSqlPlan ParseStatement() {
+        while (this.MatchPunct(";")) { }
+        if (this.curKind == CubeSqlParser.TOK_EOF) {
+            return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);
+        }
+        if (this.MatchKw("SELECT")) { return this.ParseSelect(); }
+        if (this.MatchKw("INSERT")) { return this.ParseInsert(); }
+        if (this.MatchKw("REPLACE")) { return this.ParseInsertReplace(); }
+        if (this.MatchKw("UPDATE")) { return this.ParseUpdate(); }
+        if (this.MatchKw("DELETE")) { return this.ParseDelete(); }
+        if (this.MatchKw("CREATE")) { return this.ParseCreate(); }
+        if (this.MatchKw("DROP")) { return this.ParseDrop(); }
+        if (this.MatchKw("BEGIN")) {
+            this.MatchKw("DEFERRED");
+            this.MatchKw("IMMEDIATE");
+            this.MatchKw("EXCLUSIVE");
+            this.MatchKw("TRANSACTION");
+            return new CubeSqlPlan(CubeSqlPlan.STMT_BEGIN);
+        }
+        if (this.MatchKw("COMMIT") || this.MatchKw("END")) {
+            this.MatchKw("TRANSACTION");
+            return new CubeSqlPlan(CubeSqlPlan.STMT_COMMIT);
+        }
+        if (this.MatchKw("ROLLBACK")) {
+            this.MatchKw("TRANSACTION");
+            return new CubeSqlPlan(CubeSqlPlan.STMT_ROLLBACK);
+        }
+        if (this.MatchKw("PRAGMA")) { return this.ParsePragma(); }
+        if (this.MatchKw("SAVEPOINT") || this.MatchKw("RELEASE") || this.MatchKw("VACUUM")) {
+            return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);
+        }
+        this.SyntaxError("unsupported SQL statement starting with '" + this.curText + "'");
+        return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);
+    }
+
+    private CubeSqlPlan ParsePragma() {
+        CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_PRAGMA);
+        if (this.curKind == CubeSqlParser.TOK_IDENT) {
+            plan.pragmaName = CubeSqlParser.AsciiLower(this.curText);
+            this.Advance();
+        }
+        if (this.MatchPunct("=")) {
+            if (this.curKind == CubeSqlParser.TOK_IDENT || this.curKind == CubeSqlParser.TOK_STR || this.curKind == CubeSqlParser.TOK_INT) {
+                plan.pragmaVal = this.curText;
+                this.Advance();
+            } else if (this.MatchPunct("-")) {
+                plan.pragmaVal = "-" + this.curText;
+                this.Advance();
+            }
+        } else if (this.MatchPunct("(")) {
+            if (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                plan.pragmaVal = this.curText;
+                this.Advance();
+            }
+            this.MatchPunct(")");
+        }
+        return plan;
+    }
+
+    private CubeSqlPlan ParseCreate() {
+        bool uniqueIdx = this.MatchKw("UNIQUE");
+        if (this.MatchKw("INDEX")) {
+            CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_CREATE_INDEX);
+            if (this.MatchKw("IF")) {
+                this.MatchKw("NOT");
+                this.MatchKw("EXISTS");
+                plan.ifNotExists = true;
+            }
+            plan.indexName = this.ExpectIdent();
+            if (!this.MatchKw("ON")) { this.SyntaxError("expected ON in CREATE INDEX"); }
+            plan.tableName = this.ExpectIdent();
+            this.ExpectPunct("(");
+            plan.indexCol = this.ExpectIdent();
+            this.MatchKw("ASC");
+            this.MatchKw("DESC");
+            this.ExpectPunct(")");
+            return plan;
+        }
+        if (uniqueIdx) { this.SyntaxError("expected INDEX after UNIQUE"); }
+        this.MatchKw("TEMP");
+        this.MatchKw("TEMPORARY");
+        if (!this.MatchKw("TABLE")) { this.SyntaxError("expected TABLE or INDEX after CREATE"); }
+
+        CubeSqlPlan tplan = new CubeSqlPlan(CubeSqlPlan.STMT_CREATE_TABLE);
+        if (this.MatchKw("IF")) {
+            this.MatchKw("NOT");
+            this.MatchKw("EXISTS");
+            tplan.ifNotExists = true;
+        }
+        tplan.tableName = this.ExpectIdent();
+        this.ExpectPunct("(");
+        List<CubeSqlColDef> cols = new List<CubeSqlColDef>();
+        while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+            // 跳过表级约束 PRIMARY KEY(...), UNIQUE(...), FOREIGN KEY(...), CHECK(...)
+            if (this.IsKw("PRIMARY") || this.IsKw("UNIQUE") || this.IsKw("FOREIGN") || this.IsKw("CHECK") || this.IsKw("CONSTRAINT")) {
+                int depth = 0;
+                while (this.curKind != CubeSqlParser.TOK_EOF) {
+                    if (this.IsPunct("(")) { depth = depth + 1; this.Advance(); continue; }
+                    if (this.IsPunct(")")) {
+                        if (depth == 0) { break; }
+                        depth = depth - 1;
+                        this.Advance();
+                        continue;
+                    }
+                    if (depth == 0 && this.IsPunct(",")) { break; }
+                    this.Advance();
+                }
+                this.MatchPunct(",");
+                continue;
+            }
+            string colName = this.ExpectIdent();
+            int dt = RecordDataType.VarStr;
+            int flen = 0;
+            if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("PRIMARY") && !this.IsKw("NOT") && !this.IsKw("NULL") && !this.IsKw("DEFAULT") && !this.IsKw("UNIQUE")) {
+                string tname = this.curUpper;
+                this.Advance();
+                int typeLen = 0;
+                if (this.MatchPunct("(")) {
+                    if (this.curKind == CubeSqlParser.TOK_INT) {
+                        typeLen = (int)this.curInt;
+                        this.Advance();
+                    }
+                    while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) { this.Advance(); }
+                    this.MatchPunct(")");
+                }
+                if (tname == "INT" || tname == "INTEGER" || tname == "BIGINT" || tname == "SMALLINT" || tname == "TINYINT" || tname == "INT64" || tname == "INT32") {
+                    dt = RecordDataType.Int64;
+                } else if (tname == "REAL" || tname == "DOUBLE" || tname == "FLOAT" || tname == "NUMERIC" || tname == "DECIMAL") {
+                    dt = RecordDataType.Float64;
+                } else if (tname == "BOOL" || tname == "BOOLEAN") {
+                    dt = RecordDataType.Bool;
+                } else if (tname == "BLOB") {
+                    dt = RecordDataType.Blob;
+                } else if ((tname == "CHAR" || tname == "VARCHAR" || tname == "TEXT") && typeLen > 0 && typeLen <= 64) {
+                    dt = RecordDataType.FixedStr;
+                    flen = typeLen;
+                } else {
+                    dt = RecordDataType.VarStr;
+                }
+            }
+            bool isPk = false;
+            bool autoInc = false;
+            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(",") && !this.IsPunct(")")) {
+                if (this.MatchKw("PRIMARY")) {
+                    this.MatchKw("KEY");
+                    isPk = true;
+                } else if (this.MatchKw("AUTOINCREMENT")) {
+                    autoInc = true;
+                } else if (this.MatchKw("DEFAULT")) {
+                    if (this.MatchPunct("(")) {
+                        int d = 1;
+                        while (this.curKind != CubeSqlParser.TOK_EOF && d > 0) {
+                            if (this.IsPunct("(")) { d = d + 1; }
+                            else if (this.IsPunct(")")) { d = d - 1; }
+                            this.Advance();
+                        }
+                    } else {
+                        this.MatchPunct("-");
+                        this.Advance();
+                    }
+                } else {
+                    this.Advance();
+                }
+            }
+            cols.Add(new CubeSqlColDef(colName, dt, flen, isPk, autoInc));
+            this.MatchPunct(",");
+        }
+        this.ExpectPunct(")");
+        tplan.colDefs = cols;
+        return tplan;
+    }
+
+    private CubeSqlPlan ParseDrop() {
+        if (this.MatchKw("TABLE")) {
+            CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_DROP_TABLE);
+            if (this.MatchKw("IF")) { this.MatchKw("EXISTS"); plan.ifExists = true; }
+            plan.tableName = this.ExpectIdent();
+            return plan;
+        }
+        if (this.MatchKw("INDEX")) {
+            CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_DROP_INDEX);
+            if (this.MatchKw("IF")) { this.MatchKw("EXISTS"); plan.ifExists = true; }
+            plan.indexName = this.ExpectIdent();
+            return plan;
+        }
+        this.SyntaxError("expected TABLE or INDEX after DROP");
+        return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);
+    }
+
+    private CubeSqlPlan ParseInsertReplace() {
+        CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_INSERT);
+        plan.orReplace = true;
+        this.MatchKw("INTO");
+        return this.ParseInsertRest(plan);
+    }
+
+    private CubeSqlPlan ParseInsert() {
+        CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_INSERT);
+        if (this.MatchKw("OR")) {
+            if (this.MatchKw("REPLACE")) { plan.orReplace = true; }
+            else if (this.MatchKw("IGNORE")) { plan.orIgnore = true; }
+            else { this.Advance(); }
+        }
+        if (!this.MatchKw("INTO")) { this.SyntaxError("expected INTO in INSERT"); }
+        return this.ParseInsertRest(plan);
+    }
+
+    private CubeSqlPlan ParseInsertRest(CubeSqlPlan plan) {
+        plan.tableName = this.ExpectIdent();
+        if (this.MatchPunct("(")) {
+            List<string> cols = new List<string>();
+            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                cols.Add(this.ExpectIdent());
+                this.MatchPunct(",");
+            }
+            this.ExpectPunct(")");
+            plan.insertCols = cols;
+        }
+        if (!this.MatchKw("VALUES")) { this.SyntaxError("expected VALUES in INSERT"); }
+        List<List<CubeSqlVal>> rows = new List<List<CubeSqlVal>>();
+        while (true) {
+            this.ExpectPunct("(");
+            List<CubeSqlVal> vals = new List<CubeSqlVal>();
+            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                vals.Add(this.ParseVal());
+                this.MatchPunct(",");
+            }
+            this.ExpectPunct(")");
+            rows.Add(vals);
+            if (!this.MatchPunct(",")) { break; }
+        }
+        plan.insertRows = rows;
+        return plan;
+    }
+
+    private CubeSqlPlan ParseUpdate() {
+        CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_UPDATE);
+        if (this.MatchKw("OR")) { this.Advance(); }
+        plan.tableName = this.ExpectIdent();
+        if (!this.MatchKw("SET")) { this.SyntaxError("expected SET in UPDATE"); }
+        List<CubeSqlSetItem> items = new List<CubeSqlSetItem>();
+        while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsKw("WHERE") && !this.IsPunct(";")) {
+            string col = this.ExpectIdent();
+            this.ExpectPunct("=");
+            // 检测 col = baseCol +/-/* val 算术更新模式
+            if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("NULL") && !this.IsKw("TRUE") && !this.IsKw("FALSE")) {
+                string baseCol = this.curText;
+                this.Advance();
+                int aop = CubeSqlSetItem.ARITH_NONE;
+                if (this.MatchPunct("+")) { aop = CubeSqlSetItem.ARITH_ADD; }
+                else if (this.MatchPunct("-")) { aop = CubeSqlSetItem.ARITH_SUB; }
+                else if (this.MatchPunct("*")) { aop = CubeSqlSetItem.ARITH_MUL; }
+                if (aop != CubeSqlSetItem.ARITH_NONE) {
+                    CubeSqlVal rhs = this.ParseVal();
+                    items.Add(new CubeSqlSetItem(col, rhs, aop, baseCol));
+                } else {
+                    items.Add(new CubeSqlSetItem(col, CubeSqlVal.TextVal(baseCol), CubeSqlSetItem.ARITH_NONE, ""));
+                }
+            } else {
+                CubeSqlVal v = this.ParseVal();
+                items.Add(new CubeSqlSetItem(col, v, CubeSqlSetItem.ARITH_NONE, ""));
+            }
+            if (!this.MatchPunct(",")) { break; }
+        }
+        plan.setItems = items;
+        if (this.MatchKw("WHERE")) {
+            plan.wherePred = this.ParsePredOr();
+        }
+        return plan;
+    }
+
+    private CubeSqlPlan ParseDelete() {
+        CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_DELETE);
+        if (!this.MatchKw("FROM")) { this.SyntaxError("expected FROM in DELETE"); }
+        plan.tableName = this.ExpectIdent();
+        if (this.MatchKw("WHERE")) {
+            plan.wherePred = this.ParsePredOr();
+        }
+        return plan;
+    }
+
+    private CubeSqlPlan ParseSelect() {
+        CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_SELECT);
+        if (this.MatchKw("DISTINCT")) { plan.distinct = true; }
+        List<CubeSqlSelectItem> items = new List<CubeSqlSelectItem>();
+        while (true) {
+            CubeSqlSelectItem item = this.ParseSelectItem();
+            if (item.kind >= CubeSqlSelectItem.SEL_COUNT_STAR && item.kind <= CubeSqlSelectItem.SEL_MAX) {
+                plan.hasAggregate = true;
+            }
+            items.Add(item);
+            if (!this.MatchPunct(",")) { break; }
+        }
+        plan.selectItems = items;
+        if (this.MatchKw("FROM")) {
+            plan.tableName = this.ExpectIdent();
+            // 可选表别名（跳过 AS alias 或裸 alias）
+            if (this.MatchKw("AS")) {
+                if (this.curKind == CubeSqlParser.TOK_IDENT) { this.Advance(); }
+            } else if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("WHERE") && !this.IsKw("GROUP") && !this.IsKw("ORDER") && !this.IsKw("LIMIT") && !this.IsKw("OFFSET")) {
+                this.Advance();
+            }
+        }
+        if (this.MatchKw("WHERE")) {
+            plan.wherePred = this.ParsePredOr();
+        }
+        if (this.MatchKw("GROUP")) {
+            this.MatchKw("BY");
+            plan.groupByCol = this.ExpectIdent();
+        }
+        if (this.MatchKw("ORDER")) {
+            this.MatchKw("BY");
+            List<CubeSqlOrderItem> orders = new List<CubeSqlOrderItem>();
+            while (true) {
+                string ocol = this.ExpectIdent();
+                bool desc = false;
+                if (this.MatchKw("DESC")) { desc = true; }
+                else { this.MatchKw("ASC"); }
+                orders.Add(new CubeSqlOrderItem(ocol, desc));
+                if (!this.MatchPunct(",")) { break; }
+            }
+            plan.orderItems = orders;
+        }
+        if (this.MatchKw("LIMIT")) {
+            plan.hasLimit = true;
+            plan.limitVal = this.ParseVal();
+            if (this.MatchKw("OFFSET")) {
+                plan.hasOffset = true;
+                plan.offsetVal = this.ParseVal();
+            } else if (this.MatchPunct(",")) {
+                // MySQL/SQLite 兼容语法: LIMIT offset, count
+                plan.hasOffset = true;
+                plan.offsetVal = plan.limitVal;
+                plan.limitVal = this.ParseVal();
+            }
+        }
+        return plan;
+    }
+
+    private CubeSqlSelectItem ParseSelectItem() {
+        if (this.MatchPunct("*")) {
+            return new CubeSqlSelectItem(CubeSqlSelectItem.SEL_STAR, "*", "*");
+        }
+        if (this.curKind == CubeSqlParser.TOK_INT) {
+            long iv = this.curInt;
+            string raw = this.curText;
+            this.Advance();
+            string alias = raw;
+            if (this.MatchKw("AS")) { alias = this.ExpectIdent(); }
+            CubeSqlSelectItem ci = new CubeSqlSelectItem(CubeSqlSelectItem.SEL_CONST_INT, raw, alias);
+            ci.constInt = iv;
+            return ci;
+        }
+        if (this.curKind == CubeSqlParser.TOK_STR) {
+            string sv = this.curText;
+            this.Advance();
+            string alias = sv;
+            if (this.MatchKw("AS")) { alias = this.ExpectIdent(); }
+            CubeSqlSelectItem cs = new CubeSqlSelectItem(CubeSqlSelectItem.SEL_CONST_TEXT, sv, alias);
+            cs.constText = sv;
+            return cs;
+        }
+        string name = this.ExpectIdent();
+        string up = CubeSqlParser.AsciiUpper(name);
+        if (this.MatchPunct("(")) {
+            int aggKind = CubeSqlSelectItem.SEL_COUNT_STAR;
+            string argCol = "*";
+            if (this.MatchPunct("*")) {
+                argCol = "*";
+            } else {
+                this.MatchKw("DISTINCT");
+                argCol = this.ExpectIdent();
+            }
+            this.ExpectPunct(")");
+            if (up == "COUNT") {
+                aggKind = argCol == "*" ? CubeSqlSelectItem.SEL_COUNT_STAR : CubeSqlSelectItem.SEL_COUNT_COL;
+            } else if (up == "SUM") {
+                aggKind = CubeSqlSelectItem.SEL_SUM;
+            } else if (up == "AVG") {
+                aggKind = CubeSqlSelectItem.SEL_AVG;
+            } else if (up == "MIN") {
+                aggKind = CubeSqlSelectItem.SEL_MIN;
+            } else if (up == "MAX") {
+                aggKind = CubeSqlSelectItem.SEL_MAX;
+            } else {
+                this.SyntaxError("unsupported aggregate function '" + name + "'");
+            }
+            string alias = up + "(" + argCol + ")";
+            if (this.MatchKw("AS")) { alias = this.ExpectIdent(); }
+            else if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("FROM") && !this.IsKw("WHERE")) { alias = this.ExpectIdent(); }
+            return new CubeSqlSelectItem(aggKind, argCol, alias);
+        }
+        string colAlias = name;
+        if (this.MatchKw("AS")) { colAlias = this.ExpectIdent(); }
+        else if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("FROM") && !this.IsKw("WHERE")) { colAlias = this.ExpectIdent(); }
+        return new CubeSqlSelectItem(CubeSqlSelectItem.SEL_COL, name, colAlias);
+    }
+
+    private CubeSqlPred ParsePredOr() {
+        CubeSqlPred left = this.ParsePredAnd();
+        while (this.MatchKw("OR")) {
+            CubeSqlPred node = new CubeSqlPred(CubeSqlPred.PRED_OR);
+            node.left = left;
+            node.right = this.ParsePredAnd();
+            left = node;
+        }
+        return left;
+    }
+
+    private CubeSqlPred ParsePredAnd() {
+        CubeSqlPred left = this.ParsePredNot();
+        while (this.MatchKw("AND")) {
+            CubeSqlPred node = new CubeSqlPred(CubeSqlPred.PRED_AND);
+            node.left = left;
+            node.right = this.ParsePredNot();
+            left = node;
+        }
+        return left;
+    }
+
+    private CubeSqlPred ParsePredNot() {
+        if (this.MatchKw("NOT")) {
+            CubeSqlPred node = new CubeSqlPred(CubeSqlPred.PRED_NOT);
+            node.left = this.ParsePredNot();
+            return node;
+        }
+        if (this.MatchPunct("(")) {
+            CubeSqlPred inner = this.ParsePredOr();
+            this.ExpectPunct(")");
+            return inner;
+        }
+        return this.ParsePredAtom();
+    }
+
+    private CubeSqlPred ParsePredAtom() {
+        string col = this.ExpectIdent();
+        if (this.MatchKw("IS")) {
+            bool isNot = this.MatchKw("NOT");
+            if (!this.MatchKw("NULL")) { this.SyntaxError("expected NULL after IS"); }
+            CubeSqlPred p = new CubeSqlPred(isNot ? CubeSqlPred.PRED_IS_NOT_NULL : CubeSqlPred.PRED_IS_NULL);
+            p.col = col;
+            return p;
+        }
+        bool neg = this.MatchKw("NOT");
+        if (this.MatchKw("BETWEEN")) {
+            CubeSqlPred p = new CubeSqlPred(CubeSqlPred.PRED_BETWEEN);
+            p.col = col;
+            p.val = this.ParseVal();
+            if (!this.MatchKw("AND")) { this.SyntaxError("expected AND in BETWEEN"); }
+            p.val2 = this.ParseVal();
+            if (neg) {
+                CubeSqlPred np = new CubeSqlPred(CubeSqlPred.PRED_NOT);
+                np.left = p;
+                return np;
+            }
+            return p;
+        }
+        if (this.MatchKw("IN")) {
+            this.ExpectPunct("(");
+            List<CubeSqlVal> list = new List<CubeSqlVal>();
+            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                list.Add(this.ParseVal());
+                this.MatchPunct(",");
+            }
+            this.ExpectPunct(")");
+            CubeSqlPred p = new CubeSqlPred(CubeSqlPred.PRED_IN);
+            p.col = col;
+            p.inVals = list;
+            if (neg) {
+                CubeSqlPred np = new CubeSqlPred(CubeSqlPred.PRED_NOT);
+                np.left = p;
+                return np;
+            }
+            return p;
+        }
+        if (this.MatchKw("LIKE")) {
+            CubeSqlPred p = new CubeSqlPred(CubeSqlPred.PRED_LIKE);
+            p.col = col;
+            p.val = this.ParseVal();
+            if (neg) {
+                CubeSqlPred np = new CubeSqlPred(CubeSqlPred.PRED_NOT);
+                np.left = p;
+                return np;
+            }
+            return p;
+        }
+        int op = CubeSqlPred.OP_EQ;
+        if (this.MatchPunct("=")) { op = CubeSqlPred.OP_EQ; }
+        else if (this.MatchPunct("!=") || this.MatchPunct("<>")) { op = CubeSqlPred.OP_NE; }
+        else if (this.MatchPunct("<=")) { op = CubeSqlPred.OP_LE; }
+        else if (this.MatchPunct(">=")) { op = CubeSqlPred.OP_GE; }
+        else if (this.MatchPunct("<")) { op = CubeSqlPred.OP_LT; }
+        else if (this.MatchPunct(">")) { op = CubeSqlPred.OP_GT; }
+        else { this.SyntaxError("expected comparison operator after '" + col + "'"); }
+
+        CubeSqlPred cmp = new CubeSqlPred(CubeSqlPred.PRED_CMP);
+        cmp.col = col;
+        cmp.op = op;
+        cmp.val = this.ParseVal();
+        return cmp;
+    }
+
+    private CubeSqlVal ParseVal() {
+        if (this.curKind == CubeSqlParser.TOK_PARAM) {
+            int idx = this.curParamIdx;
+            this.Advance();
+            return CubeSqlVal.ParamVal(idx);
+        }
+        if (this.MatchKw("NULL")) {
+            return CubeSqlVal.NullVal();
+        }
+        if (this.MatchKw("TRUE")) {
+            return CubeSqlVal.IntVal(1L);
+        }
+        if (this.MatchKw("FALSE")) {
+            return CubeSqlVal.IntVal(0L);
+        }
+        bool neg = this.MatchPunct("-");
+        if (this.curKind == CubeSqlParser.TOK_INT) {
+            long iv = neg ? -this.curInt : this.curInt;
+            this.Advance();
+            return CubeSqlVal.IntVal(iv);
+        }
+        if (this.curKind == CubeSqlParser.TOK_FLOAT) {
+            double dv = neg ? -this.curFloat : this.curFloat;
+            this.Advance();
+            return CubeSqlVal.DoubleVal(dv);
+        }
+        if (this.curKind == CubeSqlParser.TOK_STR) {
+            string sv = this.curText;
+            this.Advance();
+            return CubeSqlVal.TextVal(sv);
+        }
+        this.SyntaxError("expected value literal or parameter, got '" + this.curText + "'");
+        return CubeSqlVal.NullVal();
+    }
+
+    private static void AnalyzeFastPaths(CubeSqlPlan plan) {
+        CubeSqlPred? w = plan.wherePred;
+        if (w == null) { return; }
+        if (w.kind == CubeSqlPred.PRED_CMP && w.op == CubeSqlPred.OP_EQ && w.val != null) {
+            string low = CubeSqlParser.AsciiLower(w.col);
+            if (low == "id" || low == "rowid") {
+                plan.fastPkEq = true;
+                plan.fastPkVal = w.val;
+            } else {
+                plan.fastColEq = true;
+                plan.fastIdxCol = w.col;
+                plan.fastIdxVal = w.val;
+            }
+            return;
+        }
+        if (w.kind == CubeSqlPred.PRED_BETWEEN && w.val != null && w.val2 != null) {
+            plan.fastColRange = true;
+            plan.fastIdxCol = w.col;
+            plan.fastIdxLo = w.val;
+            plan.fastIdxHi = w.val2;
+            return;
+        }
+        if (w.kind == CubeSqlPred.PRED_AND && w.left != null && w.right != null) {
+            CubeSqlPred l = w.left!;
+            CubeSqlPred r = w.right!;
+            if (l.kind == CubeSqlPred.PRED_CMP && r.kind == CubeSqlPred.PRED_CMP && l.val != null && r.val != null) {
+                if (CubeSqlParser.AsciiLower(l.col) == CubeSqlParser.AsciiLower(r.col)) {
+                    if (l.op == CubeSqlPred.OP_GE && r.op == CubeSqlPred.OP_LE) {
+                        plan.fastColRange = true;
+                        plan.fastIdxCol = l.col;
+                        plan.fastIdxLo = l.val;
+                        plan.fastIdxHi = r.val;
+                    } else if (l.op == CubeSqlPred.OP_LE && r.op == CubeSqlPred.OP_GE) {
+                        plan.fastColRange = true;
+                        plan.fastIdxCol = l.col;
+                        plan.fastIdxLo = r.val;
+                        plan.fastIdxHi = l.val;
+                    }
+                }
+            }
+        }
+    }
+}

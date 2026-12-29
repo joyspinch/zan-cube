@@ -1,0 +1,102 @@
+using System;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// CubeSql 只进流式数据读取器（实现 Zan.Data.IDataReader）
+public class CubeSqlDataReader : IDataReader {
+    private DbResult result;
+    private int rowIndex;
+    private int rowCount;
+    private bool closed;
+
+    public CubeSqlDataReader(DbResult result) {
+        this.result = result != null ? result : DbResult.Empty();
+        this.rowIndex = -1;
+        this.rowCount = this.result.RowCount();
+        this.closed = false;
+    }
+
+    public bool Read() {
+        if (this.closed) { return false; }
+        int next = this.rowIndex + 1;
+        if (next >= this.rowCount) {
+            this.closed = true;
+            return false;
+        }
+        this.rowIndex = next;
+        return true;
+    }
+
+    public async bool ReadAsync() {
+        return this.Read();
+    }
+
+    public int GetFieldCount() {
+        return this.result.ColumnCount();
+    }
+
+    public string GetName(int i) {
+        return this.result.GetColumnName(i);
+    }
+
+    public int GetOrdinal(string name) {
+        return this.result.GetColumnIndex(name);
+    }
+
+    public int GetFieldType(int i) {
+        if (this.rowIndex < 0 || this.rowIndex >= this.rowCount) { return 5; }
+        if (this.result.IsNull(this.rowIndex, i)) { return 5; }
+        DbRow? row = this.result.RowAt(this.rowIndex);
+        if (row != null && i >= 0 && i < row.cells.Count) {
+            int k = row.cells[i].kind;
+            if (k == 0) { return 5; }
+            if (k == 1) { return 1; }
+            return 3;
+        }
+        return 3;
+    }
+
+    public bool IsDBNull(int i) {
+        if (this.rowIndex < 0 || this.rowIndex >= this.rowCount) { return true; }
+        return this.result.IsNull(this.rowIndex, i);
+    }
+
+    public int GetInt32(int i) {
+        if (this.rowIndex < 0 || this.rowIndex >= this.rowCount) { return 0; }
+        return this.result.GetInt(this.rowIndex, i);
+    }
+
+    public long GetInt64(int i) {
+        if (this.rowIndex < 0 || this.rowIndex >= this.rowCount) { return 0L; }
+        return this.result.GetLong(this.rowIndex, i);
+    }
+
+    public double GetDouble(int i) {
+        if (this.rowIndex < 0 || this.rowIndex >= this.rowCount) { return 0.0; }
+        return this.result.GetDouble(this.rowIndex, i);
+    }
+
+    public bool GetBoolean(int i) {
+        if (this.rowIndex < 0 || this.rowIndex >= this.rowCount) { return false; }
+        return this.result.GetBool(this.rowIndex, i);
+    }
+
+    public string GetString(int i) {
+        if (this.rowIndex < 0 || this.rowIndex >= this.rowCount) { return ""; }
+        return this.result.GetString(this.rowIndex, i);
+    }
+
+    public StringView GetStringView(int i) {
+        string s = this.GetString(i);
+        return s.AsView();
+    }
+
+    public void Close() {
+        this.closed = true;
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+}

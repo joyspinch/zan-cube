@@ -1,0 +1,439 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+internal class CubeSharedDbEntry {
+    public ZanDatabase db;
+    public int refCount;
+    public string tempDir;
+
+    public CubeSharedDbEntry(ZanDatabase db, string tempDir) {
+        this.db = db;
+        this.refCount = 1;
+        this.tempDir = tempDir != null ? tempDir : "";
+    }
+}
+
+// 纯 Zan 原生 SQLite 兼容 SQL 连接（实现 Zan.Data.IDbConnection / IReaderExecutor / IPoolSessionReset）。
+// 零 libsqlite3 外部依赖：底层直接驱动 ZanDatabase / RecordTable / PagedBTree / CubeDbTx，
+// 支持参数化 SQL 语句计划缓存、多线程共享连接池、Seqlock 点查快路径、PagedBTree 索引快路径与 1-fsync 跨表事务。
+[ThreadSafe]
+public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSessionReset {
+    private static const int MAX_PLAN_CACHE = 256;
+    private static object registryLock = new object();
+    private static Dict<string, CubeSharedDbEntry>? sharedDbs = null;
+    private static int memSeq = 0;
+
+    private string dbKey;
+    private ZanDatabase? db;
+    private bool connected;
+    private object syncLock;
+    private Dict<string, CubeSqlPlan> planCache;
+    private Dict<string, RecordTable> tableCache;
+    private CubeDbTx? activeTx;
+    private RecordTable? bulkTable;
+    private string bulkTableName;
+    private List<RecordRow>? bulkRows;
+    private int durMode;
+    private long lastInsertId;
+    private int lastChanges;
+    private string lastError;
+    public bool inTxn;
+
+    private CubeSqlConnection(string dbKey, ZanDatabase db) {
+        this.dbKey = dbKey;
+        this.db = db;
+        this.connected = true;
+        this.syncLock = new object();
+        this.planCache = new Dict<string, CubeSqlPlan>();
+        this.tableCache = new Dict<string, RecordTable>();
+        this.activeTx = null;
+        this.bulkTable = null;
+        this.bulkTableName = "";
+        this.bulkRows = null;
+        this.durMode = RecordTable.DUR_SYNC;
+        this.lastInsertId = 0L;
+        this.lastChanges = 0;
+        this.lastError = "";
+        this.inTxn = false;
+    }
+
+    // 注册为 Zan.Data 的默认 SQLite Provider（DbProvider.SQLite），使 DbPool / ZanSql ORM 零改造切换至 zan-cube。
+    public static void UseAsSqliteDriver() {
+        DbDriverRegistry.Register(DbProvider.SQLite, CubeSqlConnection.OpenAsConnection);
+    }
+
+    private static IDbConnection OpenAsConnection(string path) {
+        return CubeSqlConnection.Open(path);
+    }
+
+    public static CubeSqlConnection Open(string path) {
+        return CubeSqlConnection.Open(path, "");
+    }
+
+    public static CubeSqlConnection Open(string path, string password) {
+        if (path == null || path.Length == 0) {
+            throw new DbException("database path is empty", 1, DbProvider.SQLite);
+        }
+        string key = path;
+        string tempDir = "";
+        if (path == ":memory:") {
+            lock (CubeSqlConnection.registryLock) {
+                CubeSqlConnection.memSeq = CubeSqlConnection.memSeq + 1;
+                tempDir = "/tmp/cube_sql_mem_" + Convert.ToString(CubeSqlConnection.memSeq);
+            }
+            if (Directory.Exists(tempDir)) { Directory.DeleteRecursive(tempDir); }
+            Directory.CreateDirectory(tempDir);
+            key = tempDir + "/mem";
+        }
+        ZanDatabase? target = null;
+        lock (CubeSqlConnection.registryLock) {
+            Dict<string, CubeSharedDbEntry>? map = CubeSqlConnection.sharedDbs;
+            if (map == null) {
+                map = new Dict<string, CubeSharedDbEntry>();
+                CubeSqlConnection.sharedDbs = map;
+            }
+            CubeSharedDbEntry entry;
+            if (map.TryGetValue(key, out entry)) {
+                entry.refCount = entry.refCount + 1;
+                target = entry.db;
+            } else {
+                ZanDatabase opened = (password != null && password.Length > 0)
+                    ? ZanDatabase.Open(key, password)
+                    : ZanDatabase.Open(key);
+                map[key] = new CubeSharedDbEntry(opened, tempDir);
+                target = opened;
+            }
+        }
+        return new CubeSqlConnection(key, target);
+    }
+
+    public ZanDatabase? UnderlyingDatabase() {
+        return this.db;
+    }
+
+    public bool IsConnected() {
+        return this.connected && this.db != null;
+    }
+
+    public int GetProvider() {
+        return DbProvider.SQLite;
+    }
+
+    public long LastInsertId() {
+        return this.lastInsertId;
+    }
+
+    public int Changes() {
+        return this.lastChanges;
+    }
+
+    public string GetError() {
+        return this.lastError;
+    }
+
+    public void BeginTransaction() {
+        lock (this.syncLock) {
+            this.EnsureConnectedLocked();
+            if (this.inTxn) { return; }
+            this.inTxn = true;
+            this.activeTx = null;
+            this.bulkTable = null;
+            this.bulkTableName = "";
+            this.bulkRows = null;
+        }
+    }
+
+    public void Commit() {
+        lock (this.syncLock) {
+            this.EnsureConnectedLocked();
+            this.CommitTxLocked();
+        }
+    }
+
+    public void Rollback() {
+        lock (this.syncLock) {
+            this.EnsureConnectedLocked();
+            this.RollbackTxLocked();
+        }
+    }
+
+    public async bool BeginTransactionAsync() {
+        this.BeginTransaction();
+        return true;
+    }
+
+    public async bool CommitAsync() {
+        this.Commit();
+        return true;
+    }
+
+    public async bool RollbackAsync() {
+        this.Rollback();
+        return true;
+    }
+
+    public bool NeedsAsyncPoolReset() { return false; }
+
+    public async bool ResetForPoolAsync() { return this.ResetForPool(); }
+
+    public bool ResetForPool() {
+        lock (this.syncLock) {
+            if (!this.connected || this.db == null) { return false; }
+            if (this.inTxn) {
+                this.RollbackTxLocked();
+            }
+            return true;
+        }
+    }
+
+    public int Execute(string sql) {
+        return this.Execute(sql, new DbParams());
+    }
+
+    public int Execute(string sql, DbParams prms) {
+        lock (this.syncLock) {
+            this.EnsureConnectedLocked();
+            if (sql == null) { throw new DbException("sql is null", 1, DbProvider.SQLite); }
+            // 热路径快查：单语句直接命中计划缓存，免 SplitStatements 扫描
+            CubeSqlPlan cached;
+            if (this.planCache.TryGetValue(sql, out cached)) {
+                return this.ExecutePlanLocked(cached, prms);
+            }
+            List<string> stmts = CubeSqlParser.SplitStatements(sql);
+            if (stmts.Count == 0) { return 0; }
+            if (stmts.Count == 1) {
+                CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, stmts[0]);
+                return this.ExecutePlanLocked(plan, prms);
+            }
+            int affected = 0;
+            for (int i = 0; i < stmts.Count; i = i + 1) {
+                CubeSqlPlan p = CubeSqlParser.ParseSingle(stmts[i]);
+                DbParams usePrms = i == 0 ? prms : new DbParams();
+                affected = this.ExecutePlanLocked(p, usePrms);
+            }
+            return affected;
+        }
+    }
+
+    public DbResult Query(string sql) {
+        return this.Query(sql, new DbParams());
+    }
+
+    public DbResult Query(string sql, DbParams prms) {
+        lock (this.syncLock) {
+            this.EnsureConnectedLocked();
+            if (sql == null) { throw new DbException("sql is null", 1, DbProvider.SQLite); }
+            CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, sql);
+            return this.QueryPlanLocked(plan, prms);
+        }
+    }
+
+    public string ExecuteScalar(string sql) {
+        return this.ExecuteScalar(sql, new DbParams());
+    }
+
+    public string ExecuteScalar(string sql, DbParams prms) {
+        DbResult r = this.Query(sql, prms);
+        if (r.RowCount() > 0) { return r.GetString(0, 0); }
+        return "";
+    }
+
+    public IDataReader OpenReader(string sql, DbParams prms) {
+        return new CubeSqlDataReader(this.Query(sql, prms));
+    }
+
+    public async void ScanAsync(string sql, DbParams ps, Func<IDataReader, bool> consume) {
+        CubeSqlDataReader reader = this.ExecuteReader(sql, ps);
+        try {
+            while (reader.Read() && consume(reader)) { }
+        } finally {
+            reader.Close();
+        }
+    }
+
+    public CubeSqlDataReader ExecuteReader(string sql) {
+        return new CubeSqlDataReader(this.Query(sql));
+    }
+
+    public CubeSqlDataReader ExecuteReader(string sql, DbParams prms) {
+        return new CubeSqlDataReader(this.Query(sql, prms));
+    }
+
+    public async DbResult QueryAsync(string sql) {
+        return this.Query(sql);
+    }
+
+    public async DbResult QueryAsync(string sql, DbParams prms) {
+        return this.Query(sql, prms);
+    }
+
+    public async int ExecuteAsync(string sql) {
+        return this.Execute(sql);
+    }
+
+    public async int ExecuteAsync(string sql, DbParams prms) {
+        return this.Execute(sql, prms);
+    }
+
+    public async string ExecuteScalarAsync(string sql) {
+        return this.ExecuteScalar(sql);
+    }
+
+    public async string ExecuteScalarAsync(string sql, DbParams prms) {
+        return this.ExecuteScalar(sql, prms);
+    }
+
+    public void Close() {
+        string keyToRelease = "";
+        lock (this.syncLock) {
+            if (!this.connected) { return; }
+            if (this.inTxn) {
+                this.RollbackTxLocked();
+            }
+            this.connected = false;
+            this.db = null;
+            this.planCache.Clear();
+            this.tableCache.Clear();
+            keyToRelease = this.dbKey;
+        }
+        if (keyToRelease.Length > 0) {
+            ZanDatabase? toClose = null;
+            string dirToClean = "";
+            lock (CubeSqlConnection.registryLock) {
+                Dict<string, CubeSharedDbEntry>? map = CubeSqlConnection.sharedDbs;
+                if (map != null) {
+                    CubeSharedDbEntry entry;
+                    if (map.TryGetValue(keyToRelease, out entry)) {
+                        entry.refCount = entry.refCount - 1;
+                        if (entry.refCount <= 0) {
+                            toClose = entry.db;
+                            dirToClean = entry.tempDir;
+                            map.Remove(keyToRelease);
+                        }
+                    }
+                }
+            }
+            if (toClose != null) { toClose.Close(); }
+            if (dirToClean.Length > 0 && Directory.Exists(dirToClean)) {
+                Directory.DeleteRecursive(dirToClean);
+            }
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+
+    private void EnsureConnectedLocked() {
+        if (!this.connected || this.db == null) {
+            this.lastError = "not connected";
+            throw new DbException("not connected", 1, DbProvider.SQLite);
+        }
+    }
+
+    private CubeSqlPlan GetOrParsePlanLocked(string cacheKey, string singleSql) {
+        CubeSqlPlan hit;
+        if (this.planCache.TryGetValue(cacheKey, out hit)) {
+            return hit;
+        }
+        CubeSqlPlan parsed = CubeSqlParser.ParseSingle(singleSql);
+        if (this.planCache.Count < CubeSqlConnection.MAX_PLAN_CACHE) {
+            this.planCache[cacheKey] = parsed;
+        }
+        return parsed;
+    }
+
+    private void FlushBulkToActiveTxLocked() {
+        List<RecordRow>? br = this.bulkRows;
+        if (br == null || br.Count == 0) {
+            this.bulkRows = null;
+            this.bulkTable = null;
+            this.bulkTableName = "";
+            return;
+        }
+        ZanDatabase d = this.db!;
+        CubeDbTx? cur = this.activeTx;
+        CubeDbTx tx = cur != null ? cur : d.BeginDbTransaction();
+        this.activeTx = tx;
+        for (int i = 0; i < br.Count; i = i + 1) {
+            tx.Insert(this.bulkTableName, br[i]);
+        }
+        this.bulkRows = null;
+        this.bulkTable = null;
+        this.bulkTableName = "";
+    }
+
+    private void EnsureActiveTxLocked() {
+        this.FlushBulkToActiveTxLocked();
+        if (this.activeTx == null) {
+            this.activeTx = this.db!.BeginDbTransaction();
+        }
+    }
+
+    private void CommitTxLocked() {
+        if (!this.inTxn) { return; }
+        this.inTxn = false;
+        RecordTable? bt = this.bulkTable;
+        List<RecordRow>? br = this.bulkRows;
+        if (this.activeTx == null && bt != null && br != null && br.Count > 0) {
+            // 纯单表批量插入事务快路径：直走 256 KiB 分块 AddBulk！
+            int added = bt.AddBulk(br);
+            if (added > 0) { this.lastInsertId = (long)bt.Count(); }
+            this.bulkRows = null;
+            this.bulkTable = null;
+            this.bulkTableName = "";
+            return;
+        }
+        this.FlushBulkToActiveTxLocked();
+        CubeDbTx? tx = this.activeTx;
+        if (tx != null) {
+            this.activeTx = null;
+            if (!tx.Commit()) {
+                this.lastError = "transaction conflict";
+                throw new DbException("database transaction conflict", 5, DbProvider.SQLite);
+            }
+        }
+    }
+
+    private void RollbackTxLocked() {
+        this.inTxn = false;
+        this.bulkRows = null;
+        this.bulkTable = null;
+        this.bulkTableName = "";
+        CubeDbTx? tx = this.activeTx;
+        if (tx != null) {
+            tx.Rollback();
+            this.activeTx = null;
+        }
+    }
+
+    private RecordTable RequireTableLocked(string name) {
+        RecordTable cached;
+        if (this.tableCache.TryGetValue(name, out cached) && cached.IsOpen()) {
+            return cached;
+        }
+        ZanDatabase d = this.db!;
+        RecordTable rt = d.GetRecordTable(name);
+        if (rt == null || !rt.IsOpen()) {
+            this.lastError = "no such table: " + name;
+            throw new DbException("no such table: " + name, 1, DbProvider.SQLite);
+        }
+        this.tableCache[name] = rt;
+        return rt;
+    }
+
+    private bool TableExistsLocked(string name) {
+        RecordTable cached;
+        if (this.tableCache.TryGetValue(name, out cached) && cached.IsOpen()) {
+            return true;
+        }
+        ZanDatabase d = this.db!;
+        string tabPath = d.kv.basePath + "." + name + ".ztab";
+        return File.Exists(tabPath);
+    }
+}

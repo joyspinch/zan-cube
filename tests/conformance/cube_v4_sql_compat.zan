@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using Zan.Cube;
+using Zan.Data;
+
+public class Program {
+    static void Assert(bool cond, string msg) {
+        if (!cond) {
+            throw new InvalidOperationException("ASSERT FAILED: " + msg);
+        }
+    }
+
+    static void CleanDir(string dir) {
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+    }
+
+    static void TestSqlCrudAndQueries() {
+        string dir = "/tmp/cube_v4_sql_test";
+        CleanDir(dir);
+        string dbPath = dir + "/app";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            Assert(conn.IsConnected(), "connected");
+            Assert(conn.GetProvider() == DbProvider.SQLite, "provider == SQLite");
+            Assert(conn.ExecuteScalar("SELECT 1") == "1", "SELECT 1");
+            Assert(conn.ExecuteScalar("SELECT 1 FROM sqlite_master LIMIT 1") == "1", "sqlite_master probe");
+
+            conn.Execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
+            conn.Execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(32), age INTEGER, score REAL, active BOOLEAN)");
+
+            // 单条与参数化插入
+            int c1 = conn.Execute("INSERT INTO users (name, age, score, active) VALUES (?, ?, ?, ?)", DbParams.Of("Alice", 28, 95.5, true));
+            Assert(c1 == 1 && conn.LastInsertId() == 1L, "insert 1");
+            conn.Execute("INSERT INTO users (name, age, score, active) VALUES (?, ?, ?, ?)", DbParams.Of("Bob", 35, 82.0, true));
+            conn.Execute("INSERT INTO users (name, age, score, active) VALUES ('Charlie', 22, 91.5, FALSE), ('Diana', 35, 88.0, TRUE)");
+            Assert(conn.LastInsertId() == 4L, "multi-row insert id == 4");
+
+            // 建页式索引
+            conn.Execute("CREATE INDEX idx_age ON users (age)");
+
+            // 主键点查（Seqlock 快路径）
+            DbResult rPk = conn.Query("SELECT age FROM users WHERE id = ?", DbParams.Of(2));
+            Assert(rPk.RowCount() == 1 && rPk.GetInt(0, 0) == 35, "pk fast lookup");
+
+            // 索引等值与范围查
+            DbResult rEq = conn.Query("SELECT id, name FROM users WHERE age = ? ORDER BY name ASC", DbParams.Of(35));
+            Assert(rEq.RowCount() == 2 && rEq.GetString(0, "name") == "Bob" && rEq.GetString(1, "name") == "Diana", "indexed eq + order by");
+
+            DbResult rRng = conn.Query("SELECT name FROM users WHERE age BETWEEN ? AND ? ORDER BY age DESC LIMIT 2 OFFSET 1", DbParams.Of(20, 35));
+            Assert(rRng.RowCount() == 2, "range + limit/offset");
+
+            // LIKE / IN / DISTINCT
+            DbResult rLike = conn.Query("SELECT name FROM users WHERE name LIKE 'A%' OR name LIKE '%lie'");
+            Assert(rLike.RowCount() == 2, "LIKE + OR");
+
+            DbResult rIn = conn.Query("SELECT name FROM users WHERE id IN (1, 3)");
+            Assert(rIn.RowCount() == 2, "IN clause");
+
+            DbResult rDist = conn.Query("SELECT DISTINCT age FROM users ORDER BY age ASC");
+            Assert(rDist.RowCount() == 3, "DISTINCT age == 3");
+
+            // 聚合（无 WHERE 零分配路径 & 带 WHERE 路径）
+            DbResult rAgg = conn.Query("SELECT COUNT(*) AS cnt, SUM(age) AS sum_age, MIN(age) AS min_a, MAX(age) AS max_a FROM users");
+            Assert(rAgg.RowCount() == 1 && rAgg.GetInt(0, "cnt") == 4 && rAgg.GetInt(0, "sum_age") == 120 && rAgg.GetInt(0, "min_a") == 22 && rAgg.GetInt(0, "max_a") == 35, "aggregates match");
+
+            // UPDATE 算术表达式 + DELETE
+            int u = conn.Execute("UPDATE users SET age = age + ? WHERE id = ?", DbParams.Of(5, 1));
+            Assert(u == 1 && conn.Query("SELECT age FROM users WHERE id = 1").GetInt(0, 0) == 33, "update arith");
+
+            int d = conn.Execute("DELETE FROM users WHERE id = ?", DbParams.Of(3));
+            Assert(d == 1 && conn.ExecuteScalar("SELECT COUNT(*) FROM users") == "3", "delete row 3");
+
+            // IDataReader 流式读取
+            IDataReader reader = conn.OpenReader("SELECT id, name, age FROM users ORDER BY id ASC", new DbParams());
+            int rcnt = 0;
+            try {
+                while (reader.Read()) {
+                    rcnt = rcnt + 1;
+                    Assert(reader.GetInt64(0) > 0L && reader.GetString(1).Length > 0, "reader row valid");
+                }
+            } finally {
+                reader.Close();
+            }
+            Assert(rcnt == 3, "IDataReader read 3 rows");
+        } finally {
+            conn.Close();
+            CleanDir(dir);
+        }
+        Console.WriteLine("PASS_SQL_CRUD_QUERIES");
+    }
+
+    static void TestSqlTransactionsAndDriverRegistry() {
+        string dir = "/tmp/cube_v4_sql_tx";
+        CleanDir(dir);
+        string dbPath = dir + "/bank";
+
+        // 注册为 Zan.Data 默认 SQLite 驱动，经由 DbDriverRegistry 打开 IDbConnection！
+        CubeSqlConnection.UseAsSqliteDriver();
+        IDbConnection? raw = DbDriverRegistry.Open(DbProvider.SQLite, dbPath);
+        Assert(raw != null && raw.IsConnected(), "DbDriverRegistry opened CubeSqlConnection");
+        IDbConnection conn = raw!;
+        try {
+            conn.Execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER)");
+            conn.Execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, from_id INTEGER, to_id INTEGER, amt INTEGER)");
+
+            conn.BeginTransaction();
+            conn.Execute("INSERT INTO accounts (bal) VALUES (?)", DbParams.Of(1000));
+            conn.Execute("INSERT INTO accounts (bal) VALUES (?)", DbParams.Of(1000));
+            conn.Commit();
+
+            // 跨表原子转账
+            conn.BeginTransaction();
+            conn.Execute("UPDATE accounts SET bal = bal - ? WHERE id = ?", DbParams.Of(250, 1));
+            conn.Execute("UPDATE accounts SET bal = bal + ? WHERE id = ?", DbParams.Of(250, 2));
+            conn.Execute("INSERT INTO ledger (from_id, to_id, amt) VALUES (?, ?, ?)", DbParams.Of(1, 2, 250));
+            conn.Commit();
+
+            Assert(conn.Query("SELECT bal FROM accounts WHERE id = 1").GetLong(0, 0) == 750L, "acct 1 == 750");
+            Assert(conn.Query("SELECT bal FROM accounts WHERE id = 2").GetLong(0, 0) == 1250L, "acct 2 == 1250");
+            Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM ledger") == "1", "ledger == 1");
+
+            // 回滚不污染双表
+            conn.BeginTransaction();
+            conn.Execute("UPDATE accounts SET bal = 0 WHERE id = 1");
+            conn.Execute("INSERT INTO ledger (from_id, to_id, amt) VALUES (1, 2, 999)");
+            conn.Rollback();
+
+            Assert(conn.Query("SELECT bal FROM accounts WHERE id = 1").GetLong(0, 0) == 750L, "rollback preserved acct 1");
+            Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM ledger") == "1", "rollback preserved ledger");
+        } finally {
+            conn.Close();
+            CleanDir(dir);
+        }
+        Console.WriteLine("PASS_SQL_TX_REGISTRY");
+    }
+
+    static void TestSqlMemoryAndMultiConnConcurrency() {
+        // :memory: 临时库自动清理
+        CubeSqlConnection mem = CubeSqlConnection.Open(":memory:");
+        try {
+            mem.Execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, v INTEGER)");
+            mem.Execute("INSERT INTO kv (v) VALUES (42)");
+            Assert(mem.Query("SELECT v FROM kv WHERE id = 1").GetInt(0, 0) == 42, ":memory: ok");
+        } finally {
+            mem.Close();
+        }
+
+        // 8 连接并发点查共享库
+        string dir = "/tmp/cube_v4_sql_mp";
+        CleanDir(dir);
+        string dbPath = dir + "/mp";
+        CubeSqlConnection seed = CubeSqlConnection.Open(dbPath);
+        try {
+            seed.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER)");
+            seed.BeginTransaction();
+            for (int i = 1; i <= 1000; i = i + 1) {
+                seed.Execute("INSERT INTO items (val) VALUES (?)", DbParams.Of(i * 10));
+            }
+            seed.Commit();
+
+            AtomicInt done = new AtomicInt(0);
+            AtomicInt bad = new AtomicInt(0);
+            try {
+                for (int t = 0; t < 8; t = t + 1) {
+                    int tid = t;
+                    Thread.Start(delegate() {
+                        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+                        try {
+                            for (int i = 0; i < 500; i = i + 1) {
+                                int id = ((i * 7 + tid * 13) % 1000) + 1;
+                                DbResult r = c.Query("SELECT val FROM items WHERE id = ?", DbParams.Of(id));
+                                if (r.RowCount() != 1 || r.GetLong(0, 0) != (long)id * 10L) {
+                                    bad.Add(1);
+                                }
+                            }
+                        } finally {
+                            c.Close();
+                        }
+                        done.Add(1);
+                    });
+                }
+                while (done.Load() < 8) { Thread.Sleep(1); }
+                Assert(bad.Load() == 0, "8-conn concurrent SQL reads intact");
+            } finally {
+                done.Dispose();
+                bad.Dispose();
+            }
+        } finally {
+            seed.Close();
+            CleanDir(dir);
+        }
+        Console.WriteLine("PASS_SQL_MEMORY_CONCURRENCY");
+    }
+
+    public static void Main() {
+        TestSqlCrudAndQueries();
+        TestSqlTransactionsAndDriverRegistry();
+        TestSqlMemoryAndMultiConnConcurrency();
+        Console.WriteLine("ALL_CUBE_V4_SQL_TESTS_PASSED");
+    }
+}
