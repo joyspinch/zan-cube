@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Interop;
 using System.Collections.Generic;
 using System.Threading;
 
@@ -941,6 +942,41 @@ public partial class RecordTable {
             if (dense) { skip = 0; }
             int remaining = total - consumed;
             if (dense && limit > 0 && limit < remaining) { remaining = limit; }
+
+            // 热表直读缓冲全量在内存时直接扫描 directPtr（零 pread 系统调用）
+            nint dptr = this.directPtr;
+            if (dptr != (nint)0 && this.directRows == total) {
+                RecordRow scratchD = reuseRow ? new RecordRow(this.schema, new byte[rbytes], 0, true, this) : null;
+                bool hasTombsD = this.tombstones.Count > 0;
+                Span<byte> dsp = new Span<byte>(dptr, total * rbytes);
+                int startPos = consumed;
+                int endPos = total;
+                if (dense && limit > 0 && startPos + limit < endPos) { endPos = startPos + limit; }
+                for (int idx = startPos; idx < endPos; idx = idx + 1) {
+                    int curId = descending ? (total - idx) : (idx + 1);
+                    if (hasTombsD && this.tombstones.ContainsKey(curId)) { continue; }
+                    int rowOff = (curId - 1) * rbytes;
+                    if (dsp[rowOff] == 0) { continue; }
+                    if (skip > 0) { skip--; continue; }
+                    RecordRow r = scratchD;
+                    if (r == null) {
+                        r = new RecordRow(this.schema, new byte[rbytes], curId, true, this);
+                    } else {
+                        r.id = curId;
+                        if (r.varStrs != null && r.varStrs.Count > 0) { r.varStrs.Clear(); }
+                        if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); }
+                    }
+                    NativeMemory.Copy((nint)r.data, dptr + (nint)rowOff, rbytes);
+                    bool cont = visitor(curId, r);
+                    if (!cont) { return; }
+                    if (limit > 0) {
+                        limit--;
+                        if (limit == 0) { return; }
+                    }
+                }
+                return;
+            }
+
             int chunkRows = 65536 / rbytes;
             if (chunkRows < 1) { chunkRows = 1; }
             if (chunkRows > remaining) { chunkRows = remaining; }
@@ -1032,8 +1068,10 @@ public partial class RecordTable {
                             for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
                                 RecordColumn col = this.schema.columns[i];
                                 if (col.dataType == RecordDataType.VarStr) {
+                                    if (r.varStrs == null) { r.varStrs = new Dictionary<string, string>(); }
                                     r.varStrs[col.name] = r.GetVarStr(col.name);
                                 } else if (col.dataType == RecordDataType.Blob) {
+                                    if (r.blobs == null) { r.blobs = new Dictionary<string, byte[]>(); }
                                     r.blobs[col.name] = r.GetBlob(col.name);
                                 }
                             }
@@ -1123,7 +1161,10 @@ public partial class RecordTable {
                 this.totalRows = newTotalRows;
                 this.activeRows = newActiveRows;
                 this.tombstones.Clear();
+                this.isCompactOnDisk = false;
+                this.compactDirty = false;
                 this.ResetRowCacheLocked();
+                this.DirectBufLoadAllLocked();
                 if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
                 this.LoadIndexesLocked();
                 this.RebuildPagedIndexesLocked();
@@ -1163,6 +1204,48 @@ public partial class RecordTable {
         this.RequireWritable();
         if (this.inTx) { throw new InvalidOperationException("cannot checkpoint RecordTable during transaction"); }
         this.RequireIo(this.walFile != null && this.walFile.IsOpen(), "WAL file is closed", this.walFile);
+        if (this.beforePersistenceIo == null) {
+            bool walHasData = this.walValidSize > (long)WAL_HEADER_SIZE;
+            if (!this.tableDirty && !this.compactDirty && !this.blobDirty && !walHasData) {
+                this.FlushPagedIndexesLocked();
+                return;
+            }
+            if (this.isCompactOnDisk) {
+                if (this.compactDirty) {
+                    if (!this.WriteCompactSnapshotLocked(true)) {
+                        this.MaterializeUncompressedLocked();
+                        this.WriteHeaderLocked();
+                        Mutex.Lock(this.ioMtx);
+                        try { this.RequireIo(this.file.Sync(), "sync table checkpoint", this.file); }
+                        finally { Mutex.Unlock(this.ioMtx); }
+                    }
+                } else if (this.tableDirty) {
+                    Mutex.Lock(this.ioMtx);
+                    try { this.RequireIo(this.file.Sync(), "sync compact table checkpoint", this.file); }
+                    finally { Mutex.Unlock(this.ioMtx); }
+                }
+            } else if (this.tableDirty || walHasData) {
+                this.WriteHeaderLocked();
+                Mutex.Lock(this.ioMtx);
+                try { this.RequireIo(this.file.Sync(), "sync table checkpoint", this.file); }
+                finally { Mutex.Unlock(this.ioMtx); }
+            }
+            if (this.blobDirty) {
+                this.WriteBlobHeaderLocked();
+                Mutex.Lock(this.ioMtx);
+                try { this.RequireIo(this.blobFile.Sync(), "sync blob checkpoint", this.blobFile); }
+                finally { Mutex.Unlock(this.ioMtx); }
+                this.blobDirty = false;
+            }
+            this.tableDirty = false;
+            this.compactDirty = false;
+            this.SaveIndexesLocked();
+            this.FlushPagedIndexesLocked();
+            if (walHasData) {
+                this.ResetWalLocked();
+            }
+            return;
+        }
         this.WriteHeaderLocked();
         this.WriteBlobHeaderLocked();
         Mutex.Lock(this.ioMtx);

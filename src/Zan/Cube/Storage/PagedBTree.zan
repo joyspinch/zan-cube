@@ -41,6 +41,7 @@ public class PagedBTree {
     private long entryCount;
     private int height;
     private bool metaDirty;
+    private bool syncDirty;
 
     public PagedBTree() {
         this.path = "";
@@ -55,6 +56,7 @@ public class PagedBTree {
         this.entryCount = 0L;
         this.height = 0;
         this.metaDirty = false;
+        this.syncDirty = false;
     }
 
     public static PagedBTree Open(string path, BlockCache sharedCache = null, long cacheNamespace = 1L,
@@ -209,6 +211,7 @@ public class PagedBTree {
             return false;
         }
         this.metaDirty = false;
+        this.syncDirty = false;
         return true;
     }
 
@@ -228,6 +231,7 @@ public class PagedBTree {
             throw new IOException("failed to write PagedBTree meta page: " + this.file.GetError());
         }
         this.metaDirty = false;
+        this.syncDirty = true;
     }
 
     private void ReadPageLocked(int pageId, byte[] dst) {
@@ -255,6 +259,7 @@ public class PagedBTree {
         if (wrote != PAGE_SIZE) {
             throw new IOException("failed to write PagedBTree page " + Convert.ToString(pageId));
         }
+        this.syncDirty = true;
         if (this.cache != null) {
             long ckey = this.CacheKey(pageId);
             this.cache.Invalidate(ckey);
@@ -1283,8 +1288,10 @@ public class PagedBTree {
         this.rwlock.EnterWrite();
         try {
             if (this.file != null && this.file.IsOpen()) {
+                if (!this.metaDirty && !this.syncDirty) { return; }
                 if (this.metaDirty) { this.WriteMetaLocked(); }
                 this.file.Sync();
+                this.syncDirty = false;
             }
         } finally {
             this.rwlock.ExitWrite();

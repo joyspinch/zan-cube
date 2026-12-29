@@ -83,51 +83,88 @@ public partial class CubeSqlConnection {
             return rt.FindIdsByInt64Range(indexCol, loInt, hiInt);
         }
         if (ak == CubeExecPlan.ACCESS_IDX_IN) {
-            List<int> outIds = new List<int>();
-            Dict<int, bool> seen = new Dict<int, bool>();
             if (isPkIn && inInts != null) {
                 List<long> vals = inInts!;
+                List<int> outIds = new List<int>(earlyLimit > 0 && earlyLimit < vals.Count ? earlyLimit : vals.Count);
+                Dict<int, bool> seen = new Dict<int, bool>();
                 int maxId = rt.TotalRows();
                 for (int i = 0; i < vals.Count; i = i + 1) {
                     int id = (int)vals[i];
                     if (id >= 1 && id <= maxId && !seen.ContainsKey(id)) {
                         seen[id] = true;
                         outIds.Add(id);
+                        if (earlyLimit > 0 && outIds.Count >= earlyLimit) { break; }
                     }
                 }
                 return outIds;
             }
             if (isIntIndex && inInts != null) {
                 List<long> vals = inInts!;
-                for (int i = 0; i < vals.Count; i = i + 1) {
-                    List<int> part = isPagedIndex
-                        ? rt.FindIdsByPagedIndex(indexCol, vals[i])
-                        : rt.FindIdsByInt64(indexCol, vals[i]);
-                    for (int j = 0; j < part.Count; j = j + 1) {
-                        int id = part[j];
-                        if (!seen.ContainsKey(id)) {
-                            seen[id] = true;
-                            outIds.Add(id);
+                int vn = vals.Count;
+                if (vn == 0) { return new List<int>(0); }
+                // 按升序去重 IN 键值：同一列不同键值对应的行 ID 天然互斥，免 Dict 去重并提升 B+ 树叶页局部性
+                long[] uniq = new long[vn];
+                int un = 0;
+                for (int i = 0; i < vn; i = i + 1) {
+                    long v = vals[i];
+                    bool dup = false;
+                    for (int k = 0; k < un; k = k + 1) {
+                        if (uniq[k] == v) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        int pos = un;
+                        while (pos > 0 && uniq[pos - 1] > v) {
+                            uniq[pos] = uniq[pos - 1];
+                            pos = pos - 1;
                         }
+                        uniq[pos] = v;
+                        un = un + 1;
+                    }
+                }
+                if (un == 1) {
+                    if (isPagedIndex) {
+                        return earlyLimit > 0
+                            ? rt.FindIdsByPagedRangeLimit(indexCol, uniq[0], uniq[0], earlyLimit)
+                            : rt.FindIdsByPagedIndex(indexCol, uniq[0]);
+                    }
+                    return rt.FindIdsByInt64(indexCol, uniq[0]);
+                }
+                List<int> outIds = new List<int>(earlyLimit > 0 ? earlyLimit : 16);
+                for (int i = 0; i < un; i = i + 1) {
+                    int need = earlyLimit > 0 ? (earlyLimit - outIds.Count) : 0;
+                    if (earlyLimit > 0 && need <= 0) { break; }
+                    List<int> part = isPagedIndex
+                        ? (need > 0 ? rt.FindIdsByPagedRangeLimit(indexCol, uniq[i], uniq[i], need) : rt.FindIdsByPagedIndex(indexCol, uniq[i]))
+                        : rt.FindIdsByInt64(indexCol, uniq[i]);
+                    if (i == 0 && earlyLimit > 0 && part.Count >= earlyLimit) {
+                        return part;
+                    }
+                    for (int j = 0; j < part.Count; j = j + 1) {
+                        outIds.Add(part[j]);
+                        if (earlyLimit > 0 && outIds.Count >= earlyLimit) { return outIds; }
                     }
                 }
                 return outIds;
             }
             if (inStrs != null) {
                 List<string> svals = inStrs!;
+                List<int> outIds = new List<int>();
                 for (int i = 0; i < svals.Count; i = i + 1) {
-                    List<int> part = rt.FindIdsByIndex(indexCol, svals[i]);
+                    string sv = svals[i];
+                    bool dup = false;
+                    for (int k = 0; k < i; k = k + 1) {
+                        if (svals[k] == sv) { dup = true; break; }
+                    }
+                    if (dup) { continue; }
+                    List<int> part = rt.FindIdsByIndex(indexCol, sv);
                     for (int j = 0; j < part.Count; j = j + 1) {
-                        int id = part[j];
-                        if (!seen.ContainsKey(id)) {
-                            seen[id] = true;
-                            outIds.Add(id);
-                        }
+                        outIds.Add(part[j]);
+                        if (earlyLimit > 0 && outIds.Count >= earlyLimit) { return outIds; }
                     }
                 }
                 return outIds;
             }
-            return outIds;
+            return new List<int>(0);
         }
         return null;
     }

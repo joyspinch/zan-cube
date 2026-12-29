@@ -91,9 +91,11 @@ public class CubeDbTx {
         Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
         RecordRow snap = new RecordRow(st.table.schema, copy, 0, true, st.table);
         if (row.varStrs != null && row.varStrs.Count > 0) {
+            if (snap.varStrs == null) { snap.varStrs = new Dictionary<string, string>(); }
             foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
         }
         if (row.blobs != null && row.blobs.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
             foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
         }
         st.inserts.Add(snap);
@@ -109,9 +111,11 @@ public class CubeDbTx {
         Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
         RecordRow snap = new RecordRow(st.table.schema, copy, id, true, st.table);
         if (row.varStrs != null && row.varStrs.Count > 0) {
+            if (snap.varStrs == null) { snap.varStrs = new Dictionary<string, string>(); }
             foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
         }
         if (row.blobs != null && row.blobs.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
             foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
         }
         st.deletes.Remove(id);
@@ -241,8 +245,22 @@ public partial class ZanDatabase {
                 if (rt != null && rt.IsOpen() && !rt.readOnly) {
                     rt.EnterTableWrite();
                     try {
-                        rt.WriteHeaderLocked();
-                        rt.file.Sync();
+                        if (rt.isCompactOnDisk) {
+                            if (rt.compactDirty) {
+                                if (!rt.WriteCompactSnapshotLocked(true)) {
+                                    rt.MaterializeUncompressedLocked();
+                                    rt.WriteHeaderLocked();
+                                    rt.file.Sync();
+                                }
+                            } else if (rt.tableDirty) {
+                                rt.file.Sync();
+                            }
+                        } else {
+                            rt.WriteHeaderLocked();
+                            rt.file.Sync();
+                        }
+                        rt.tableDirty = false;
+                        rt.compactDirty = false;
                         rt.FlushPagedIndexesLocked();
                     } finally {
                         rt.ExitTableWrite();
@@ -540,6 +558,14 @@ public partial class ZanDatabase {
     }
 
     private void ApplyRowWriteLocked(RecordTable rt, int id, byte[] data, int count) {
+        if (rt.isCompactOnDisk) {
+            if (rt.EnsureDirectBufCapacityLocked(id)) {
+                rt.DirectBufWriteRowLocked(id, data, count);
+                rt.compactDirty = true;
+                rt.tableDirty = true;
+                return;
+            }
+        }
         long off = rt.dataOffset + (long)(id - 1) * (long)rt.schema.rowBytes;
         Mutex.Lock(rt.ioMtx);
         try {
@@ -551,6 +577,7 @@ public partial class ZanDatabase {
         }
         rt.DirectBufWriteRowLocked(id, data, count);
         rt.InvalidateRowPagesLocked(off, count);
+        rt.tableDirty = true;
     }
 
     // 数据库打开时自动扫描并重放未检查点的跨表统一 WAL（真崩溃自动恢复）。

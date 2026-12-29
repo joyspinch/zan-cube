@@ -210,7 +210,7 @@ class ZanDbRecordTableTest {
         Ok(lazy.table == null && first.GetVarStr("title") == "first" && first.GetBlob("body")[0] == 11,
             "cached fields survive table release without retaining the table");
         bool unavailable = false;
-        try { lazy.GetVarStr("title"); }
+        try { lazy.GetBlob("body"); }
         catch (InvalidOperationException ex) { unavailable = true; }
         Ok(unavailable, "uncached variable field requires a live table");
         RecordTable reopened = RecordTable.Open(path, "emp", schema);

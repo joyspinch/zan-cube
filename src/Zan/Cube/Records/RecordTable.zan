@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Interop;
 using Zan.Linq;
 using System.Text;
 using System.Threading;
@@ -117,6 +118,7 @@ public partial class RecordTable {
         this.InitGroupCommitLocked();
         this.InitMvccAndNativeIdxLocked();
         this.InitPagedIndexesLocked();
+        this.InitCompactStorageLocked();
     }
 
     public bool IsOpen() {
@@ -220,7 +222,7 @@ public partial class RecordTable {
                 rt.RebuildStaleIndexesReadOnlyLocked();
             }
             rt.LoadExistingPagedIndexesLocked();
-            rt.DirectBufLoadAllLocked();
+            if (!rt.isCompactOnDisk) { rt.DirectBufLoadAllLocked(); }
             return rt;
         } finally {
             if (rt.lastError != "") { rt.Close(); }
@@ -244,6 +246,7 @@ public partial class RecordTable {
         long schemaOffset = 0L;
         long schemaBytes = 0L;
         long dOffset = 0L;
+        long compBytes = 0L;
         try {
             if (this.file.ReadAt(0, h, HEADER_SIZE) != HEADER_SIZE) {
                 this.lastError = "truncated ztab header";
@@ -261,10 +264,11 @@ public partial class RecordTable {
             schemaOffset = h.ReadU64();
             schemaBytes = h.ReadU64();
             dOffset = h.ReadU64();
+            compBytes = h.ReadU64();
         } finally {
             h.Free();
         }
-        if (magic != MAGIC_TAB || ver != VERSION) {
+        if (magic != MAGIC_TAB || (ver != VERSION && ver != VERSION_COMPACT)) {
             this.lastError = "invalid ztab magic or version";
             this.file.Close();
             return false;
@@ -278,7 +282,13 @@ public partial class RecordTable {
             this.file.Close();
             return false;
         }
-        if (fsize < dOffset + total * (long)rowBytes) {
+        if (ver == VERSION_COMPACT) {
+            if (compBytes < 0L || (total > 0L && compBytes <= 0L) || fsize < dOffset + compBytes) {
+                this.lastError = "truncated compact ztab data";
+                this.file.Close();
+                return false;
+            }
+        } else if (fsize < dOffset + total * (long)rowBytes) {
             this.lastError = "truncated ztab data: file size smaller than header records";
             this.file.Close();
             return false;
@@ -303,7 +313,13 @@ public partial class RecordTable {
         this.totalRows = (int)total;
         this.activeRows = (int)active;
         this.dataOffset = dOffset;
-        if (this.totalRows > this.activeRows) {
+        if (ver == VERSION_COMPACT) {
+            if (!this.LoadCompactDataLocked(compBytes)) {
+                this.lastError = "corrupted compact ztab data";
+                this.file.Close();
+                return false;
+            }
+        } else if (this.totalRows > this.activeRows) {
             ByteBuffer flagBuf = ByteBuffer.Alloc(1);
             try {
                 for (int id = 1; id <= this.totalRows; id = id + 1) {
@@ -321,7 +337,7 @@ public partial class RecordTable {
     }
 
     internal static RecordTable OpenWithPersistenceIo(string basePath, string name, RecordSchema schema,
-        Action<RecordTable, string> observer, DbCipher cipher = null) {
+        Action<RecordTable, string> observer, DbCipher cipher = null, bool skipInitialSync = false) {
         if (basePath == null || basePath.Length == 0) {
             throw new ArgumentException("basePath cannot be null or empty");
         }
@@ -347,10 +363,12 @@ public partial class RecordTable {
         if (exists) {
             if (!rt.OpenExistingLocked()) { return rt; }
         } else {
-            if (!rt.CreateNewLocked(schema)) { return rt; }
+            if (!rt.CreateNewLocked(schema, skipInitialSync)) { return rt; }
         }
         // Reconfirm on reopen too: a prior failed open may have left unsynced namespace entries.
-        rt.SyncOpenFilesLocked();
+        if (!skipInitialSync || rt.beforePersistenceIo != null) {
+            rt.SyncOpenFilesLocked();
+        }
         return rt;
         } catch (IOException ex) {
             if (rt.lastError == "") { rt.lastError = "open failed: " + ex.Message; }
@@ -390,6 +408,7 @@ public partial class RecordTable {
         long schemaOffset = 0L;
         long schemaBytes = 0L;
         long dOffset = 0L;
+        long compBytes = 0L;
         try {
             if (this.file.ReadAt(0, h, HEADER_SIZE) != HEADER_SIZE) {
                 this.lastError = "truncated ztab header";
@@ -407,11 +426,12 @@ public partial class RecordTable {
             schemaOffset = h.ReadU64();
             schemaBytes = h.ReadU64();
             dOffset = h.ReadU64();
+            compBytes = h.ReadU64();
         } finally {
             h.Free();
         }
 
-        if (magic != MAGIC_TAB || ver != VERSION) {
+        if (magic != MAGIC_TAB || (ver != VERSION && ver != VERSION_COMPACT)) {
             this.lastError = "invalid ztab magic or version";
             this.file.Close();
             return false;
@@ -428,7 +448,13 @@ public partial class RecordTable {
             return false;
         }
 
-        if (fsize < dOffset + total * (long)rowBytes) {
+        if (ver == VERSION_COMPACT) {
+            if (compBytes < 0L || (total > 0L && compBytes <= 0L) || fsize < dOffset + compBytes) {
+                this.lastError = "truncated compact ztab data";
+                this.file.Close();
+                return false;
+            }
+        } else if (fsize < dOffset + total * (long)rowBytes) {
             this.lastError = "truncated ztab data: file size smaller than header records";
             this.file.Close();
             return false;
@@ -456,7 +482,13 @@ public partial class RecordTable {
         this.activeRows = (int)active;
         this.dataOffset = dOffset;
 
-        if (this.totalRows > this.activeRows) {
+        if (ver == VERSION_COMPACT) {
+            if (!this.LoadCompactDataLocked(compBytes)) {
+                this.lastError = "corrupted compact ztab data";
+                this.file.Close();
+                return false;
+            }
+        } else if (this.totalRows > this.activeRows) {
             ByteBuffer flagBuf = ByteBuffer.Alloc(1);
             try {
                 for (int id = 1; id <= this.totalRows; id = id + 1) {
@@ -475,11 +507,11 @@ public partial class RecordTable {
         this.LoadIndexesLocked();
         this.LoadExistingPagedIndexesLocked();
         this.OpenOrCreateWalFileLocked();
-        this.DirectBufLoadAllLocked();
+        if (!this.isCompactOnDisk) { this.DirectBufLoadAllLocked(); }
         return true;
     }
 
-    private bool CreateNewLocked(RecordSchema schema) {
+    private bool CreateNewLocked(RecordSchema schema, bool skipInitialSync = false) {
         if (schema == null || schema.columns.Count == 0) {
             this.lastError = "schema must be provided for new RecordTable";
             return false;
@@ -509,7 +541,7 @@ public partial class RecordTable {
 
         this.WriteHeaderLocked();
         this.OpenOrCreateBlobFileLocked();
-        this.OpenOrCreateWalFileLocked();
+        this.OpenOrCreateWalFileLocked(skipInitialSync);
         return true;
     }
 
@@ -588,6 +620,11 @@ public partial class RecordTable {
     }
 
     public void WriteHeaderLocked() {
+        if (this.isCompactOnDisk) {
+            this.compactDirty = true;
+            this.tableDirty = true;
+            return;
+        }
         ByteBuffer h = ByteBuffer.Alloc(HEADER_SIZE);
         h.WriteRaw(MAGIC_TAB, 4);
         h.WriteU32((long)VERSION);
@@ -609,7 +646,7 @@ public partial class RecordTable {
     }
 
     // 打开或创建伴生 .zwal 预写日志
-    public void OpenOrCreateWalFileLocked() {
+    public void OpenOrCreateWalFileLocked(bool skipInitialSync = false) {
         this.BeforePersistenceIo("open-recovery");
         bool walExists = File.Exists(this.walPath);
         if (walExists) {
@@ -649,7 +686,7 @@ public partial class RecordTable {
         } else {
             this.walFile = PageFile.Open(this.walPath).Protect(this.cipher, this.walPath, true);
             if (this.walFile != null && this.walFile.IsOpen()) {
-                this.ResetWalLocked();
+                this.ResetWalLocked(!skipInitialSync || this.beforePersistenceIo != null);
             }
         }
         this.RequireIo(this.walFile != null && this.walFile.IsOpen(), "open WAL", this.walFile);
@@ -690,7 +727,13 @@ public partial class RecordTable {
             for (int j = 0; j < rbytes; j = j + 1) {
                 rdata[j] = (byte)payload.ReadU8();
             }
-            this.WriteReplayRowLocked(tabOff, (nint)rdata, rbytes);
+            if (this.isCompactOnDisk && this.EnsureDirectBufCapacityLocked(id)) {
+                this.DirectBufWriteRowLocked(id, rdata, rbytes);
+                this.compactDirty = true;
+                this.tableDirty = true;
+            } else {
+                this.WriteReplayRowLocked(tabOff, (nint)rdata, rbytes);
+            }
             if (id > this.totalRows) { this.totalRows = id; }
             this.tombstones.Remove(id);
             this.IndexRowLocked(new RecordRow(this.schema, rdata, id, true, this));
@@ -700,7 +743,13 @@ public partial class RecordTable {
             this.tombstones[id] = true;
             byte[] zeroFlag = new byte[1];
             zeroFlag[0] = 0;
-            this.WriteReplayRowLocked(tabOff, (nint)zeroFlag, 1);
+            if (this.isCompactOnDisk && this.EnsureDirectBufCapacityLocked(id)) {
+                this.DirectBufWriteRowLocked(id, zeroFlag, 1);
+                this.compactDirty = true;
+                this.tableDirty = true;
+            } else {
+                this.WriteReplayRowLocked(tabOff, (nint)zeroFlag, 1);
+            }
         }
     }
 
@@ -789,7 +838,14 @@ public partial class RecordTable {
 
         if (replayedAny) {
             this.activeRows = this.totalRows - this.tombstones.Count;
-            this.WriteHeaderLocked();
+            if (this.isCompactOnDisk) {
+                if (!this.WriteCompactSnapshotLocked(true)) {
+                    this.MaterializeUncompressedLocked();
+                    this.WriteHeaderLocked();
+                }
+            } else {
+                this.WriteHeaderLocked();
+            }
         }
     }
 
@@ -836,7 +892,7 @@ public partial class RecordTable {
     }
 
     // 重置 WAL 预写日志（在 Checkpoint / Flush 时安全截断）
-    public void ResetWalLocked() {
+    public void ResetWalLocked(bool syncNow = true) {
         this.RequireWritable();
         this.RequireIo(this.walFile != null && this.walFile.IsOpen(), "WAL file is closed", this.walFile);
         ByteBuffer h = ByteBuffer.Alloc(WAL_HEADER_SIZE);
@@ -851,8 +907,10 @@ public partial class RecordTable {
             this.RequireIo(this.walFile.WriteAt(0, h.Raw(), WAL_HEADER_SIZE) == WAL_HEADER_SIZE, "write WAL checkpoint", this.walFile);
             this.BeforePersistenceIo("wal-reset-truncate");
             this.RequireIo(this.walFile.Truncate((long)WAL_HEADER_SIZE), "truncate WAL checkpoint", this.walFile);
-            this.BeforePersistenceIo("wal-reset-sync");
-            this.RequireIo(this.walFile.Sync(), "sync WAL checkpoint", this.walFile);
+            if (syncNow) {
+                this.BeforePersistenceIo("wal-reset-sync");
+                this.RequireIo(this.walFile.Sync(), "sync WAL checkpoint", this.walFile);
+            }
             this.walValidSize = (long)WAL_HEADER_SIZE;
         } finally {
             Mutex.Unlock(this.ioMtx);
@@ -1064,6 +1122,14 @@ public partial class RecordTable {
     }
 
     private void WriteRowLocked(int id, byte[] data, int count, string operation) {
+        if (this.isCompactOnDisk) {
+            if (this.EnsureDirectBufCapacityLocked(id)) {
+                this.DirectBufWriteRowLocked(id, data, count);
+                this.compactDirty = true;
+                this.tableDirty = true;
+                return;
+            }
+        }
         long off = this.dataOffset + (long)(id - 1) * (long)this.schema.rowBytes;
         Mutex.Lock(this.ioMtx);
         try {
@@ -1071,6 +1137,7 @@ public partial class RecordTable {
         } finally { Mutex.Unlock(this.ioMtx); }
         this.DirectBufWriteRowLocked(id, data, count);
         this.InvalidateRowPagesLocked(off, count);
+        this.tableDirty = true;
     }
 
     // FlushRowBlobsLocked 已写入变长数据，只需保留行字节和其中的偏移。
@@ -1157,7 +1224,7 @@ public partial class RecordTable {
             this.ValidateUniqueForBatchLocked(rows);
             firstId = this.totalRows + 1;
 
-            // 1. 仅当 Schema 含变长列时写大字段 blob 存储；定长表零额外扫描开销
+            // 1. 仅当 Schema 含变长列且行内存在未内联变长缓冲时写大字段 blob 存储
             bool hasBlobs = this.HasBlobColumnsLocked();
             for (int i = 0; i < n; i = i + 1) {
                 RecordRow r = rows[i];
@@ -1166,7 +1233,7 @@ public partial class RecordTable {
                 r.isActive = true;
                 r.table = this;
                 r.data[0] = 1;
-                if (hasBlobs) { this.FlushRowBlobsLocked(r); }
+                if (hasBlobs && (r.varStrs != null || r.blobs != null)) { this.FlushRowBlobsLocked(r); }
             }
 
             if (this.inTx) {
@@ -1176,6 +1243,59 @@ public partial class RecordTable {
                 this.totalRows = firstId + n - 1;
                 this.activeRows = this.activeRows + n;
                 return;
+            }
+
+            // 空表首次批量装载直写快路径：免 .zwal 双写，优先 ZTAB v2 零字节位图紧凑落盘（头部更新即原子提交点）
+            if (this.beforePersistenceIo == null && this.cipher == null
+                && this.totalRows == 0 && this.walValidSize == (long)WAL_HEADER_SIZE && n >= 16) {
+                if (this.blobDirty) {
+                    this.WriteBlobHeaderLocked();
+                    if (this.durability == RecordTable.DUR_SYNC) {
+                        this.RequireIo(this.blobFile.Sync(), "sync blob before bulk", this.blobFile);
+                    }
+                    this.blobDirty = false;
+                }
+                if (this.EnsureDirectBufCapacityLocked(n)) {
+                    nint dptr = this.directPtr;
+                    for (int i = 0; i < n; i = i + 1) {
+                        NativeMemory.Copy(dptr + (nint)((long)i * (long)rbytes), (nint)rows[i].data, rbytes);
+                    }
+                    this.directRows = n;
+                    this.totalRows = n;
+                    this.activeRows = n;
+                    if (this.WriteCompactSnapshotLocked(false)) {
+                        bool hasAnyIdxC = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
+                        if (hasAnyIdxC) {
+                            for (int i = 0; i < n; i = i + 1) { this.IndexRowLocked(rows[i]); }
+                        }
+                        return;
+                    }
+                    int rawBytes = n * rbytes;
+                    Mutex.Lock(this.ioMtx);
+                    try {
+                        this.RequireIo(this.file.WriteAt(this.dataOffset, dptr, rawBytes) == rawBytes, "write direct bulk data", this.file);
+                        if (this.durability == RecordTable.DUR_SYNC) {
+                            this.RequireIo(this.file.Sync(), "sync direct bulk data", this.file);
+                        }
+                    } finally {
+                        Mutex.Unlock(this.ioMtx);
+                    }
+                    this.WriteHeaderLocked();
+                    if (this.durability == RecordTable.DUR_SYNC) {
+                        Mutex.Lock(this.ioMtx);
+                        try {
+                            this.RequireIo(this.file.Sync(), "sync direct bulk header", this.file);
+                        } finally {
+                            Mutex.Unlock(this.ioMtx);
+                        }
+                    }
+                    this.tableDirty = (this.durability != RecordTable.DUR_SYNC);
+                    bool hasAnyIdxR = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
+                    if (hasAnyIdxR) {
+                        for (int i = 0; i < n; i = i + 1) { this.IndexRowLocked(rows[i]); }
+                    }
+                    return;
+                }
             }
 
             // 2. 批量 WAL 帧写入

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Interop;
 using Zan.Json;
 using Zan.Security.Cryptography;
 using System.Text;
@@ -291,15 +292,7 @@ public partial class RecordTable {
                     byte[] oldBuf = new byte[oldRowBytes];
                     byte[] newBuf = new byte[newRowBytes];
                     for (int id = 1; id <= this.totalRows; id = id + 1) {
-                        long oldOff = this.dataOffset + (long)(id - 1) * (long)oldRowBytes;
-                        int got = 0;
-                        Mutex.Lock(this.ioMtx);
-                        try {
-                            got = this.file.ReadRaw(oldOff, (nint)oldBuf, oldRowBytes);
-                        } finally {
-                            Mutex.Unlock(this.ioMtx);
-                        }
-                        if (got != oldRowBytes) {
+                        if (!this.ReadRowBytesCachedLocked(id, oldBuf)) {
                             throw new IOException("short read during AddColumn at row " + Convert.ToString(id));
                         }
                         // 新列区域保持 0 初始化（Int/Float=0, Bool=false, FixedStr="", VarStr/Blob=(0,0)）
@@ -361,7 +354,10 @@ public partial class RecordTable {
                 this.file = reopened;
                 this.schema = newSchema;
                 this.dataOffset = newDataOffset;
+                this.isCompactOnDisk = false;
+                this.compactDirty = false;
                 this.ResetRowCacheLocked();
+                this.DirectBufLoadAllLocked();
                 if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
                 this.ResetWalLocked();
                 this.SaveIndexesLocked();
@@ -593,6 +589,34 @@ public partial class RecordTable {
         int rbytes = this.schema.rowBytes;
         int total = this.totalRows;
         if (rbytes <= 0 || total <= 0) { return; }
+        nint dptr = this.directPtr;
+        if (dptr != (nint)0 && this.directRows == total) {
+            bool hasTombsD = this.tombstones.Count > 0;
+            for (int curId = 1; curId <= total; curId = curId + 1) {
+                if (hasTombsD && this.tombstones.ContainsKey(curId)) { continue; }
+                byte[] buf = new byte[rbytes];
+                NativeMemory.Copy((nint)buf, dptr + (nint)((long)(curId - 1) * (long)rbytes), rbytes);
+                if (buf[0] == 0) {
+                    this.tombstones[curId] = true;
+                    hasTombsD = true;
+                    continue;
+                }
+                RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
+                string key = RecordTable.ExtractColKeyFor(r, col);
+                if (key != null) {
+                    List<int> bucket = null;
+                    if (!idx.TryGetValue(key, out bucket)) {
+                        bucket = new List<int>();
+                        idx[key] = bucket;
+                        sortedKeys.Add(key);
+                    } else if (unique) {
+                        throw new InvalidOperationException("cannot create unique index '" + col.name + "': duplicate key exists");
+                    }
+                    bucket.Add(curId);
+                }
+            }
+            return;
+        }
         int chunkRows = 65536 / rbytes;
         if (chunkRows < 1) { chunkRows = 1; }
         if (chunkRows > total) { chunkRows = total; }
@@ -650,6 +674,32 @@ public partial class RecordTable {
         if (rbytes <= 0 || total <= 0) { return; }
         List<string> partNames = new List<string>();
         for (int i = 0; i < cols.Count; i = i + 1) { partNames.Add(cols[i].name); }
+        nint dptr = this.directPtr;
+        if (dptr != (nint)0 && this.directRows == total) {
+            bool hasTombsD = this.tombstones.Count > 0;
+            for (int curId = 1; curId <= total; curId = curId + 1) {
+                if (hasTombsD && this.tombstones.ContainsKey(curId)) { continue; }
+                byte[] buf = new byte[rbytes];
+                NativeMemory.Copy((nint)buf, dptr + (nint)((long)(curId - 1) * (long)rbytes), rbytes);
+                if (buf[0] == 0) {
+                    this.tombstones[curId] = true;
+                    hasTombsD = true;
+                    continue;
+                }
+                RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
+                string key = this.ExtractCompositeKeyLocked(r, partNames);
+                List<int> bucket = null;
+                if (!idx.TryGetValue(key, out bucket)) {
+                    bucket = new List<int>();
+                    idx[key] = bucket;
+                    sortedKeys.Add(key);
+                } else if (unique) {
+                    throw new InvalidOperationException("cannot create unique composite index '" + idxName + "': duplicate key exists");
+                }
+                bucket.Add(curId);
+            }
+            return;
+        }
         int chunkRows = 65536 / rbytes;
         if (chunkRows < 1) { chunkRows = 1; }
         if (chunkRows > total) { chunkRows = total; }

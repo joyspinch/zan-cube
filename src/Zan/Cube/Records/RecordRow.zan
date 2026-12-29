@@ -26,13 +26,8 @@ public class RecordRow {
         this.id = 0;
         this.isActive = true;
         this.table = null;
-        if (schema.hasVarCols) {
-            this.varStrs = new Dictionary<string, string>();
-            this.blobs = new Dictionary<string, byte[]>();
-        } else {
-            this.varStrs = null;
-            this.blobs = null;
-        }
+        this.varStrs = null;
+        this.blobs = null;
     }
 
     public RecordRow(RecordSchema schema, byte[] raw, int id, bool isActive, RecordTable table = null) {
@@ -44,13 +39,8 @@ public class RecordRow {
         this.id = id;
         this.isActive = isActive;
         this.table = table;
-        if (schema.hasVarCols) {
-            this.varStrs = new Dictionary<string, string>();
-            this.blobs = new Dictionary<string, byte[]>();
-        } else {
-            this.varStrs = null;
-            this.blobs = null;
-        }
+        this.varStrs = null;
+        this.blobs = null;
     }
 
     public void SetInt32(string colName, int val) {
@@ -284,10 +274,35 @@ public class RecordRow {
         return this.data[col.offset] != 0;
     }
 
+    // 预解析变长文本高速写入：ASCII 且 <= 7 字节直接 SSO 内联至行内存，零 Dictionary 与 Encoding.GetBytes 分配
+    public void SetVarStrFast(RecordColumn col, string val) {
+        if (col == null) { return; }
+        string s = val != null ? val : "";
+        int len = s.Length;
+        if (len <= 7) {
+            bool ascii = true;
+            for (int k = 0; k < len; k = k + 1) {
+                if (((int)s[k] & 255) >= 128) { ascii = false; break; }
+            }
+            if (ascii) {
+                int off = col.offset;
+                for (int k = 0; k < len; k = k + 1) { this.data[off + k] = (byte)((int)s[k] & 255); }
+                for (int k = len; k < 7; k = k + 1) { this.data[off + k] = 0; }
+                this.data[off + 7] = (byte)(128 | len);
+                if (this.varStrs != null && this.varStrs.ContainsKey(col.name)) {
+                    this.varStrs.Remove(col.name);
+                }
+                return;
+            }
+        }
+        if (this.varStrs == null) { this.varStrs = new Dictionary<string, string>(); }
+        this.varStrs[col.name] = s;
+    }
+
     public void SetStrFast(RecordColumn col, string val) {
         if (col == null) { return; }
         if (col.dataType == RecordDataType.VarStr) {
-            this.SetVarStr(col.name, val);
+            this.SetVarStrFast(col, val);
             return;
         }
         int off = col.offset;
@@ -321,8 +336,7 @@ public class RecordRow {
         if (col == null || col.dataType != RecordDataType.VarStr) {
             throw new ArgumentException("invalid column or type mismatch for: " + colName);
         }
-        if (this.varStrs == null) { this.varStrs = new Dictionary<string, string>(); }
-        this.varStrs[colName] = val != null ? val : "";
+        this.SetVarStrFast(col, val);
     }
 
     // 变长文本读取：若有缓存则直接返回，否则直读 .zblob

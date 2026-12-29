@@ -150,9 +150,11 @@ public class CubeMvccTx {
         Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
         RecordRow snap = new RecordRow(this.owner.schema, copy, 0, true, this.owner);
         if (row.varStrs != null && row.varStrs.Count > 0) {
+            if (snap.varStrs == null) { snap.varStrs = new Dictionary<string, string>(); }
             foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
         }
         if (row.blobs != null && row.blobs.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
             foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
         }
         this.stagedInserts.Add(snap);
@@ -167,9 +169,11 @@ public class CubeMvccTx {
         Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
         RecordRow snap = new RecordRow(this.owner.schema, copy, id, true, this.owner);
         if (row.varStrs != null && row.varStrs.Count > 0) {
+            if (snap.varStrs == null) { snap.varStrs = new Dictionary<string, string>(); }
             foreach (string k in row.varStrs) { snap.varStrs[k] = row.varStrs[k]; }
         }
         if (row.blobs != null && row.blobs.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
             foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
         }
         this.stagedDeletes.Remove(id);
@@ -224,13 +228,40 @@ public partial class RecordTable {
         int rbytes = this.schema.rowBytes;
         int total = this.totalRows;
         if (total > 0 && rbytes > 0) {
+            int colOff = col.offset;
+            bool is64 = col.dataType == RecordDataType.Int64;
+            nint dptr = this.directPtr;
+            if (dptr != (nint)0 && this.directRows == total) {
+                Span<byte> sp = new Span<byte>(dptr, total * rbytes);
+                bool hasTombsD = this.tombstones.Count > 0;
+                for (int curId = 1; curId <= total; curId = curId + 1) {
+                    if (hasTombsD && this.tombstones.ContainsKey(curId)) { continue; }
+                    int ro = (curId - 1) * rbytes;
+                    if (sp[ro] == 0) { continue; }
+                    int o = ro + colOff;
+                    long kv = is64
+                        ? (((long)sp[o] & 255L)
+                          | (((long)sp[o + 1] & 255L) << 8)
+                          | (((long)sp[o + 2] & 255L) << 16)
+                          | (((long)sp[o + 3] & 255L) << 24)
+                          | (((long)sp[o + 4] & 255L) << 32)
+                          | (((long)sp[o + 5] & 255L) << 40)
+                          | (((long)sp[o + 6] & 255L) << 48)
+                          | (((long)sp[o + 7] & 255L) << 56))
+                        : (long)(((int)sp[o] & 255)
+                          | (((int)sp[o + 1] & 255) << 8)
+                          | (((int)sp[o + 2] & 255) << 16)
+                          | (((int)sp[o + 3] & 255) << 24));
+                    nidx.Add(kv, curId);
+                }
+                this.nativeIntIndexes[col.name] = nidx;
+                return;
+            }
             int chunkRows = 65536 / rbytes;
             if (chunkRows < 1) { chunkRows = 1; }
             if (chunkRows > total) { chunkRows = total; }
             byte[] chunk = new byte[chunkRows * rbytes];
             int id = 1;
-            int colOff = col.offset;
-            bool is64 = col.dataType == RecordDataType.Int64;
             while (id <= total) {
                 int batch = total - id + 1;
                 if (batch > chunkRows) { batch = chunkRows; }

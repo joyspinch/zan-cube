@@ -142,14 +142,18 @@ public partial class ZanDatabase : IDisposable {
 
     // 返回指定名称的纯二进制结构化表格（RecordTable），零 JsonValue 装箱
     public RecordTable GetRecordTable(string name, RecordSchema schema = null) {
+        return this.GetRecordTableInternal(name, schema, false);
+    }
+
+    internal RecordTable GetRecordTableInternal(string name, RecordSchema schema, bool skipInitialSync) {
         if (this.tlock == null || this.kv == null) { throw new InvalidOperationException("ZanDatabase is closed"); }
         this.tlock.EnterWrite();
         try {
-            return this.GetRecordTableLocked(name, schema);
+            return this.GetRecordTableLocked(name, schema, skipInitialSync);
         } finally { this.tlock.ExitWrite(); }
     }
 
-    public RecordTable GetRecordTableLocked(string name, RecordSchema schema = null) {
+    public RecordTable GetRecordTableLocked(string name, RecordSchema schema = null, bool skipInitialSync = false) {
         for (int i = 0; i < this.recordTables.Count; i = i + 1) {
             if (this.recordTables[i].name == name) { return this.recordTables[i].table; }
         }
@@ -157,7 +161,7 @@ public partial class ZanDatabase : IDisposable {
         string basePath = this.kv.basePath;
         RecordTable rt = this.readOnly
             ? RecordTable.OpenReadOnlyCore(basePath, name, this.kv.cipher)
-            : RecordTable.OpenWithPersistenceIo(basePath, name, schema, null, this.kv.cipher);
+            : RecordTable.OpenWithPersistenceIo(basePath, name, schema, null, this.kv.cipher, skipInitialSync);
         this.recordTables.Add(new RecordTableEntry(name, rt));
         return rt;
     }

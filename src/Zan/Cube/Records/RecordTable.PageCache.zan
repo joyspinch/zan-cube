@@ -213,6 +213,7 @@ public partial class RecordTable {
         if (rbytes <= 0 || wantRows <= 0) { return false; }
         long needBytes = (long)wantRows * (long)rbytes;
         if (needBytes > this.directCapBytes || needBytes > 268435456L) {
+            if (this.isCompactOnDisk) { this.MaterializeUncompressedLocked(); }
             this.DirectBufResetLocked();
             return false;
         }
@@ -249,6 +250,7 @@ public partial class RecordTable {
         if (newAlloc > this.directCapBytes) {
             newCapRows = (int)(this.directCapBytes / (long)rbytes);
             if (newCapRows < wantRows) {
+                if (this.isCompactOnDisk) { this.MaterializeUncompressedLocked(); }
                 this.DirectBufResetLocked();
                 return false;
             }
