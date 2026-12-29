@@ -565,14 +565,16 @@ public partial class CubeSqlConnection {
             return 1;
         }
 
-        List<int>? targetIds = this.FindCandidateIdsLocked(rt, plan, prms);
+        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, tx != null);
+        if (ep.emptyResult) { this.lastChanges = 0; return 0; }
+        List<int>? targetIds = this.MaterializeCandidateIdsLocked(rt, ep);
         int updated = 0;
         if (targetIds != null) {
             for (int i = 0; i < targetIds.Count; i = i + 1) {
                 int id = targetIds[i];
                 RecordRow? row = tx != null ? tx.Get(plan.tableName, id) : rt.Get(id);
                 if (row == null) { continue; }
-                if (!CubeSqlConnection.EvalPred(plan.wherePred, row, id, schema, prms)) { continue; }
+                if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
                 CubeSqlConnection.ApplySetItems(row, schema, setItems, prms);
                 if (tx != null) { tx.Update(plan.tableName, id, row); }
                 else { rt.Update(id, row); }
@@ -621,13 +623,15 @@ public partial class CubeSqlConnection {
             return this.lastChanges;
         }
 
+        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, tx != null);
+        if (ep.emptyResult) { this.lastChanges = 0; return 0; }
         List<int> matched = new List<int>();
-        List<int>? cand = this.FindCandidateIdsLocked(rt, plan, prms);
+        List<int>? cand = this.MaterializeCandidateIdsLocked(rt, ep);
         if (cand != null) {
             for (int i = 0; i < cand.Count; i = i + 1) {
                 int id = cand[i];
                 RecordRow? row = tx != null ? tx.Get(plan.tableName, id) : rt.Get(id);
-                if (row != null && CubeSqlConnection.EvalPred(plan.wherePred, row, id, schema, prms)) {
+                if (row != null && (ep.residualPreds.Count == 0 || CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms))) {
                     matched.Add(id);
                 }
             }
@@ -650,38 +654,6 @@ public partial class CubeSqlConnection {
         }
         this.lastChanges = deleted;
         return deleted;
-    }
-
-    private List<int>? FindCandidateIdsLocked(RecordTable rt, CubeSqlPlan plan, DbParams prms) {
-        if (this.activeTx != null) { return null; }
-        RecordSchema schema = rt.Schema();
-        if (plan.fastColEq && plan.fastIdxVal != null) {
-            RecordColumn? col = schema.FindColumn(plan.fastIdxCol);
-            if (col != null) {
-                if (rt.GetPagedIndex(col.name) != null) {
-                    return rt.FindIdsByPagedIndex(col.name, CubeSqlConnection.EvalInt(plan.fastIdxVal, prms));
-                }
-                if (col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Int32) {
-                    if (rt.HasIndex(col.name)) {
-                        return rt.FindIdsByInt64(col.name, CubeSqlConnection.EvalInt(plan.fastIdxVal, prms));
-                    }
-                } else if (rt.HasIndex(col.name)) {
-                    return rt.FindIdsByIndex(col.name, CubeSqlConnection.EvalText(plan.fastIdxVal, prms));
-                }
-            }
-        }
-        if (plan.fastColRange && plan.fastIdxLo != null && plan.fastIdxHi != null) {
-            RecordColumn? col = schema.FindColumn(plan.fastIdxCol);
-            if (col != null) {
-                if (rt.GetPagedIndex(col.name) != null) {
-                    return rt.FindIdsByPagedRange(col.name, CubeSqlConnection.EvalInt(plan.fastIdxLo, prms), CubeSqlConnection.EvalInt(plan.fastIdxHi, prms));
-                }
-                if ((col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Int32) && rt.HasIndex(col.name)) {
-                    return rt.FindIdsByInt64Range(col.name, CubeSqlConnection.EvalInt(plan.fastIdxLo, prms), CubeSqlConnection.EvalInt(plan.fastIdxHi, prms));
-                }
-            }
-        }
-        return null;
     }
 
     private DbResult QueryPlanLocked(CubeSqlPlan plan, DbParams prms) {
@@ -716,6 +688,18 @@ public partial class CubeSqlConnection {
 
         RecordTable rt = this.RequireTableLocked(plan.tableName);
         RecordSchema schema = rt.Schema();
+
+        // ===== EXPLAIN [QUERY PLAN] =====
+        if (plan.isExplain) {
+            CubeExecPlan expPlan = CubeSqlOptimizer.Optimize(plan, rt, prms, this.activeTx != null);
+            RecordTable? joinRt = plan.joinType != CubeSqlPlan.JOIN_NONE && plan.joinTableName.Length > 0 ? this.RequireTableLocked(plan.joinTableName) : null;
+            return CubeSqlOptimizer.FormatExplain(expPlan, plan, joinRt);
+        }
+
+        // ===== 多表 JOIN（O(1) PK Lookup Join / Hash Join）=====
+        if (plan.joinType != CubeSqlPlan.JOIN_NONE && plan.joinTableName.Length > 0) {
+            return this.QueryJoinLocked(plan, prms);
+        }
 
         // ===== 快路径 1：无锁 Seqlock 主键单列标量点查（SELECT bal FROM t WHERE id = ?）=====
         if (plan.fastPkEq && plan.fastPkVal != null && this.activeTx == null && !plan.hasAggregate && plan.groupByCol.Length == 0 && sel.Count == 1 && sel[0].kind == CubeSqlSelectItem.SEL_COL) {
@@ -768,22 +752,44 @@ public partial class CubeSqlConnection {
             return res;
         }
 
-        // ===== 快路径 4：索引定位（PagedBTree / Native Int64 / String Index）或全表扫描 =====
-        List<int>? candIds = this.FindCandidateIdsLocked(rt, plan, prms);
-        bool indexedExact = candIds != null && (plan.fastColEq || plan.fastColRange);
+        // ===== 查询优化器：CNF 展平、复合 AND 索引评分下推、覆盖索引、序消除、Top-K 有界堆 =====
+        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, curTx != null);
 
-        // 含聚合（带 WHERE 或 GROUP BY）
+        // 覆盖索引零回表快路径（COUNT(*) / SELECT id[, eqIdxCol]）
+        if (ep.coveringCount || ep.coveringCols) {
+            return this.QueryCoveringLocked(rt, schema, plan, ep, sel);
+        }
+
+        List<int>? candIds = this.MaterializeCandidateIdsLocked(rt, ep);
+
+        // 哈希 GROUP BY 分组聚合
+        if (plan.groupByCol.Length > 0) {
+            return this.QueryGroupByLocked(rt, schema, plan, ep, sel, candIds, prms);
+        }
+
+        // 含 WHERE 聚合（使用优化器索引下推 + 残余谓词）
         if (plan.hasAggregate) {
-            return this.QueryGeneralAggregateLocked(rt, schema, plan, sel, candIds, indexedExact, prms);
+            return this.QueryGeneralAggregateLocked(rt, schema, plan, ep, sel, candIds, prms);
+        }
+
+        // ORDER BY 序消除快路径（PK 序 / PagedBTree 叶序早停）
+        if (ep.orderEliminated) {
+            return this.QueryOrderEliminatedLocked(rt, schema, plan, ep, sel, prms);
+        }
+
+        // Top-K 有界堆快路径（ORDER BY ... LIMIT K）
+        if (ep.useTopKHeap) {
+            return this.QueryTopKHeapLocked(rt, schema, plan, ep, sel, candIds, prms);
         }
 
         List<string> colNames = this.ExpandSelectColumnNames(sel, schema);
         DbResult result = new DbResult();
         result.SetColumnCount(colNames.Count);
         for (int c = 0; c < colNames.Count; c = c + 1) { result.AddColumnName(colNames[c]); }
+        if (ep.emptyResult) { return result; }
 
-        int limit = plan.hasLimit && plan.limitVal != null ? (int)CubeSqlConnection.EvalInt(plan.limitVal, prms) : -1;
-        int offset = plan.hasOffset && plan.offsetVal != null ? (int)CubeSqlConnection.EvalInt(plan.offsetVal, prms) : 0;
+        int limit = ep.limit;
+        int offset = ep.offset;
         List<CubeSqlOrderItem>? ordList = plan.orderItems;
         bool needSort = ordList != null && ordList.Count > 0;
 
@@ -794,9 +800,9 @@ public partial class CubeSqlConnection {
                 for (int i = 0; i < candIds.Count; i = i + 1) {
                     if (limit >= 0 && emitted >= limit) { break; }
                     int id = candIds[i];
-                    RecordRow? row = rt.Get(id);
+                    RecordRow? row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
                     if (row == null) { continue; }
-                    if (!indexedExact && !CubeSqlConnection.EvalPred(plan.wherePred, row, id, schema, prms)) { continue; }
+                    if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
                     if (seen < offset) { seen = seen + 1; continue; }
                     this.AppendProjectedRow(result, sel, schema, row, id);
                     emitted = emitted + 1;
@@ -812,7 +818,7 @@ public partial class CubeSqlConnection {
                     if (txRow == null) { return true; }
                     useRow = txRow;
                 }
-                if (!CubeSqlConnection.EvalPred(plan.wherePred, useRow, id, schema, prms)) { return true; }
+                if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, useRow, id, schema, prms)) { return true; }
                 if (seen < offset) { seen = seen + 1; return true; }
                 this.AppendProjectedRow(result, sel, schema, useRow, id);
                 emitted = emitted + 1;
@@ -822,15 +828,15 @@ public partial class CubeSqlConnection {
             return result;
         }
 
-        // 需要 ORDER BY 或 DISTINCT：收集匹配行后再排序与分页
+        // 需要全量 ORDER BY 或 DISTINCT：收集匹配行后再排序与分页
         List<int> matchIds = new List<int>();
         List<RecordRow> matchRows = new List<RecordRow>();
         if (candIds != null) {
             for (int i = 0; i < candIds.Count; i = i + 1) {
                 int id = candIds[i];
-                RecordRow? row = rt.Get(id);
+                RecordRow? row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
                 if (row == null) { continue; }
-                if (!indexedExact && !CubeSqlConnection.EvalPred(plan.wherePred, row, id, schema, prms)) { continue; }
+                if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
                 matchIds.Add(id);
                 matchRows.Add(row);
             }
@@ -838,7 +844,7 @@ public partial class CubeSqlConnection {
             rt.ScanZeroAlloc((int id, RecordRow row) => {
                 RecordRow? full = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
                 if (full == null) { return true; }
-                if (!CubeSqlConnection.EvalPred(plan.wherePred, full, id, schema, prms)) { return true; }
+                if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, full, id, schema, prms)) { return true; }
                 matchIds.Add(id);
                 matchRows.Add(full);
                 return true;
@@ -1014,7 +1020,7 @@ public partial class CubeSqlConnection {
         return res;
     }
 
-    private DbResult QueryGeneralAggregateLocked(RecordTable rt, RecordSchema schema, CubeSqlPlan plan, List<CubeSqlSelectItem> sel, List<int>? candIds, bool indexedExact, DbParams prms) {
+    private DbResult QueryGeneralAggregateLocked(RecordTable rt, RecordSchema schema, CubeSqlPlan plan, CubeExecPlan ep, List<CubeSqlSelectItem> sel, List<int>? candIds, DbParams prms) {
         int n = sel.Count;
         DbResult res = new DbResult();
         res.SetColumnCount(n);
@@ -1026,27 +1032,29 @@ public partial class CubeSqlConnection {
         bool[] hasExt = new bool[n];
         long[] intExt = new long[n];
 
-        if (candIds != null) {
-            for (int r = 0; r < candIds.Count; r = r + 1) {
-                int id = candIds[r];
-                RecordRow? row = rt.Get(id);
-                if (row == null) { continue; }
-                if (!indexedExact && !CubeSqlConnection.EvalPred(plan.wherePred, row, id, schema, prms)) { continue; }
-                CubeSqlConnection.AccumulateAggRow(row, id, schema, sel, intSums, fltSums, cnts, hasExt, intExt);
-            }
-        } else {
-            CubeDbTx? curTx2 = this.activeTx;
-            rt.ScanZeroAlloc((int id, RecordRow row) => {
-                RecordRow useRow = row;
-                if (curTx2 != null) {
-                    RecordRow? txRow = curTx2.Get(plan.tableName, id);
-                    if (txRow == null) { return true; }
-                    useRow = txRow;
+        if (!ep.emptyResult) {
+            if (candIds != null) {
+                for (int r = 0; r < candIds.Count; r = r + 1) {
+                    int id = candIds[r];
+                    RecordRow? row = rt.Get(id);
+                    if (row == null) { continue; }
+                    if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
+                    CubeSqlConnection.AccumulateAggRow(row, id, schema, sel, intSums, fltSums, cnts, hasExt, intExt);
                 }
-                if (!CubeSqlConnection.EvalPred(plan.wherePred, useRow, id, schema, prms)) { return true; }
-                CubeSqlConnection.AccumulateAggRow(useRow, id, schema, sel, intSums, fltSums, cnts, hasExt, intExt);
-                return true;
-            });
+            } else {
+                CubeDbTx? curTx2 = this.activeTx;
+                rt.ScanZeroAlloc((int id, RecordRow row) => {
+                    RecordRow useRow = row;
+                    if (curTx2 != null) {
+                        RecordRow? txRow = curTx2.Get(plan.tableName, id);
+                        if (txRow == null) { return true; }
+                        useRow = txRow;
+                    }
+                    if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, useRow, id, schema, prms)) { return true; }
+                    CubeSqlConnection.AccumulateAggRow(useRow, id, schema, sel, intSums, fltSums, cnts, hasExt, intExt);
+                    return true;
+                });
+            }
         }
 
         List<DbCell> cells = new List<DbCell>(n);

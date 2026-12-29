@@ -220,6 +220,10 @@ public partial class RecordTable {
     }
 
     public List<int> FindIdsByPagedRange(string colName, long lo, long hi) {
+        return this.FindIdsByPagedRangeLimit(colName, lo, hi, 0);
+    }
+
+    public List<int> FindIdsByPagedRangeLimit(string colName, long lo, long hi, int maxCount) {
         this.EnterTableRead((int)(lo & 2147483647L));
         try {
             PagedBTree bt = null;
@@ -229,12 +233,17 @@ public partial class RecordTable {
                     throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
                 }
             }
+            if (this.tombstones.Count == 0) {
+                return bt.RangeLimit(lo, hi, maxCount);
+            }
             List<int> raw = bt.Range(lo, hi);
-            if (this.tombstones.Count == 0) { return raw; }
-            List<int> filtered = new List<int>(raw.Count);
+            List<int> filtered = new List<int>(maxCount > 0 && maxCount < raw.Count ? maxCount : raw.Count);
             for (int i = 0; i < raw.Count; i = i + 1) {
                 int id = raw[i];
-                if (!this.tombstones.ContainsKey(id)) { filtered.Add(id); }
+                if (!this.tombstones.ContainsKey(id)) {
+                    filtered.Add(id);
+                    if (maxCount > 0 && filtered.Count >= maxCount) { break; }
+                }
             }
             return filtered;
         } finally {

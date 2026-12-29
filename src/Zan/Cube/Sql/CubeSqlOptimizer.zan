@@ -1,0 +1,519 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// 查询优化器输出的物理执行计划
+public class CubeExecPlan {
+    public static const int ACCESS_SCAN = 0;
+    public static const int ACCESS_PK_EQ = 1;
+    public static const int ACCESS_PK_RANGE = 2;
+    public static const int ACCESS_IDX_EQ = 3;
+    public static const int ACCESS_IDX_RANGE = 4;
+    public static const int ACCESS_IDX_IN = 5;
+
+    public int accessKind;
+    public string tableName;
+    public string indexCol;
+    public bool isPagedIndex;
+    public bool isIntIndex;
+    public bool isPkIn;
+    public bool emptyResult;
+
+    public long eqInt;
+    public string eqStr;
+    public long loInt;
+    public long hiInt;
+    public bool hasLo;
+    public bool hasHi;
+    public List<long>? inInts;
+    public List<string>? inStrs;
+
+    // 索引已吸收的条件已被裁剪，仅保留剩余需回表校验的谓词
+    public List<CubeSqlPred> residualPreds;
+
+    // 覆盖索引零回表标记
+    public bool coveringCount;
+    public bool coveringCols;
+
+    // ORDER BY 消除（复用 PK 序或 PagedBTree 叶序）与 Top-K 有界堆标记
+    public bool orderEliminated;
+    public bool orderDesc;
+    public bool useTopKHeap;
+    public int topKLimit;
+    public int limit;
+    public int offset;
+
+    public string joinDetail;
+    public string explainDetail;
+
+    public CubeExecPlan(string tableName) {
+        this.accessKind = CubeExecPlan.ACCESS_SCAN;
+        this.tableName = tableName;
+        this.indexCol = "";
+        this.isPagedIndex = false;
+        this.isIntIndex = false;
+        this.isPkIn = false;
+        this.emptyResult = false;
+        this.eqInt = 0L;
+        this.eqStr = "";
+        this.loInt = -9000000000000000000L;
+        this.hiInt = 9000000000000000000L;
+        this.hasLo = false;
+        this.hasHi = false;
+        this.inInts = null;
+        this.inStrs = null;
+        this.residualPreds = new List<CubeSqlPred>();
+        this.coveringCount = false;
+        this.coveringCols = false;
+        this.orderEliminated = false;
+        this.orderDesc = false;
+        this.useTopKHeap = false;
+        this.topKLimit = 0;
+        this.limit = -1;
+        this.offset = 0;
+        this.joinDetail = "";
+        this.explainDetail = "";
+    }
+}
+
+// 规则 + 代价混合查询优化器：
+// 1. CNF 合取展平 + 复合 AND 索引评分下推（自动合并 col >= lo AND col <= hi、半开放区间、IN 列表、PK 点查/范围）
+// 2. 索引已满足条件自动裁剪（residualPreds 瘦身，消除冗余回表谓词求值）
+// 3. 覆盖索引零回表检测（COUNT(*) / SELECT id / SELECT id, eqIdxCol 零 rt.Get()）
+// 4. ORDER BY 序消除（PK 序 / PagedBTree 叶序提前截断）与 Top-K 有界堆规划
+// 5. EXPLAIN QUERY PLAN 四列标准格式生成
+public class CubeSqlOptimizer {
+    private static const long MIN_SAFE_INT64 = -9000000000000000000L;
+    private static const long MAX_SAFE_INT64 = 9000000000000000000L;
+
+    public static void FlattenAnd(CubeSqlPred? pred, List<CubeSqlPred> outList) {
+        if (pred == null) { return; }
+        if (pred.kind == CubeSqlPred.PRED_AND) {
+            CubeSqlOptimizer.FlattenAnd(pred.left, outList);
+            CubeSqlOptimizer.FlattenAnd(pred.right, outList);
+            return;
+        }
+        outList.Add(pred);
+    }
+
+    private static bool IsRowId(string name) {
+        if (name == "id" || name == "rowid") { return true; }
+        string low = CubeSqlParser.AsciiLower(name);
+        return low == "id" || low == "rowid";
+    }
+
+    private static bool SameCol(string a, string b) {
+        if (a == b) { return true; }
+        return CubeSqlParser.AsciiLower(a) == CubeSqlParser.AsciiLower(b);
+    }
+
+    private static long EvalIntVal(CubeSqlVal v, DbParams prms) {
+        if (v.kind == CubeSqlVal.KIND_INT) { return v.ival; }
+        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return (long)v.dval; }
+        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval.Length > 0 ? Convert.ToInt64(v.sval) : 0L; }
+        if (v.kind == CubeSqlVal.KIND_PARAM) {
+            int k = prms.KindAt(v.paramIdx);
+            if (k == DbParams.KindInt) { return prms.IntAt(v.paramIdx); }
+            if (k == DbParams.KindDouble) { return (long)prms.DoubleAt(v.paramIdx); }
+            if (k == DbParams.KindText) {
+                string t = prms.TextAt(v.paramIdx);
+                return t.Length > 0 ? Convert.ToInt64(t) : 0L;
+            }
+        }
+        return 0L;
+    }
+
+    private static string EvalTextVal(CubeSqlVal v, DbParams prms) {
+        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval; }
+        if (v.kind == CubeSqlVal.KIND_INT) { return Convert.ToString(v.ival); }
+        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return Convert.ToString(v.dval); }
+        if (v.kind == CubeSqlVal.KIND_PARAM) { return prms.AsText(v.paramIdx); }
+        return "";
+    }
+
+    // 为单表 SELECT / UPDATE / DELETE 生成最优物理执行计划
+    public static CubeExecPlan Optimize(CubeSqlPlan sql, RecordTable rt, DbParams prms, bool hasActiveTx) {
+        CubeExecPlan ep = new CubeExecPlan(sql.tableName);
+        RecordSchema schema = rt.Schema();
+
+        ep.limit = sql.hasLimit && sql.limitVal != null ? (int)CubeSqlOptimizer.EvalIntVal(sql.limitVal, prms) : -1;
+        ep.offset = sql.hasOffset && sql.offsetVal != null ? (int)CubeSqlOptimizer.EvalIntVal(sql.offsetVal, prms) : 0;
+        if (ep.offset < 0) { ep.offset = 0; }
+
+        List<CubeSqlPred> conjuncts = new List<CubeSqlPred>();
+        CubeSqlOptimizer.FlattenAnd(sql.wherePred, conjuncts);
+
+        // 活跃事务内写集未刷盘，除主键等值外保守走全表扫描以保障读己之写一致性
+        if (!hasActiveTx && conjuncts.Count > 0) {
+            CubeSqlOptimizer.ChooseBestAccessPath(ep, conjuncts, rt, schema, prms);
+        } else {
+            // 活跃事务内仍允许主键等值点查（tx.Get 读己之写）
+            bool pickedTxPk = false;
+            for (int i = 0; i < conjuncts.Count; i = i + 1) {
+                CubeSqlPred p = conjuncts[i];
+                if (!pickedTxPk && p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ && p.val != null && CubeSqlOptimizer.IsRowId(p.col) && schema.FindColumn(p.col) == null) {
+                    ep.accessKind = CubeExecPlan.ACCESS_PK_EQ;
+                    ep.indexCol = "id";
+                    ep.isIntIndex = true;
+                    ep.eqInt = CubeSqlOptimizer.EvalIntVal(p.val, prms);
+                    pickedTxPk = true;
+                } else {
+                    ep.residualPreds.Add(p);
+                }
+            }
+        }
+
+        // SELECT 专属优化：覆盖索引检测、ORDER BY 序消除、Top-K 有界堆
+        if (sql.stmtKind == CubeSqlPlan.STMT_SELECT && sql.joinType == CubeSqlPlan.JOIN_NONE) {
+            CubeSqlOptimizer.AnalyzeSelectOptimizations(ep, sql, rt, schema, hasActiveTx);
+        }
+
+        if (sql.isExplain) {
+            ep.explainDetail = CubeSqlOptimizer.BuildExplainDetail(ep, sql);
+        }
+        return ep;
+    }
+
+    private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms) {
+        int bestScore = 0;
+        int bestKind = CubeExecPlan.ACCESS_SCAN;
+        string bestCol = "";
+        bool bestPaged = false;
+        bool bestInt = false;
+        bool bestPkIn = false;
+        long bestEqInt = 0L;
+        string bestEqStr = "";
+        long bestLo = CubeSqlOptimizer.MIN_SAFE_INT64;
+        long bestHi = CubeSqlOptimizer.MAX_SAFE_INT64;
+        bool bestHasLo = false;
+        bool bestHasHi = false;
+        List<long>? bestInInts = null;
+        List<string>? bestInStrs = null;
+
+        // 收集所有出现过的候选列名（小写去重）
+        List<string> candCols = new List<string>();
+        for (int i = 0; i < conjuncts.Count; i = i + 1) {
+            CubeSqlPred p = conjuncts[i];
+            if (p.col.Length == 0) { continue; }
+            bool exists = false;
+            for (int j = 0; j < candCols.Count; j = j + 1) {
+                if (CubeSqlOptimizer.SameCol(candCols[j], p.col)) { exists = true; break; }
+            }
+            if (!exists) { candCols.Add(p.col); }
+        }
+
+        for (int ci = 0; ci < candCols.Count; ci = ci + 1) {
+            string colName = candCols[ci];
+            RecordColumn? rc = schema.FindColumn(colName);
+            bool isPk = rc == null && CubeSqlOptimizer.IsRowId(colName);
+            bool isPaged = false;
+            bool isNativeInt = false;
+            bool isNativeStr = false;
+            string canonicalCol = isPk ? "id" : (rc != null ? rc.name : colName);
+
+            if (!isPk) {
+                if (rc == null) { continue; }
+                if (rt.GetPagedIndex(rc.name) != null) {
+                    isPaged = true;
+                    isNativeInt = true;
+                } else if ((rc.dataType == RecordDataType.Int64 || rc.dataType == RecordDataType.Int32) && rt.HasIndex(rc.name)) {
+                    isNativeInt = true;
+                } else if (rt.HasIndex(rc.name)) {
+                    isNativeStr = true;
+                } else {
+                    continue;
+                }
+            }
+
+            // 聚合该列在所有合取子句中的等值 / 区间 / IN 约束
+            bool hasEq = false;
+            long eqI = 0L;
+            string eqS = "";
+            bool hasLo = false;
+            bool hasHi = false;
+            long lo = CubeSqlOptimizer.MIN_SAFE_INT64;
+            long hi = CubeSqlOptimizer.MAX_SAFE_INT64;
+            bool hasIn = false;
+            List<long>? inI = null;
+            List<string>? inS = null;
+            bool conflict = false;
+
+            for (int i = 0; i < conjuncts.Count; i = i + 1) {
+                CubeSqlPred p = conjuncts[i];
+                if (!CubeSqlOptimizer.SameCol(p.col, colName)) { continue; }
+                if (p.kind == CubeSqlPred.PRED_CMP && p.val != null) {
+                    if (isPk || isNativeInt) {
+                        long v = CubeSqlOptimizer.EvalIntVal(p.val, prms);
+                        if (p.op == CubeSqlPred.OP_EQ) {
+                            if (hasEq && eqI != v) { conflict = true; }
+                            hasEq = true; eqI = v;
+                        } else if (p.op == CubeSqlPred.OP_GE) {
+                            if (!hasLo || v > lo) { lo = v; hasLo = true; }
+                        } else if (p.op == CubeSqlPred.OP_GT) {
+                            long v1 = v + 1L;
+                            if (!hasLo || v1 > lo) { lo = v1; hasLo = true; }
+                        } else if (p.op == CubeSqlPred.OP_LE) {
+                            if (!hasHi || v < hi) { hi = v; hasHi = true; }
+                        } else if (p.op == CubeSqlPred.OP_LT) {
+                            long v1 = v - 1L;
+                            if (!hasHi || v1 < hi) { hi = v1; hasHi = true; }
+                        }
+                    } else if (isNativeStr && p.op == CubeSqlPred.OP_EQ) {
+                        string sv = CubeSqlOptimizer.EvalTextVal(p.val, prms);
+                        if (hasEq && eqS != sv) { conflict = true; }
+                        hasEq = true; eqS = sv;
+                    }
+                } else if (p.kind == CubeSqlPred.PRED_BETWEEN && p.val != null && p.val2 != null && (isPk || isNativeInt)) {
+                    long bLo = CubeSqlOptimizer.EvalIntVal(p.val, prms);
+                    long bHi = CubeSqlOptimizer.EvalIntVal(p.val2, prms);
+                    if (!hasLo || bLo > lo) { lo = bLo; hasLo = true; }
+                    if (!hasHi || bHi < hi) { hi = bHi; hasHi = true; }
+                } else if (p.kind == CubeSqlPred.PRED_IN && p.inVals != null) {
+                    List<CubeSqlVal> ivs = p.inVals!;
+                    if (ivs.Count == 0 || ivs.Count > 64) { continue; }
+                    if (isPk || isNativeInt) {
+                        List<long> tmpI = new List<long>(ivs.Count);
+                        for (int k = 0; k < ivs.Count; k = k + 1) {
+                            tmpI.Add(CubeSqlOptimizer.EvalIntVal(ivs[k], prms));
+                        }
+                        hasIn = true; inI = tmpI;
+                    } else if (isNativeStr) {
+                        List<string> tmpS = new List<string>(ivs.Count);
+                        for (int k = 0; k < ivs.Count; k = k + 1) {
+                            tmpS.Add(CubeSqlOptimizer.EvalTextVal(ivs[k], prms));
+                        }
+                        hasIn = true; inS = tmpS;
+                    }
+                }
+            }
+
+            if (conflict || (hasLo && hasHi && lo > hi) || (hasEq && hasLo && eqI < lo) || (hasEq && hasHi && eqI > hi)) {
+                ep.emptyResult = true;
+                ep.accessKind = isPk ? CubeExecPlan.ACCESS_PK_EQ : CubeExecPlan.ACCESS_IDX_EQ;
+                ep.indexCol = canonicalCol;
+                return;
+            }
+
+            // 对当前列候选路径打分（越高越优）
+            int score = 0;
+            int candKind = CubeExecPlan.ACCESS_SCAN;
+            if (isPk) {
+                if (hasEq) { score = 1000; candKind = CubeExecPlan.ACCESS_PK_EQ; }
+                else if (hasIn) { score = 900; candKind = CubeExecPlan.ACCESS_IDX_IN; }
+                else if (hasLo && hasHi) { score = 850; candKind = CubeExecPlan.ACCESS_PK_RANGE; }
+                else if (hasLo || hasHi) { score = 500; candKind = CubeExecPlan.ACCESS_PK_RANGE; }
+            } else {
+                if (hasEq) { score = isPaged ? 800 : 750; candKind = CubeExecPlan.ACCESS_IDX_EQ; }
+                else if (hasIn) { score = isPaged ? 700 : 680; candKind = CubeExecPlan.ACCESS_IDX_IN; }
+                else if (hasLo && hasHi) { score = isPaged ? 650 : 600; candKind = CubeExecPlan.ACCESS_IDX_RANGE; }
+                else if (hasLo || hasHi) { score = isPaged ? 420 : 350; candKind = CubeExecPlan.ACCESS_IDX_RANGE; }
+            }
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestKind = candKind;
+                bestCol = canonicalCol;
+                bestPaged = isPaged;
+                bestInt = isPk || isNativeInt;
+                bestPkIn = isPk && candKind == CubeExecPlan.ACCESS_IDX_IN;
+                bestEqInt = eqI;
+                bestEqStr = eqS;
+                bestLo = lo;
+                bestHi = hi;
+                bestHasLo = hasLo;
+                bestHasHi = hasHi;
+                bestInInts = inI;
+                bestInStrs = inS;
+            }
+        }
+
+        ep.accessKind = bestKind;
+        ep.indexCol = bestCol;
+        ep.isPagedIndex = bestPaged;
+        ep.isIntIndex = bestInt;
+        ep.isPkIn = bestPkIn;
+        ep.eqInt = bestEqInt;
+        ep.eqStr = bestEqStr;
+        ep.loInt = bestLo;
+        ep.hiInt = bestHi;
+        ep.hasLo = bestHasLo;
+        ep.hasHi = bestHasHi;
+        ep.inInts = bestInInts;
+        ep.inStrs = bestInStrs;
+
+        // 谓词裁剪：剔除已被选定索引路径完全满足的合取子句，剩余保留在 residualPreds
+        for (int i = 0; i < conjuncts.Count; i = i + 1) {
+            CubeSqlPred p = conjuncts[i];
+            if (bestKind == CubeExecPlan.ACCESS_SCAN || !CubeSqlOptimizer.SameCol(p.col, bestCol)) {
+                ep.residualPreds.Add(p);
+                continue;
+            }
+            bool absorbed = false;
+            if (bestKind == CubeExecPlan.ACCESS_PK_EQ || bestKind == CubeExecPlan.ACCESS_IDX_EQ) {
+                if (p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ) { absorbed = true; }
+                else if (bestInt && (p.kind == CubeSqlPred.PRED_BETWEEN || (p.kind == CubeSqlPred.PRED_CMP && (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT || p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT)))) {
+                    absorbed = true; // 已在上方验证 eqI 满足 [lo, hi]
+                }
+            } else if (bestKind == CubeExecPlan.ACCESS_PK_RANGE || bestKind == CubeExecPlan.ACCESS_IDX_RANGE) {
+                if (p.kind == CubeSqlPred.PRED_BETWEEN) { absorbed = true; }
+                else if (p.kind == CubeSqlPred.PRED_CMP && (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT || p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT)) {
+                    absorbed = true;
+                }
+            } else if (bestKind == CubeExecPlan.ACCESS_IDX_IN) {
+                if (p.kind == CubeSqlPred.PRED_IN) { absorbed = true; }
+            }
+            if (!absorbed) {
+                ep.residualPreds.Add(p);
+            }
+        }
+    }
+
+    private static void AnalyzeSelectOptimizations(CubeExecPlan ep, CubeSqlPlan sql, RecordTable rt, RecordSchema schema, bool hasActiveTx) {
+        List<CubeSqlSelectItem>? sel = sql.selectItems;
+        if (sel == null || sel.Count == 0) { return; }
+
+        // 1. 覆盖索引零回表检测（无残余谓词、非事务写集、走索引路径）
+        if (!hasActiveTx && ep.residualPreds.Count == 0 && ep.accessKind != CubeExecPlan.ACCESS_SCAN && sql.groupByCol.Length == 0) {
+            // 1a. 单项 COUNT(*) 直接对索引返回 IDs 计数（零 rt.Get()）
+            if (sel.Count == 1 && sel[0].kind == CubeSqlSelectItem.SEL_COUNT_STAR) {
+                ep.coveringCount = true;
+            }
+            // 1b. 非聚合查询，若所有投影列仅为 id、常量或等值索引列 -> 零回表直出
+            if (!sql.hasAggregate) {
+                bool allCovered = true;
+                for (int i = 0; i < sel.Count; i = i + 1) {
+                    CubeSqlSelectItem it = sel[i];
+                    if (it.kind == CubeSqlSelectItem.SEL_CONST_INT || it.kind == CubeSqlSelectItem.SEL_CONST_TEXT) { continue; }
+                    if (it.kind == CubeSqlSelectItem.SEL_COL) {
+                        if (CubeSqlOptimizer.IsRowId(it.colName) && schema.FindColumn(it.colName) == null) { continue; }
+                        if ((ep.accessKind == CubeExecPlan.ACCESS_IDX_EQ) && CubeSqlOptimizer.SameCol(it.colName, ep.indexCol)) { continue; }
+                    }
+                    allCovered = false;
+                    break;
+                }
+                if (allCovered) { ep.coveringCols = true; }
+            }
+        }
+
+        // 2. ORDER BY 序消除与 Top-K 有界堆检测
+        List<CubeSqlOrderItem>? orders = sql.orderItems;
+        if (orders != null && orders.Count > 0 && !sql.hasAggregate && sql.groupByCol.Length == 0 && !sql.distinct) {
+            if (orders.Count == 1) {
+                CubeSqlOrderItem ord = orders[0];
+                bool ordIsPk = CubeSqlOptimizer.IsRowId(ord.colName) && schema.FindColumn(ord.colName) == null;
+                // 2a. ORDER BY id [ASC|DESC]：Scan 或 PK Range 天然按 id 有序
+                if (ordIsPk && !hasActiveTx && (ep.accessKind == CubeExecPlan.ACCESS_SCAN || ep.accessKind == CubeExecPlan.ACCESS_PK_RANGE || ep.accessKind == CubeExecPlan.ACCESS_PK_EQ)) {
+                    ep.orderEliminated = true;
+                    ep.orderDesc = ord.desc;
+                }
+                // 2b. ORDER BY pagedIdxCol [ASC|DESC]：PagedBTree 叶节点天然按 key 升序排列
+                else if (!hasActiveTx && ep.isPagedIndex && CubeSqlOptimizer.SameCol(ord.colName, ep.indexCol) && (ep.accessKind == CubeExecPlan.ACCESS_IDX_RANGE || ep.accessKind == CubeExecPlan.ACCESS_IDX_EQ)) {
+                    ep.orderEliminated = true;
+                    ep.orderDesc = ord.desc;
+                }
+                // 2c. 无 WHERE 且 ORDER BY pagedIdxCol [ASC|DESC]：直接按 PagedBTree 全范围有序扫描
+                else if (!hasActiveTx && ep.accessKind == CubeExecPlan.ACCESS_SCAN && ep.residualPreds.Count == 0 && ep.limit >= 0) {
+                    RecordColumn? oc = schema.FindColumn(ord.colName);
+                    if (oc != null && rt.GetPagedIndex(oc.name) != null) {
+                        ep.accessKind = CubeExecPlan.ACCESS_IDX_RANGE;
+                        ep.indexCol = oc.name;
+                        ep.isPagedIndex = true;
+                        ep.isIntIndex = true;
+                        ep.hasLo = false;
+                        ep.hasHi = false;
+                        ep.loInt = CubeSqlOptimizer.MIN_SAFE_INT64;
+                        ep.hiInt = CubeSqlOptimizer.MAX_SAFE_INT64;
+                        ep.orderEliminated = true;
+                        ep.orderDesc = ord.desc;
+                    }
+                }
+            }
+
+            // 2d. 若无法消除排序，且带合理 LIMIT (offset + limit <= 4096) -> 启用 Top-K 有界堆
+            if (!ep.orderEliminated && ep.limit > 0) {
+                int k = ep.offset + ep.limit;
+                if (k > 0 && k <= 4096) {
+                    ep.useTopKHeap = true;
+                    ep.topKLimit = k;
+                }
+            }
+        }
+    }
+
+    private static string BuildExplainDetail(CubeExecPlan ep, CubeSqlPlan sql) {
+        if (ep.emptyResult) {
+            return "EMPTY RESULT (contradictory predicates on " + ep.tableName + ")";
+        }
+        string s = "";
+        if (ep.accessKind == CubeExecPlan.ACCESS_PK_EQ) {
+            s = "SEARCH " + ep.tableName + " USING INTEGER PRIMARY KEY (id=?)";
+        } else if (ep.accessKind == CubeExecPlan.ACCESS_PK_RANGE) {
+            s = "SEARCH " + ep.tableName + " USING INTEGER PRIMARY KEY (id RANGE)";
+        } else if (ep.accessKind == CubeExecPlan.ACCESS_IDX_EQ) {
+            string kind = ep.isPagedIndex ? "PAGED BTREE INDEX" : "INDEX";
+            string cov = (ep.coveringCount || ep.coveringCols) ? "COVERING " : "";
+            s = "SEARCH " + ep.tableName + " USING " + cov + kind + " (" + ep.indexCol + "=?)";
+        } else if (ep.accessKind == CubeExecPlan.ACCESS_IDX_RANGE) {
+            string kind = ep.isPagedIndex ? "PAGED BTREE INDEX" : "INDEX";
+            string cov = (ep.coveringCount || ep.coveringCols) ? "COVERING " : "";
+            s = "SEARCH " + ep.tableName + " USING " + cov + kind + " (" + ep.indexCol + " RANGE)";
+        } else if (ep.accessKind == CubeExecPlan.ACCESS_IDX_IN) {
+            string kind = ep.isPkIn ? "INTEGER PRIMARY KEY" : (ep.isPagedIndex ? "PAGED BTREE INDEX" : "INDEX");
+            s = "SEARCH " + ep.tableName + " USING " + kind + " (" + ep.indexCol + " IN (...))";
+        } else {
+            s = "SCAN " + ep.tableName;
+        }
+        if (ep.residualPreds.Count > 0) {
+            s = s + " WITH RESIDUAL FILTER (" + Convert.ToString(ep.residualPreds.Count) + ")";
+        }
+        if (ep.orderEliminated) {
+            s = s + " [ORDER BY ELIMINATED]";
+        } else if (ep.useTopKHeap) {
+            s = s + " [USE TOP-K HEAP (" + Convert.ToString(ep.topKLimit) + ")]";
+        }
+        if (sql.groupByCol.Length > 0) {
+            s = s + " [HASH GROUP BY " + sql.groupByCol + "]";
+        }
+        return s;
+    }
+
+    // 生成 SQLite 兼容的 4 列 EXPLAIN QUERY PLAN 结果集 (id, parent, notused, detail)
+    public static DbResult FormatExplain(CubeExecPlan ep, CubeSqlPlan sql, RecordTable? joinRt) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("id");
+        res.AddColumnName("parent");
+        res.AddColumnName("notused");
+        res.AddColumnName("detail");
+
+        CubeSqlOptimizer.AppendExplainRow(res, 2, 0, 0, ep.explainDetail);
+        if (sql.joinType != CubeSqlPlan.JOIN_NONE && sql.joinTableName.Length > 0) {
+            string jKind = sql.joinType == CubeSqlPlan.JOIN_LEFT ? "LEFT JOIN " : "INNER JOIN ";
+            string strategy = "USING HASH JOIN";
+            if (joinRt != null) {
+                RecordSchema jSchema = joinRt.Schema();
+                bool rightIsPk = CubeSqlOptimizer.IsRowId(sql.joinRightCol) && jSchema.FindColumn(sql.joinRightCol) == null;
+                bool leftIsPk = CubeSqlOptimizer.IsRowId(sql.joinLeftCol) && jSchema.FindColumn(sql.joinLeftCol) == null;
+                string rAlias = sql.joinTableAlias.Length > 0 ? sql.joinTableAlias : sql.joinTableName;
+                bool rOnRight = sql.joinRightQual.Length == 0 || CubeSqlOptimizer.SameCol(sql.joinRightQual, rAlias) || CubeSqlOptimizer.SameCol(sql.joinRightQual, sql.joinTableName);
+                if ((rOnRight && rightIsPk) || (!rOnRight && leftIsPk)) {
+                    strategy = "USING INTEGER PRIMARY KEY LOOKUP";
+                }
+            }
+            CubeSqlOptimizer.AppendExplainRow(res, 3, 0, 0, jKind + sql.joinTableName + " " + strategy);
+        }
+        return res;
+    }
+
+    private static void AppendExplainRow(DbResult res, int id, int parent, int notused, string detail) {
+        List<DbCell> cells = new List<DbCell>(4);
+        List<string> texts = new List<string>(4);
+        DbCell c0 = new DbCell(); c0.kind = 1; c0.ival = (long)id; cells.Add(c0); texts.Add("");
+        DbCell c1 = new DbCell(); c1.kind = 1; c1.ival = (long)parent; cells.Add(c1); texts.Add("");
+        DbCell c2 = new DbCell(); c2.kind = 1; c2.ival = (long)notused; cells.Add(c2); texts.Add("");
+        DbCell c3 = new DbCell(); c3.kind = 2; cells.Add(c3); texts.Add(detail);
+        res.AddRowCells(cells, texts);
+    }
+}

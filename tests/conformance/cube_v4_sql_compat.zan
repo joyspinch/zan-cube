@@ -196,10 +196,122 @@ public class Program {
         Console.WriteLine("PASS_SQL_MEMORY_CONCURRENCY");
     }
 
+    static void TestSqlOptimizerExplainGroupJoin() {
+        string dir = "/tmp/cube_v4_sql_opt";
+        CleanDir(dir);
+        string dbPath = dir + "/opt";
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            conn.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, score INTEGER, bal INTEGER, tag VARCHAR(16))");
+            conn.BeginTransaction();
+            for (int i = 1; i <= 200; i = i + 1) {
+                int grp = ((i - 1) % 10) + 1;
+                int score = ((i * 37) % 1000) + 1;
+                int bal = i * 10;
+                string tag = (grp <= 3) ? "gold" : ((grp <= 7) ? "silver" : "bronze");
+                conn.Execute("INSERT INTO items (grp, score, bal, tag) VALUES (?, ?, ?, ?)", DbParams.Of(grp, score, bal, tag));
+            }
+            conn.Commit();
+            conn.Execute("CREATE INDEX idx_grp ON items (grp)");
+
+            // 1. EXPLAIN QUERY PLAN 验证各优化器决策
+            DbResult ex1 = conn.Query("EXPLAIN QUERY PLAN SELECT id, bal FROM items WHERE bal > 500 AND grp = 3 AND score >= 100");
+            Assert(ex1.RowCount() == 1 && ex1.GetString(0, "detail").Contains("PAGED BTREE INDEX") && ex1.GetString(0, "detail").Contains("RESIDUAL FILTER (2)"), "explain compound AND pushdown");
+
+            DbResult ex2 = conn.Query("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM items WHERE grp BETWEEN 2 AND 4");
+            Assert(ex2.RowCount() == 1 && ex2.GetString(0, "detail").Contains("COVERING PAGED BTREE INDEX"), "explain covering count");
+
+            DbResult ex3 = conn.Query("EXPLAIN QUERY PLAN SELECT id, bal FROM items ORDER BY id DESC LIMIT 5");
+            Assert(ex3.RowCount() == 1 && ex3.GetString(0, "detail").Contains("ORDER BY ELIMINATED"), "explain PK order eliminated");
+
+            DbResult ex4 = conn.Query("EXPLAIN QUERY PLAN SELECT id, score FROM items ORDER BY score DESC LIMIT 5");
+            Assert(ex4.RowCount() == 1 && ex4.GetString(0, "detail").Contains("TOP-K HEAP (5)"), "explain top-k heap");
+
+            DbResult ex5 = conn.Query("EXPLAIN QUERY PLAN SELECT grp, COUNT(*) FROM items GROUP BY grp");
+            Assert(ex5.RowCount() == 1 && ex5.GetString(0, "detail").Contains("HASH GROUP BY grp"), "explain hash group by");
+
+            // 2. 复合 AND 索引下推 + 矛盾区间瞬时返回 + 覆盖索引
+            DbResult rCovCnt = conn.Query("SELECT COUNT(*) FROM items WHERE grp = ?", DbParams.Of(3));
+            Assert(rCovCnt.RowCount() == 1 && rCovCnt.GetInt(0, 0) == 20, "covering count grp=3 == 20");
+
+            DbResult rCovRng = conn.Query("SELECT COUNT(*) FROM items WHERE grp >= 2 AND grp <= 4");
+            Assert(rCovRng.RowCount() == 1 && rCovRng.GetInt(0, 0) == 60, "merged bounds covering count == 60");
+
+            DbResult rCovCols = conn.Query("SELECT id, grp FROM items WHERE grp = 3 LIMIT 5");
+            Assert(rCovCols.RowCount() == 5 && rCovCols.GetInt(0, 1) == 3, "covering id,grp == 5 rows");
+
+            DbResult rEmpty = conn.Query("SELECT COUNT(*) FROM items WHERE grp > 5 AND grp < 3");
+            Assert(rEmpty.RowCount() == 1 && rEmpty.GetInt(0, 0) == 0, "contradictory range == 0");
+
+            DbResult rIn = conn.Query("SELECT COUNT(*) FROM items WHERE grp IN (1, 3, 5)");
+            Assert(rIn.RowCount() == 1 && rIn.GetInt(0, 0) == 60, "IN index pushdown == 60");
+
+            DbResult rComp = conn.Query("SELECT id, bal FROM items WHERE bal > 1000 AND grp = 3");
+            Assert(rComp.RowCount() == 10 && rComp.GetInt(0, 1) > 1000, "compound AND pushdown + residual filter == 10");
+
+            // 3. ORDER BY 序消除（PK 序 + PagedBTree 序）与 Top-K 有界堆（整数 + 字符串）
+            DbResult rPkDesc = conn.Query("SELECT id, bal FROM items ORDER BY id DESC LIMIT 5 OFFSET 2");
+            Assert(rPkDesc.RowCount() == 5 && rPkDesc.GetInt(0, 0) == 198 && rPkDesc.GetInt(4, 0) == 194, "PK order desc limit+offset");
+
+            DbResult rIdxOrd = conn.Query("SELECT id, grp FROM items ORDER BY grp DESC LIMIT 5");
+            Assert(rIdxOrd.RowCount() == 5 && rIdxOrd.GetInt(0, 1) == 10 && rIdxOrd.GetInt(4, 1) == 10, "PagedBTree order desc limit");
+
+            DbResult rTopK = conn.Query("SELECT id, score FROM items ORDER BY score DESC LIMIT 5");
+            Assert(rTopK.RowCount() == 5 && rTopK.GetInt(0, 1) >= rTopK.GetInt(1, 1) && rTopK.GetInt(1, 1) >= rTopK.GetInt(4, 1), "Top-K heap int desc sorted");
+
+            DbResult rTopKStr = conn.Query("SELECT id, tag FROM items ORDER BY tag DESC LIMIT 3");
+            Assert(rTopKStr.RowCount() == 3 && rTopKStr.GetString(0, 1) == "silver", "Top-K heap string desc");
+
+            // 4. Hash GROUP BY（整数键 + 字符串键 + ORDER BY + LIMIT）
+            DbResult rGrpInt = conn.Query("SELECT grp, COUNT(*) AS cnt, SUM(bal) AS total FROM items GROUP BY grp ORDER BY grp ASC");
+            Assert(rGrpInt.RowCount() == 10 && rGrpInt.GetInt(0, 0) == 1 && rGrpInt.GetInt(0, 1) == 20 && rGrpInt.GetInt(9, 0) == 10, "Hash GROUP BY int key");
+
+            DbResult rGrpStr = conn.Query("SELECT tag, COUNT(*) AS cnt, SUM(bal) AS total FROM items GROUP BY tag ORDER BY cnt DESC LIMIT 2");
+            Assert(rGrpStr.RowCount() == 2 && rGrpStr.GetString(0, 0) == "silver" && rGrpStr.GetInt(0, 1) == 80, "Hash GROUP BY str key");
+
+            // 5. INNER JOIN (O(1) PK Lookup Join) & LEFT JOIN (Hash Join)
+            conn.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, uname VARCHAR(16), code INTEGER)");
+            conn.Execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, uid INTEGER, amt INTEGER, status INTEGER)");
+            conn.Execute("CREATE TABLE badges (id INTEGER PRIMARY KEY, ucode INTEGER, label VARCHAR(16))");
+            conn.BeginTransaction();
+            conn.Execute("INSERT INTO users (uname, code) VALUES ('Alice', 101), ('Bob', 102), ('Carol', 103)");
+            conn.Execute("INSERT INTO orders (uid, amt, status) VALUES (1, 100, 1), (1, 250, 1), (2, 400, 0), (3, 500, 1)");
+            conn.Execute("INSERT INTO badges (ucode, label) VALUES (101, 'VIP'), (103, 'PRO')");
+            conn.Commit();
+            conn.Execute("CREATE INDEX idx_ord_status ON orders (status)");
+
+            DbResult exJoinPk = conn.Query("EXPLAIN QUERY PLAN SELECT o.id, u.uname, o.amt FROM orders o INNER JOIN users u ON o.uid = u.id WHERE o.status = 1");
+            Assert(exJoinPk.RowCount() == 2 && exJoinPk.GetString(1, "detail").Contains("PRIMARY KEY LOOKUP"), "explain PK lookup join");
+
+            DbResult rJoinPk = conn.Query("SELECT o.id, u.uname, o.amt FROM orders o INNER JOIN users u ON o.uid = u.id WHERE o.status = 1");
+            Assert(rJoinPk.RowCount() == 3 && rJoinPk.GetString(0, 1) == "Alice" && rJoinPk.GetInt(2, 2) == 500, "INNER JOIN PK lookup == 3 rows");
+
+            DbResult rJoinAgg = conn.Query("SELECT COUNT(*), SUM(o.amt) FROM orders o INNER JOIN users u ON o.uid = u.id WHERE o.status = 1");
+            Assert(rJoinAgg.RowCount() == 1 && rJoinAgg.GetInt(0, 0) == 3 && rJoinAgg.GetInt(0, 1) == 850, "INNER JOIN aggregate == 850");
+
+            DbResult exLeft = conn.Query("EXPLAIN QUERY PLAN SELECT u.uname, b.label FROM users u LEFT JOIN badges b ON u.code = b.ucode");
+            Assert(exLeft.RowCount() == 2 && exLeft.GetString(1, "detail").Contains("HASH JOIN"), "explain hash left join");
+
+            DbResult rLeft = conn.Query("SELECT u.uname, b.label FROM users u LEFT JOIN badges b ON u.code = b.ucode");
+            Assert(rLeft.RowCount() == 3 && rLeft.GetString(0, 1) == "VIP" && rLeft.IsNull(1, 1) && rLeft.GetString(2, 1) == "PRO", "LEFT JOIN hash preserves unmatched NULL");
+
+            // 6. UPDATE / DELETE 复合 AND 索引下推
+            int upd = conn.Execute("UPDATE items SET bal = bal + 5 WHERE grp = 1 AND bal <= 100");
+            Assert(upd == 1, "UPDATE compound AND pushdown == 1");
+            int del = conn.Execute("DELETE FROM items WHERE grp = 10 AND bal >= 2000");
+            Assert(del == 1 && conn.ExecuteScalar("SELECT COUNT(*) FROM items") == "199", "DELETE compound AND pushdown == 1");
+        } finally {
+            conn.Close();
+            CleanDir(dir);
+        }
+        Console.WriteLine("PASS_SQL_OPTIMIZER_EXPLAIN_GROUP_JOIN");
+    }
+
     public static void Main() {
         TestSqlCrudAndQueries();
         TestSqlTransactionsAndDriverRegistry();
         TestSqlMemoryAndMultiConnConcurrency();
+        TestSqlOptimizerExplainGroupJoin();
         Console.WriteLine("ALL_CUBE_V4_SQL_TESTS_PASSED");
     }
 }

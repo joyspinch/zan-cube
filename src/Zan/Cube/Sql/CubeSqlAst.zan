@@ -115,6 +115,7 @@ public class CubeSqlPred {
     public static const int OP_GE = 5;
 
     public int kind;
+    public string tableQual;
     public string col;
     public int op;
     public CubeSqlVal? val;
@@ -125,6 +126,7 @@ public class CubeSqlPred {
 
     public CubeSqlPred(int kind) {
         this.kind = kind;
+        this.tableQual = "";
         this.col = "";
         this.op = CubeSqlPred.OP_EQ;
         this.val = null;
@@ -149,6 +151,7 @@ public class CubeSqlSelectItem {
     public static const int SEL_CONST_TEXT = 9;
 
     public int kind;
+    public string tableQual;
     public string colName;
     public string alias;
     public long constInt;
@@ -156,6 +159,7 @@ public class CubeSqlSelectItem {
 
     public CubeSqlSelectItem(int kind, string colName, string alias) {
         this.kind = kind;
+        this.tableQual = "";
         this.colName = colName != null ? colName : "";
         this.alias = alias != null ? alias : "";
         this.constInt = 0L;
@@ -165,10 +169,12 @@ public class CubeSqlSelectItem {
 
 // ORDER BY 排序项
 public class CubeSqlOrderItem {
+    public string tableQual;
     public string colName;
     public bool desc;
 
     public CubeSqlOrderItem(string colName, bool desc) {
+        this.tableQual = "";
         this.colName = colName != null ? colName : "";
         this.desc = desc;
     }
@@ -190,8 +196,21 @@ public class CubeSqlPlan {
     public static const int STMT_ROLLBACK = 11;
     public static const int STMT_PRAGMA = 12;
 
+    public static const int JOIN_NONE = 0;
+    public static const int JOIN_INNER = 1;
+    public static const int JOIN_LEFT = 2;
+
     public int stmtKind;
+    public bool isExplain;
     public string tableName;
+    public string tableAlias;
+    public int joinType;
+    public string joinTableName;
+    public string joinTableAlias;
+    public string joinLeftQual;
+    public string joinLeftCol;
+    public string joinRightQual;
+    public string joinRightCol;
     public string indexName;
     public string indexCol;
     public bool ifNotExists;
@@ -227,7 +246,16 @@ public class CubeSqlPlan {
 
     public CubeSqlPlan(int stmtKind) {
         this.stmtKind = stmtKind;
+        this.isExplain = false;
         this.tableName = "";
+        this.tableAlias = "";
+        this.joinType = CubeSqlPlan.JOIN_NONE;
+        this.joinTableName = "";
+        this.joinTableAlias = "";
+        this.joinLeftQual = "";
+        this.joinLeftCol = "";
+        this.joinRightQual = "";
+        this.joinRightCol = "";
         this.indexName = "";
         this.indexCol = "";
         this.ifNotExists = false;

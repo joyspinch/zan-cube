@@ -554,7 +554,11 @@ public class PagedBTree {
     }
 
     public List<int> Range(long lo, long hi) {
-        List<int> res = new List<int>();
+        return this.RangeLimit(lo, hi, 0);
+    }
+
+    public List<int> RangeLimit(long lo, long hi, int maxCount) {
+        List<int> res = maxCount > 0 ? new List<int>(maxCount) : new List<int>();
         if (lo > hi) { return res; }
         this.rwlock.EnterRead();
         try {
@@ -579,7 +583,10 @@ public class PagedBTree {
                     int off = LEAF_HEADER_SIZE + i * ENTRY_SIZE;
                     long k = ReadI64(page, off);
                     if (k > hi) { return res; }
-                    if (k >= lo) { res.Add(ReadI32(page, off + 8)); }
+                    if (k >= lo) {
+                        res.Add(ReadI32(page, off + 8));
+                        if (maxCount > 0 && res.Count >= maxCount) { return res; }
+                    }
                 }
                 curId = ReadI32(page, 8);
             }
