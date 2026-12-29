@@ -1333,9 +1333,49 @@ public partial class RecordTable {
                         for (int i = 0; i < n; i = i + 1) { this.IndexRowLocked(rows[i]); }
                     }
                     return;
-                } else if (this.WriteBlockCompactBulkFreshLocked(rows)) {
+                } else if (this.enableBlockCompact && this.WriteBlockCompactBulkFreshLocked(rows)) {
                     bool hasAnyIdxB = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
                     if (hasAnyIdxB) {
+                        for (int i = 0; i < n; i = i + 1) { this.IndexRowLocked(rows[i]); }
+                    }
+                    return;
+                } else {
+                    // 默认超内存大表直写 ZTAB v1 线性未压缩存储（免 .zwal 双写 + 零解压 CPU 开销）
+                    int chunkRows = 262144 / rbytes;
+                    if (chunkRows < 1) { chunkRows = 1; }
+                    if (chunkRows > n) { chunkRows = n; }
+                    byte[] chunk = new byte[chunkRows * rbytes];
+                    int written = 0;
+                    while (written < n) {
+                        int batchCnt = n - written;
+                        if (batchCnt > chunkRows) { batchCnt = chunkRows; }
+                        for (int k = 0; k < batchCnt; k = k + 1) {
+                            Buffer.BlockCopy(rows[written + k].data, 0, chunk, k * rbytes, rbytes);
+                        }
+                        int chunkBytes = batchCnt * rbytes;
+                        long chunkOff = this.dataOffset + (long)written * (long)rbytes;
+                        Mutex.Lock(this.ioMtx);
+                        try {
+                            this.RequireIo(this.file.WriteAt(chunkOff, (nint)chunk, chunkBytes) == chunkBytes, "write direct linear bulk chunk", this.file);
+                        } finally {
+                            Mutex.Unlock(this.ioMtx);
+                        }
+                        written = written + batchCnt;
+                    }
+                    this.totalRows = n;
+                    this.activeRows = n;
+                    this.WriteHeaderLocked();
+                    if (this.durability == RecordTable.DUR_SYNC) {
+                        Mutex.Lock(this.ioMtx);
+                        try {
+                            this.RequireIo(this.file.Sync(), "sync direct linear bulk", this.file);
+                        } finally {
+                            Mutex.Unlock(this.ioMtx);
+                        }
+                    }
+                    this.tableDirty = (this.durability != RecordTable.DUR_SYNC);
+                    bool hasAnyIdxL = this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0);
+                    if (hasAnyIdxL) {
                         for (int i = 0; i < n; i = i + 1) { this.IndexRowLocked(rows[i]); }
                     }
                     return;

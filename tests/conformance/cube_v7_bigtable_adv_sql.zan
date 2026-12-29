@@ -20,19 +20,22 @@ public class Program {
         }
     }
 
-    private static void TestZtabV3OutOfRamBigTable() {
-        string dir = "/tmp/cube_v7_bigtable_test";
+    private static void TestOutOfRamBigTable(bool useBlockCompression, string tagName) {
+        string dir = "/tmp/cube_v7_bigtable_test_" + tagName;
         CleanupDir(dir);
         Directory.CreateDirectory(dir);
         string dbPath = dir + "/big";
 
-        // 1. 强制将行缓存上限设为 64 KiB，写入 3000 行 (~135 KiB > 64 KiB)，触发 ZTAB v3 分块压缩与超内存流式路径
+        // 1. 强制将行缓存上限设为 64 KiB，写入 3000 行 (~135 KiB > 64 KiB)，验证超内存流式路径（默认未压缩 ZTAB v1 / 可选 ZTAB v3 块压缩）
         CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
         conn.Execute("CREATE TABLE big_t (id INTEGER PRIMARY KEY, grp INTEGER, tier INTEGER, amount BIGINT, tag TEXT)");
         ZanDatabase? rawDb = conn.UnderlyingDatabase();
         Assert(rawDb != null, "underlying db should exist");
         RecordTable rt = rawDb!.GetRecordTable("big_t");
         rt.SetRowCacheCap(65536);
+        if (useBlockCompression) {
+            rt.SetBlockCompression(true);
+        }
 
         long expectedSum = 0L;
         long expectedMin = 999999999L;
@@ -54,7 +57,7 @@ public class Program {
         conn.Execute("CREATE INDEX idx_big_grp ON big_t (grp)");
         conn.Close();
 
-        // 2. 冷重开并设 64 KiB 上限验证 ZTAB v3 自动识别与流式查询
+        // 2. 冷重开并设 64 KiB 上限验证自动识别与流式查询
         CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
         ZanDatabase? rawDb2 = c2.UnderlyingDatabase();
         RecordTable rt2 = rawDb2!.GetRecordTable("big_t");
@@ -62,23 +65,23 @@ public class Program {
 
         DbResult rAgg = c2.Query("SELECT SUM(amount), MIN(amount), MAX(amount), COUNT(*) FROM big_t");
         Assert(rAgg.RowCount() == 1, "agg row count");
-        Assert(rAgg.GetLong(0, 0) == expectedSum, "v3 SUM mismatch: " + rAgg.GetString(0, 0) + " vs " + Convert.ToString(expectedSum));
-        Assert(rAgg.GetLong(0, 1) == expectedMin, "v3 MIN mismatch");
-        Assert(rAgg.GetLong(0, 2) == expectedMax, "v3 MAX mismatch");
-        Assert(rAgg.GetLong(0, 3) == 3000L, "v3 COUNT mismatch");
+        Assert(rAgg.GetLong(0, 0) == expectedSum, tagName + " SUM mismatch: " + rAgg.GetString(0, 0) + " vs " + Convert.ToString(expectedSum));
+        Assert(rAgg.GetLong(0, 1) == expectedMin, tagName + " MIN mismatch");
+        Assert(rAgg.GetLong(0, 2) == expectedMax, tagName + " MAX mismatch");
+        Assert(rAgg.GetLong(0, 3) == 3000L, tagName + " COUNT mismatch");
 
         DbResult rIdx = c2.Query("SELECT COUNT(*) FROM big_t WHERE grp = 3");
-        Assert(rIdx.GetLong(0, 0) == 300L, "v3 indexed grp count mismatch");
+        Assert(rIdx.GetLong(0, 0) == 300L, tagName + " indexed grp count mismatch");
 
         DbResult rGb = c2.Query("SELECT tier, COUNT(*), SUM(amount) FROM big_t GROUP BY tier ORDER BY tier ASC");
-        Assert(rGb.RowCount() == 5, "v3 group by 5 tiers");
+        Assert(rGb.RowCount() == 5, tagName + " group by 5 tiers");
         long gbTotal = 0L;
         for (int i = 0; i < 5; i = i + 1) {
-            Assert(rGb.GetInt(i, 0) == i, "v3 group tier key");
-            Assert(rGb.GetInt(i, 1) == 600, "v3 group tier count");
+            Assert(rGb.GetInt(i, 0) == i, tagName + " group tier key");
+            Assert(rGb.GetInt(i, 1) == 600, tagName + " group tier count");
             gbTotal = gbTotal + rGb.GetLong(i, 2);
         }
-        Assert(gbTotal == expectedSum, "v3 group sum total");
+        Assert(gbTotal == expectedSum, tagName + " group sum total");
 
         // 3. 增量 UPDATE + DELETE + 再次冷重开
         c2.Execute("UPDATE big_t SET amount = 88888 WHERE id = 1234");
@@ -87,15 +90,15 @@ public class Program {
 
         CubeSqlConnection c3 = CubeSqlConnection.Open(dbPath);
         DbResult rPt = c3.Query("SELECT amount FROM big_t WHERE id = 1234");
-        Assert(rPt.RowCount() == 1 && rPt.GetLong(0, 0) == 88888L, "v3 updated point lookup after reopen");
+        Assert(rPt.RowCount() == 1 && rPt.GetLong(0, 0) == 88888L, tagName + " updated point lookup after reopen");
         DbResult rDel = c3.Query("SELECT amount FROM big_t WHERE id = 2345");
-        Assert(rDel.RowCount() == 0, "v3 deleted row absent after reopen");
+        Assert(rDel.RowCount() == 0, tagName + " deleted row absent after reopen");
         DbResult rCnt = c3.Query("SELECT COUNT(*) FROM big_t");
-        Assert(rCnt.GetLong(0, 0) == 2999L, "v3 count after delete");
+        Assert(rCnt.GetLong(0, 0) == 2999L, tagName + " count after delete");
         c3.Close();
 
         CleanupDir(dir);
-        Console.WriteLine("PASS_V7_ZTAB_V3_BIGTABLE");
+        Console.WriteLine("PASS_V7_BIGTABLE_" + tagName);
     }
 
     private static void TestAdvancedSql() {
@@ -253,7 +256,8 @@ public class Program {
     }
 
     public static void Main(string[] args) {
-        TestZtabV3OutOfRamBigTable();
+        TestOutOfRamBigTable(false, "ZTAB_V1_LINEAR");
+        TestOutOfRamBigTable(true, "ZTAB_V3_COMPACT");
         TestAdvancedSql();
         Console.WriteLine("ALL_CUBE_V7_TESTS_PASSED");
     }

@@ -16,6 +16,7 @@ public partial class RecordTable {
     public static const int BLOCK_RAW_TARGET = 65536;
     public static const int BLOCK_RAW_FLAG = -2147483648; // 0x80000000
 
+    internal bool enableBlockCompact;
     internal bool isBlockCompact;
     internal bool blockFooterDirty;
     internal int blockRows;
@@ -24,12 +25,22 @@ public partial class RecordTable {
     internal List<int>? blockCompLens;
 
     internal void InitBlockCompactLocked() {
+        this.enableBlockCompact = false;
         this.isBlockCompact = false;
         this.blockFooterDirty = false;
         this.blockRows = 0;
         this.blockFooterOffset = 0L;
         this.blockOffsets = null;
         this.blockCompLens = null;
+    }
+
+    public void SetBlockCompression(bool enabled) {
+        this.EnterTableWrite();
+        try {
+            this.enableBlockCompact = enabled;
+        } finally {
+            this.ExitTableWrite();
+        }
     }
 
     internal int ComputeBlockRows(int rbytes) {
