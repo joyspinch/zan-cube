@@ -977,66 +977,165 @@ public partial class RecordTable {
                 return;
             }
 
-            // ZTAB v3 分块压缩大表：按 64 KiB 压缩块流式解压扫描（零逐行 pread）
+            // ZTAB v3 分块压缩大表：正向扫描走 256 KiB 连续块聚合预读（零逐块 malloc/pread），逆向逐块解压
             if (this.isBlockCompact && this.blockOffsets != null) {
                 int br = this.blockRows;
-                int bcnt = this.blockOffsets!.Count;
+                List<long> offsB = this.blockOffsets!;
+                List<int> lensB = this.blockCompLens!;
+                int bcnt = offsB.Count;
                 if (br <= 0 || bcnt <= 0) { return; }
                 RecordRow scratchB = reuseRow ? new RecordRow(this.schema, new byte[rbytes], 0, true, this) : null;
                 bool hasTombsB = this.tombstones.Count > 0;
                 ByteBuffer bScratch = ByteBuffer.Alloc(br * rbytes);
+                ByteBuffer readBufB = !descending ? ByteBuffer.Alloc(262144) : null;
                 try {
-                    int bStep = descending ? -1 : 1;
-                    int bStart = descending ? (bcnt - 1) : 0;
-                    if (dense && consumed > 0) {
-                        if (!descending) {
-                            bStart = consumed / br;
-                            skip = consumed - bStart * br;
-                        } else {
+                    if (!descending) {
+                        Dictionary<int, ByteBuffer>? dbB = this.dirtyBlocks;
+                        bool hasDirtyB = dbB != null && dbB.Count > 0;
+                        int b = 0;
+                        if (dense && consumed > 0) {
+                            b = consumed / br;
+                            skip = consumed - b * br;
+                        }
+                        while (b < bcnt) {
+                            if (hasDirtyB) {
+                                ByteBuffer dirtyBuf = null;
+                                if (dbB!.TryGetValue(b, out dirtyBuf) && dirtyBuf != null) {
+                                    int rowsInB = this.BlockRowCount(b);
+                                    int rawLen = rowsInB * rbytes;
+                                    if (rawLen > dirtyBuf.Length()) { rawLen = dirtyBuf.Length(); }
+                                    if (rawLen > 0) {
+                                        Span<byte> bsp = new Span<byte>(dirtyBuf.Raw(), rawLen);
+                                        int baseId = b * br + 1;
+                                        for (int k = 0; k < rowsInB; k = k + 1) {
+                                            int curId = baseId + k;
+                                            if (hasTombsB && this.tombstones.ContainsKey(curId)) { continue; }
+                                            int rowOff = k * rbytes;
+                                            if (rowOff + rbytes > rawLen || bsp[rowOff] == 0) { continue; }
+                                            if (skip > 0) { skip--; continue; }
+                                            RecordRow r = scratchB;
+                                            if (r == null) { r = new RecordRow(this.schema, new byte[rbytes], curId, true, this); }
+                                            else { r.id = curId; r.ClearPendingVarStrs(); if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); } }
+                                            NativeMemory.Copy((nint)r.data, dirtyBuf.Raw() + (nint)rowOff, rbytes);
+                                            if (!visitor(curId, r)) { return; }
+                                            if (limit > 0) { limit--; if (limit == 0) { return; } }
+                                        }
+                                    }
+                                    b = b + 1;
+                                    continue;
+                                }
+                            }
+                            long batchStartOff = offsB[b];
+                            int batchEnd = b;
+                            long batchBytesL = 0L;
+                            while (batchEnd < bcnt) {
+                                if (hasDirtyB && dbB!.ContainsKey(batchEnd)) { break; }
+                                int dlen = lensB[batchEnd] & 2147483647;
+                                if (offsB[batchEnd] != batchStartOff + batchBytesL) { break; }
+                                if (batchEnd > b && batchBytesL + (long)dlen > 262144L) { break; }
+                                batchBytesL = batchBytesL + (long)dlen;
+                                batchEnd = batchEnd + 1;
+                                if (batchBytesL >= 262144L) { break; }
+                            }
+                            if (batchEnd == b + 1 && batchBytesL > 262144L) {
+                                int rowsInB = this.BlockRowCount(b);
+                                if (rowsInB > 0) {
+                                    int rawLen = rowsInB * rbytes;
+                                    if (!this.ReadBlockDecompressedLocked(b, bScratch.Raw(), rawLen)) { break; }
+                                    Span<byte> bsp = new Span<byte>(bScratch.Raw(), rawLen);
+                                    int baseId = b * br + 1;
+                                    for (int k = 0; k < rowsInB; k = k + 1) {
+                                        int curId = baseId + k;
+                                        if (hasTombsB && this.tombstones.ContainsKey(curId)) { continue; }
+                                        int rowOff = k * rbytes;
+                                        if (bsp[rowOff] == 0) { continue; }
+                                        if (skip > 0) { skip--; continue; }
+                                        RecordRow r = scratchB;
+                                        if (r == null) { r = new RecordRow(this.schema, new byte[rbytes], curId, true, this); }
+                                        else { r.id = curId; r.ClearPendingVarStrs(); if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); } }
+                                        NativeMemory.Copy((nint)r.data, bScratch.Raw() + (nint)rowOff, rbytes);
+                                        if (!visitor(curId, r)) { return; }
+                                        if (limit > 0) { limit--; if (limit == 0) { return; } }
+                                    }
+                                }
+                                b = batchEnd;
+                                continue;
+                            }
+                            int batchBytes = (int)batchBytesL;
+                            if (this.file.ReadRaw(batchStartOff, readBufB!.Raw(), batchBytes) != batchBytes) { break; }
+                            int relOff = 0;
+                            for (int bi = b; bi < batchEnd; bi = bi + 1) {
+                                int lf = lensB[bi];
+                                bool isRaw = (lf & RecordTable.BLOCK_RAW_FLAG) != 0;
+                                int dlen = lf & 2147483647;
+                                int rowsInB = this.BlockRowCount(bi);
+                                if (rowsInB > 0) {
+                                    int rawLen = rowsInB * rbytes;
+                                    nint blockPtr = (nint)0;
+                                    if (isRaw) {
+                                        blockPtr = readBufB!.Raw() + (nint)relOff;
+                                    } else {
+                                        if (!RecordTable.ZBitDecode(readBufB!.Raw() + (nint)relOff, dlen, bScratch.Raw(), rawLen)) { return; }
+                                        blockPtr = bScratch.Raw();
+                                    }
+                                    Span<byte> bsp = new Span<byte>(blockPtr, rawLen);
+                                    int baseId = bi * br + 1;
+                                    for (int k = 0; k < rowsInB; k = k + 1) {
+                                        int curId = baseId + k;
+                                        if (hasTombsB && this.tombstones.ContainsKey(curId)) { continue; }
+                                        int rowOff = k * rbytes;
+                                        if (bsp[rowOff] == 0) { continue; }
+                                        if (skip > 0) { skip--; continue; }
+                                        RecordRow r = scratchB;
+                                        if (r == null) { r = new RecordRow(this.schema, new byte[rbytes], curId, true, this); }
+                                        else { r.id = curId; r.ClearPendingVarStrs(); if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); } }
+                                        NativeMemory.Copy((nint)r.data, blockPtr + (nint)rowOff, rbytes);
+                                        if (!visitor(curId, r)) { return; }
+                                        if (limit > 0) { limit--; if (limit == 0) { return; } }
+                                    }
+                                }
+                                relOff = relOff + dlen;
+                            }
+                            b = batchEnd;
+                        }
+                    } else {
+                        int bStart = bcnt - 1;
+                        if (dense && consumed > 0) {
                             int firstId = total - consumed;
                             if (firstId <= 0) { return; }
                             bStart = (firstId - 1) / br;
                         }
-                    }
-                    for (int b = bStart; b >= 0 && b < bcnt; b = b + bStep) {
-                        int rowsInB = this.BlockRowCount(b);
-                        if (rowsInB <= 0) { continue; }
-                        int rawLen = rowsInB * rbytes;
-                        if (!this.ReadBlockDecompressedLocked(b, bScratch.Raw(), rawLen)) { break; }
-                        Span<byte> bsp = new Span<byte>(bScratch.Raw(), rawLen);
-                        int baseId = b * br + 1;
-                        int kStart = descending ? (rowsInB - 1) : 0;
-                        int kStep = descending ? -1 : 1;
-                        if (descending && dense && consumed > 0 && b == bStart) {
-                            int maxId = total - consumed;
-                            int targetK = maxId - baseId;
-                            if (targetK < kStart) { kStart = targetK; }
-                        }
-                        for (int k = kStart; k >= 0 && k < rowsInB; k = k + kStep) {
-                            int curId = baseId + k;
-                            if (hasTombsB && this.tombstones.ContainsKey(curId)) { continue; }
-                            int rowOff = k * rbytes;
-                            if (bsp[rowOff] == 0) { continue; }
-                            if (skip > 0) { skip--; continue; }
-                            RecordRow r = scratchB;
-                            if (r == null) {
-                                r = new RecordRow(this.schema, new byte[rbytes], curId, true, this);
-                            } else {
-                                r.id = curId;
-                                r.ClearPendingVarStrs();
-                                if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); }
+                        for (int b = bStart; b >= 0; b = b - 1) {
+                            int rowsInB = this.BlockRowCount(b);
+                            if (rowsInB <= 0) { continue; }
+                            int rawLen = rowsInB * rbytes;
+                            if (!this.ReadBlockDecompressedLocked(b, bScratch.Raw(), rawLen)) { break; }
+                            Span<byte> bsp = new Span<byte>(bScratch.Raw(), rawLen);
+                            int baseId = b * br + 1;
+                            int kStart = rowsInB - 1;
+                            if (dense && consumed > 0 && b == bStart) {
+                                int maxId = total - consumed;
+                                int targetK = maxId - baseId;
+                                if (targetK < kStart) { kStart = targetK; }
                             }
-                            NativeMemory.Copy((nint)r.data, bScratch.Raw() + (nint)rowOff, rbytes);
-                            bool cont = visitor(curId, r);
-                            if (!cont) { return; }
-                            if (limit > 0) {
-                                limit--;
-                                if (limit == 0) { return; }
+                            for (int k = kStart; k >= 0; k = k - 1) {
+                                int curId = baseId + k;
+                                if (hasTombsB && this.tombstones.ContainsKey(curId)) { continue; }
+                                int rowOff = k * rbytes;
+                                if (bsp[rowOff] == 0) { continue; }
+                                if (skip > 0) { skip--; continue; }
+                                RecordRow r = scratchB;
+                                if (r == null) { r = new RecordRow(this.schema, new byte[rbytes], curId, true, this); }
+                                else { r.id = curId; r.ClearPendingVarStrs(); if (r.blobs != null && r.blobs.Count > 0) { r.blobs.Clear(); } }
+                                NativeMemory.Copy((nint)r.data, bScratch.Raw() + (nint)rowOff, rbytes);
+                                if (!visitor(curId, r)) { return; }
+                                if (limit > 0) { limit--; if (limit == 0) { return; } }
                             }
                         }
                     }
                 } finally {
                     bScratch.Free();
+                    if (readBufB != null) { readBufB.Free(); }
                 }
                 return;
             }
@@ -1227,10 +1326,12 @@ public partial class RecordTable {
                 this.tombstones.Clear();
                 this.isCompactOnDisk = false;
                 this.compactDirty = false;
+                this.FreeDirtyBlocksLocked();
                 this.isBlockCompact = false;
                 this.blockFooterDirty = false;
                 this.blockOffsets = null;
                 this.blockCompLens = null;
+                this.blockSlotCaps = null;
                 this.ResetRowCacheLocked();
                 this.DirectBufLoadAllLocked();
                 if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
@@ -1293,7 +1394,8 @@ public partial class RecordTable {
                     finally { Mutex.Unlock(this.ioMtx); }
                 }
             } else if (this.isBlockCompact) {
-                if (this.blockFooterDirty) {
+                Dictionary<int, ByteBuffer>? dbCp = this.dirtyBlocks;
+                if (this.blockFooterDirty || (dbCp != null && dbCp.Count > 0)) {
                     this.FlushBlockCompactFooterLocked(true);
                 } else if (this.tableDirty || walHasData) {
                     Mutex.Lock(this.ioMtx);
@@ -1364,6 +1466,7 @@ public partial class RecordTable {
             // Close is also used by facade cleanup: retain the failure without stopping other releases.
             if (this.lastError == "") { this.lastError = "close checkpoint failed: " + ex.Message; }
         } finally {
+            this.FreeDirtyBlocksLocked();
             this.CloseRowCacheLocked();
             this.ClosePagedIndexesLocked();
             if (this.mvccHeads != null) { this.mvccHeads.Clear(); }

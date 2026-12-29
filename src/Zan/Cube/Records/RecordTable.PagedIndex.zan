@@ -130,55 +130,153 @@ public partial class RecordTable {
             return;
         }
 
-        // ZTAB v3 分块压缩大表：按 64 KiB 压缩块流式提取键值并自底向上 BulkLoad B+Tree
-        if (this.isBlockCompact && this.blockOffsets != null) {
+        // ZTAB v3 分块压缩大表：256 KiB 连续压缩块聚合预读 + 零逐块分配流式提取键值并自底向上 BulkLoad B+Tree
+        if (this.isBlockCompact && this.blockOffsets != null && this.blockCompLens != null) {
             int br = this.blockRows;
-            int bcnt = this.blockOffsets!.Count;
+            List<long> offsB = this.blockOffsets!;
+            List<int> lensB = this.blockCompLens!;
+            int bcnt = offsB.Count;
             if (br > 0 && bcnt > 0) {
+                Dictionary<int, ByteBuffer>? dbB = this.dirtyBlocks;
+                bool hasDirtyB = dbB != null && dbB.Count > 0;
                 ByteBuffer bScratch = ByteBuffer.Alloc(br * rbytes);
+                ByteBuffer readBufB = ByteBuffer.Alloc(262144);
                 try {
-                    for (int b = 0; b < bcnt; b = b + 1) {
-                        int rowsInB = this.BlockRowCount(b);
-                        if (rowsInB <= 0) { continue; }
-                        int rawLen = rowsInB * rbytes;
-                        if (!this.ReadBlockDecompressedLocked(b, bScratch.Raw(), rawLen)) { break; }
-                        Span<byte> sp = new Span<byte>(bScratch.Raw(), rawLen);
-                        int baseId = b * br + 1;
-                        for (int k = 0; k < rowsInB; k = k + 1) {
-                            int curId = baseId + k;
-                            if (hasTombs && this.tombstones.ContainsKey(curId)) { continue; }
-                            int ro = k * rbytes;
-                            if (sp[ro] == 0) { continue; }
-                            int o = ro + colOff;
-                            long kv = is64
-                                ? (((long)sp[o] & 255L)
-                                  | (((long)sp[o + 1] & 255L) << 8)
-                                  | (((long)sp[o + 2] & 255L) << 16)
-                                  | (((long)sp[o + 3] & 255L) << 24)
-                                  | (((long)sp[o + 4] & 255L) << 32)
-                                  | (((long)sp[o + 5] & 255L) << 40)
-                                  | (((long)sp[o + 6] & 255L) << 48)
-                                  | (((long)sp[o + 7] & 255L) << 56))
-                                : (long)(((int)sp[o] & 255)
-                                  | (((int)sp[o + 1] & 255) << 8)
-                                  | (((int)sp[o + 2] & 255) << 16)
-                                  | (((int)sp[o + 3] & 255) << 24));
-                            if (count >= keys.Length) {
-                                int newCap = keys.Length * 2;
-                                if (newCap < count + 1) { newCap = count + 64; }
-                                long[] nk = new long[newCap];
-                                int[] ni = new int[newCap];
-                                for (int m = 0; m < count; m = m + 1) { nk[m] = keys[m]; ni[m] = ids[m]; }
-                                keys = nk;
-                                ids = ni;
+                    int b = 0;
+                    while (b < bcnt) {
+                        if (hasDirtyB) {
+                            ByteBuffer dirtyBuf = null;
+                            if (dbB!.TryGetValue(b, out dirtyBuf) && dirtyBuf != null) {
+                                int rowsInB = this.BlockRowCount(b);
+                                int rawLen = rowsInB * rbytes;
+                                if (rawLen > dirtyBuf.Length()) { rawLen = dirtyBuf.Length(); }
+                                if (rawLen > 0) {
+                                    Span<byte> sp = new Span<byte>(dirtyBuf.Raw(), rawLen);
+                                    int baseId = b * br + 1;
+                                    for (int k = 0; k < rowsInB; k = k + 1) {
+                                        int curId = baseId + k;
+                                        if (hasTombs && this.tombstones.ContainsKey(curId)) { continue; }
+                                        int ro = k * rbytes;
+                                        if (ro + rbytes > rawLen || sp[ro] == 0) { continue; }
+                                        int o = ro + colOff;
+                                        long kv = is64
+                                            ? (((long)sp[o] & 255L) | (((long)sp[o + 1] & 255L) << 8) | (((long)sp[o + 2] & 255L) << 16) | (((long)sp[o + 3] & 255L) << 24)
+                                              | (((long)sp[o + 4] & 255L) << 32) | (((long)sp[o + 5] & 255L) << 40) | (((long)sp[o + 6] & 255L) << 48) | (((long)sp[o + 7] & 255L) << 56))
+                                            : (long)(((int)sp[o] & 255) | (((int)sp[o + 1] & 255) << 8) | (((int)sp[o + 2] & 255) << 16) | (((int)sp[o + 3] & 255) << 24));
+                                        if (count >= keys.Length) {
+                                            int newCap = keys.Length * 2;
+                                            if (newCap < count + 1) { newCap = count + 64; }
+                                            long[] nk = new long[newCap];
+                                            int[] ni = new int[newCap];
+                                            for (int m = 0; m < count; m = m + 1) { nk[m] = keys[m]; ni[m] = ids[m]; }
+                                            keys = nk;
+                                            ids = ni;
+                                        }
+                                        keys[count] = kv;
+                                        ids[count] = curId;
+                                        count = count + 1;
+                                    }
+                                }
+                                b = b + 1;
+                                continue;
                             }
-                            keys[count] = kv;
-                            ids[count] = curId;
-                            count = count + 1;
                         }
+                        long batchStartOff = offsB[b];
+                        int batchEnd = b;
+                        long batchBytesL = 0L;
+                        while (batchEnd < bcnt) {
+                            if (hasDirtyB && dbB!.ContainsKey(batchEnd)) { break; }
+                            int dlen = lensB[batchEnd] & 2147483647;
+                            if (offsB[batchEnd] != batchStartOff + batchBytesL) { break; }
+                            if (batchEnd > b && batchBytesL + (long)dlen > 262144L) { break; }
+                            batchBytesL = batchBytesL + (long)dlen;
+                            batchEnd = batchEnd + 1;
+                            if (batchBytesL >= 262144L) { break; }
+                        }
+                        if (batchEnd == b + 1 && batchBytesL > 262144L) {
+                            int rowsInB = this.BlockRowCount(b);
+                            if (rowsInB > 0) {
+                                int rawLen = rowsInB * rbytes;
+                                if (!this.ReadBlockDecompressedLocked(b, bScratch.Raw(), rawLen)) { break; }
+                                Span<byte> sp = new Span<byte>(bScratch.Raw(), rawLen);
+                                int baseId = b * br + 1;
+                                for (int k = 0; k < rowsInB; k = k + 1) {
+                                    int curId = baseId + k;
+                                    if (hasTombs && this.tombstones.ContainsKey(curId)) { continue; }
+                                    int ro = k * rbytes;
+                                    if (sp[ro] == 0) { continue; }
+                                    int o = ro + colOff;
+                                    long kv = is64
+                                        ? (((long)sp[o] & 255L) | (((long)sp[o + 1] & 255L) << 8) | (((long)sp[o + 2] & 255L) << 16) | (((long)sp[o + 3] & 255L) << 24)
+                                          | (((long)sp[o + 4] & 255L) << 32) | (((long)sp[o + 5] & 255L) << 40) | (((long)sp[o + 6] & 255L) << 48) | (((long)sp[o + 7] & 255L) << 56))
+                                        : (long)(((int)sp[o] & 255) | (((int)sp[o + 1] & 255) << 8) | (((int)sp[o + 2] & 255) << 16) | (((int)sp[o + 3] & 255) << 24));
+                                    if (count >= keys.Length) {
+                                        int newCap = keys.Length * 2;
+                                        if (newCap < count + 1) { newCap = count + 64; }
+                                        long[] nk = new long[newCap];
+                                        int[] ni = new int[newCap];
+                                        for (int m = 0; m < count; m = m + 1) { nk[m] = keys[m]; ni[m] = ids[m]; }
+                                        keys = nk;
+                                        ids = ni;
+                                    }
+                                    keys[count] = kv;
+                                    ids[count] = curId;
+                                    count = count + 1;
+                                }
+                            }
+                            b = batchEnd;
+                            continue;
+                        }
+                        int batchBytes = (int)batchBytesL;
+                        if (this.file.ReadRaw(batchStartOff, readBufB.Raw(), batchBytes) != batchBytes) { break; }
+                        int relOff = 0;
+                        for (int bi = b; bi < batchEnd; bi = bi + 1) {
+                            int lf = lensB[bi];
+                            bool isRaw = (lf & RecordTable.BLOCK_RAW_FLAG) != 0;
+                            int dlen = lf & 2147483647;
+                            int rowsInB = this.BlockRowCount(bi);
+                            if (rowsInB > 0) {
+                                int rawLen = rowsInB * rbytes;
+                                nint blockPtr = (nint)0;
+                                if (isRaw) {
+                                    blockPtr = readBufB.Raw() + (nint)relOff;
+                                } else {
+                                    if (!RecordTable.ZBitDecode(readBufB.Raw() + (nint)relOff, dlen, bScratch.Raw(), rawLen)) { break; }
+                                    blockPtr = bScratch.Raw();
+                                }
+                                Span<byte> sp = new Span<byte>(blockPtr, rawLen);
+                                int baseId = bi * br + 1;
+                                for (int k = 0; k < rowsInB; k = k + 1) {
+                                    int curId = baseId + k;
+                                    if (hasTombs && this.tombstones.ContainsKey(curId)) { continue; }
+                                    int ro = k * rbytes;
+                                    if (sp[ro] == 0) { continue; }
+                                    int o = ro + colOff;
+                                    long kv = is64
+                                        ? (((long)sp[o] & 255L) | (((long)sp[o + 1] & 255L) << 8) | (((long)sp[o + 2] & 255L) << 16) | (((long)sp[o + 3] & 255L) << 24)
+                                          | (((long)sp[o + 4] & 255L) << 32) | (((long)sp[o + 5] & 255L) << 40) | (((long)sp[o + 6] & 255L) << 48) | (((long)sp[o + 7] & 255L) << 56))
+                                        : (long)(((int)sp[o] & 255) | (((int)sp[o + 1] & 255) << 8) | (((int)sp[o + 2] & 255) << 16) | (((int)sp[o + 3] & 255) << 24));
+                                    if (count >= keys.Length) {
+                                        int newCap = keys.Length * 2;
+                                        if (newCap < count + 1) { newCap = count + 64; }
+                                        long[] nk = new long[newCap];
+                                        int[] ni = new int[newCap];
+                                        for (int m = 0; m < count; m = m + 1) { nk[m] = keys[m]; ni[m] = ids[m]; }
+                                        keys = nk;
+                                        ids = ni;
+                                    }
+                                    keys[count] = kv;
+                                    ids[count] = curId;
+                                    count = count + 1;
+                                }
+                            }
+                            relOff = relOff + dlen;
+                        }
+                        b = batchEnd;
                     }
                 } finally {
                     bScratch.Free();
+                    readBufB.Free();
                 }
             }
             bt.BulkLoad(keys, ids, count);

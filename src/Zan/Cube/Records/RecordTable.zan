@@ -1491,14 +1491,18 @@ public partial class RecordTable {
 
     // 高频 OLTP 稳态保护：.zwal 超过 4 MiB 自动截断检查点（与 SQLite WAL 1000页检查点语义一致）
     private void MaybeAutoCheckpointWalLocked() {
-        if (this.inTx || this.beforePersistenceIo != null || this.isCompactOnDisk || this.isBlockCompact) { return; }
+        if (this.inTx || this.beforePersistenceIo != null || this.isCompactOnDisk) { return; }
         if (this.walValidSize < 4194304L) { return; }
         bool syncCp = this.durability != RecordTable.DUR_NONE;
-        this.WriteHeaderLocked();
-        if (syncCp) {
-            Mutex.Lock(this.ioMtx);
-            try { this.RequireIo(this.file.Sync(), "sync table checkpoint", this.file); }
-            finally { Mutex.Unlock(this.ioMtx); }
+        if (this.isBlockCompact) {
+            this.FlushBlockCompactFooterLocked(syncCp);
+        } else {
+            this.WriteHeaderLocked();
+            if (syncCp) {
+                Mutex.Lock(this.ioMtx);
+                try { this.RequireIo(this.file.Sync(), "sync table checkpoint", this.file); }
+                finally { Mutex.Unlock(this.ioMtx); }
+            }
         }
         if (this.blobDirty) {
             this.WriteBlobHeaderLocked();
@@ -1606,7 +1610,7 @@ public partial class RecordTable {
 
             this.totalRows = id;
             this.activeRows = this.activeRows + 1;
-            if (this.durability == RecordTable.DUR_SYNC || this.beforePersistenceIo != null || this.isCompactOnDisk || this.isBlockCompact) {
+            if (this.durability == RecordTable.DUR_SYNC || this.beforePersistenceIo != null || this.isCompactOnDisk) {
                 this.WriteHeaderLocked();
             } else {
                 this.tableDirty = true;
@@ -1935,7 +1939,7 @@ public partial class RecordTable {
             if (oldRow != null) { this.UnindexRowLocked(oldRow); }
             this.tombstones[id] = true;
             this.activeRows = this.activeRows - 1;
-            if (this.durability == RecordTable.DUR_SYNC || this.beforePersistenceIo != null || this.isCompactOnDisk || this.isBlockCompact) {
+            if (this.durability == RecordTable.DUR_SYNC || this.beforePersistenceIo != null || this.isCompactOnDisk) {
                 this.WriteHeaderLocked();
             } else {
                 this.tableDirty = true;

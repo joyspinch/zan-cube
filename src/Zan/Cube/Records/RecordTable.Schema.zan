@@ -356,10 +356,12 @@ public partial class RecordTable {
                 this.dataOffset = newDataOffset;
                 this.isCompactOnDisk = false;
                 this.compactDirty = false;
+                this.FreeDirtyBlocksLocked();
                 this.isBlockCompact = false;
                 this.blockFooterDirty = false;
                 this.blockOffsets = null;
                 this.blockCompLens = null;
+                this.blockSlotCaps = null;
                 this.ResetRowCacheLocked();
                 this.DirectBufLoadAllLocked();
                 if (this.mvccHeads != null) { this.mvccHeads.Clear(); }

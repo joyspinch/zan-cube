@@ -28,41 +28,67 @@ public partial class RecordTable {
         Span<byte> sp = new Span<byte>(srcPtr, rawLen);
         Span<byte> dst = new Span<byte>(outBuf.Raw(), maxCap);
         int outPos = 0;
-        int i = 0;
-        int fullEnd = rawLen - 7;
-        while (i < fullEnd) {
-            int mask = 0;
-            int mPos = outPos;
-            outPos = outPos + 1;
-            byte b0 = sp[i];
-            if (b0 != 0) { mask = mask | 1; dst[outPos] = b0; outPos = outPos + 1; }
-            byte b1 = sp[i + 1];
-            if (b1 != 0) { mask = mask | 2; dst[outPos] = b1; outPos = outPos + 1; }
-            byte b2 = sp[i + 2];
-            if (b2 != 0) { mask = mask | 4; dst[outPos] = b2; outPos = outPos + 1; }
-            byte b3 = sp[i + 3];
-            if (b3 != 0) { mask = mask | 8; dst[outPos] = b3; outPos = outPos + 1; }
-            byte b4 = sp[i + 4];
-            if (b4 != 0) { mask = mask | 16; dst[outPos] = b4; outPos = outPos + 1; }
-            byte b5 = sp[i + 5];
-            if (b5 != 0) { mask = mask | 32; dst[outPos] = b5; outPos = outPos + 1; }
-            byte b6 = sp[i + 6];
-            if (b6 != 0) { mask = mask | 64; dst[outPos] = b6; outPos = outPos + 1; }
-            byte b7 = sp[i + 7];
-            if (b7 != 0) { mask = mask | 128; dst[outPos] = b7; outPos = outPos + 1; }
-            dst[mPos] = (byte)mask;
-            i = i + 8;
+        int qWords = rawLen >> 3;
+        if (qWords > 0) {
+            Span<long> qsp = new Span<long>(srcPtr, qWords);
+            for (int q = 0; q < qWords; q = q + 1) {
+                long v = qsp[q];
+                if (v == 0L) {
+                    dst[outPos] = 0;
+                    outPos = outPos + 1;
+                } else if ((v & -256L) == 0L) {
+                    dst[outPos] = 1;
+                    dst[outPos + 1] = (byte)v;
+                    outPos = outPos + 2;
+                } else if ((v & -65536L) == 0L) {
+                    byte b0 = (byte)v;
+                    byte b1 = (byte)(v >> 8);
+                    if (b0 != 0) {
+                        dst[outPos] = 3;
+                        dst[outPos + 1] = b0;
+                        dst[outPos + 2] = b1;
+                        outPos = outPos + 3;
+                    } else {
+                        dst[outPos] = 2;
+                        dst[outPos + 1] = b1;
+                        outPos = outPos + 2;
+                    }
+                } else {
+                    int i = q << 3;
+                    int mask = 0;
+                    int mPos = outPos;
+                    outPos = outPos + 1;
+                    byte b0 = sp[i];
+                    if (b0 != 0) { mask = mask | 1; dst[outPos] = b0; outPos = outPos + 1; }
+                    byte b1 = sp[i + 1];
+                    if (b1 != 0) { mask = mask | 2; dst[outPos] = b1; outPos = outPos + 1; }
+                    byte b2 = sp[i + 2];
+                    if (b2 != 0) { mask = mask | 4; dst[outPos] = b2; outPos = outPos + 1; }
+                    byte b3 = sp[i + 3];
+                    if (b3 != 0) { mask = mask | 8; dst[outPos] = b3; outPos = outPos + 1; }
+                    byte b4 = sp[i + 4];
+                    if (b4 != 0) { mask = mask | 16; dst[outPos] = b4; outPos = outPos + 1; }
+                    byte b5 = sp[i + 5];
+                    if (b5 != 0) { mask = mask | 32; dst[outPos] = b5; outPos = outPos + 1; }
+                    byte b6 = sp[i + 6];
+                    if (b6 != 0) { mask = mask | 64; dst[outPos] = b6; outPos = outPos + 1; }
+                    byte b7 = sp[i + 7];
+                    if (b7 != 0) { mask = mask | 128; dst[outPos] = b7; outPos = outPos + 1; }
+                    dst[mPos] = (byte)mask;
+                }
+            }
         }
-        if (i < rawLen) {
+        int tail = qWords << 3;
+        if (tail < rawLen) {
             int mask = 0;
             int mPos = outPos;
             outPos = outPos + 1;
             int bit = 1;
-            while (i < rawLen) {
-                byte b = sp[i];
+            while (tail < rawLen) {
+                byte b = sp[tail];
                 if (b != 0) { mask = mask | bit; dst[outPos] = b; outPos = outPos + 1; }
                 bit = bit << 1;
-                i = i + 1;
+                tail = tail + 1;
             }
             dst[mPos] = (byte)mask;
         }
@@ -73,7 +99,6 @@ public partial class RecordTable {
     internal static bool ZBitDecode(nint srcPtr, int compLen, nint dstPtr, int rawLen) {
         if (rawLen <= 0) { return compLen == 0; }
         if (compLen <= 0) { return false; }
-        // 8 字节步长快速清零目标缓冲
         int qWords = rawLen >> 3;
         if (qWords > 0) {
             Span<long> qsp = new Span<long>(dstPtr, qWords);
@@ -86,6 +111,45 @@ public partial class RecordTable {
         int inPos = 0;
         int outPos = 0;
         int fullEnd = rawLen - 7;
+        int safeInEnd = compLen - 9;
+        while (outPos < fullEnd && inPos <= safeInEnd) {
+            int mask = (int)src[inPos] & 255;
+            inPos = inPos + 1;
+            if (mask == 0) {
+            } else if (mask == 1) {
+                dst[outPos] = src[inPos];
+                inPos = inPos + 1;
+            } else if (mask == 3) {
+                dst[outPos] = src[inPos];
+                dst[outPos + 1] = src[inPos + 1];
+                inPos = inPos + 2;
+            } else if (mask == 7) {
+                dst[outPos] = src[inPos];
+                dst[outPos + 1] = src[inPos + 1];
+                dst[outPos + 2] = src[inPos + 2];
+                inPos = inPos + 3;
+            } else if (mask == 255) {
+                dst[outPos] = src[inPos];
+                dst[outPos + 1] = src[inPos + 1];
+                dst[outPos + 2] = src[inPos + 2];
+                dst[outPos + 3] = src[inPos + 3];
+                dst[outPos + 4] = src[inPos + 4];
+                dst[outPos + 5] = src[inPos + 5];
+                dst[outPos + 6] = src[inPos + 6];
+                dst[outPos + 7] = src[inPos + 7];
+                inPos = inPos + 8;
+            } else {
+                if ((mask & 1) != 0) { dst[outPos] = src[inPos]; inPos = inPos + 1; }
+                if ((mask & 2) != 0) { dst[outPos + 1] = src[inPos]; inPos = inPos + 1; }
+                if ((mask & 4) != 0) { dst[outPos + 2] = src[inPos]; inPos = inPos + 1; }
+                if ((mask & 8) != 0) { dst[outPos + 3] = src[inPos]; inPos = inPos + 1; }
+                if ((mask & 16) != 0) { dst[outPos + 4] = src[inPos]; inPos = inPos + 1; }
+                if ((mask & 32) != 0) { dst[outPos + 5] = src[inPos]; inPos = inPos + 1; }
+                if ((mask & 64) != 0) { dst[outPos + 6] = src[inPos]; inPos = inPos + 1; }
+                if ((mask & 128) != 0) { dst[outPos + 7] = src[inPos]; inPos = inPos + 1; }
+            }
+            outPos = outPos + 8;
+        }
         while (outPos < fullEnd) {
             if (inPos >= compLen) { return false; }
             int mask = (int)src[inPos] & 255;

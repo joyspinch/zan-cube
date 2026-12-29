@@ -13,8 +13,9 @@ namespace Zan.Cube;
 // - 顺序扫描、聚合与建索引按压缩块流式读取解压，兼顾超低磁盘体积（比 SQLite 小 40%+）与极低 I/O 读量。
 public partial class RecordTable {
     public static int VERSION_BLOCK_COMPACT = 3;
-    public static const int BLOCK_RAW_TARGET = 65536;
+    public static const int BLOCK_RAW_TARGET = 4096;
     public static const int BLOCK_RAW_FLAG = -2147483648; // 0x80000000
+    public static const int DIRTY_BLOCKS_FLUSH_LIMIT = 2048;
 
     internal bool enableBlockCompact;
     internal bool isBlockCompact;
@@ -23,15 +24,31 @@ public partial class RecordTable {
     internal long blockFooterOffset;
     internal List<long>? blockOffsets;
     internal List<int>? blockCompLens;
+    internal List<int>? blockSlotCaps;
+    internal Dictionary<int, ByteBuffer>? dirtyBlocks;
 
     internal void InitBlockCompactLocked() {
-        this.enableBlockCompact = false;
+        this.enableBlockCompact = true;
         this.isBlockCompact = false;
         this.blockFooterDirty = false;
         this.blockRows = 0;
         this.blockFooterOffset = 0L;
         this.blockOffsets = null;
         this.blockCompLens = null;
+        this.blockSlotCaps = null;
+        this.dirtyBlocks = null;
+    }
+
+    internal void FreeDirtyBlocksLocked() {
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        if (db != null) {
+            foreach (int k in db) {
+                ByteBuffer buf = db[k];
+                if (buf != null) { buf.Free(); }
+            }
+            db.Clear();
+            this.dirtyBlocks = null;
+        }
     }
 
     public void SetBlockCompression(bool enabled) {
@@ -76,6 +93,7 @@ public partial class RecordTable {
 
             List<long> offs = new List<long>();
             List<int> lens = new List<int>();
+            List<int> caps = new List<int>();
             if (bcnt > 0) {
                 ByteBuffer db = ByteBuffer.Alloc((int)dirBytes);
                 try {
@@ -85,12 +103,15 @@ public partial class RecordTable {
                     db.SetLength((int)dirBytes);
                     for (int i = 0; i < bcnt; i = i + 1) {
                         offs.Add(db.ReadU64());
-                        lens.Add((int)db.ReadU32());
+                        int lf = (int)db.ReadU32();
+                        lens.Add(lf);
+                        caps.Add(lf & 2147483647);
                     }
                 } finally {
                     db.Free();
                 }
             }
+            this.FreeDirtyBlocksLocked();
             this.DirectBufResetLocked();
             this.isCompactOnDisk = false;
             this.compactDirty = false;
@@ -100,6 +121,7 @@ public partial class RecordTable {
             this.blockFooterOffset = footerOff;
             this.blockOffsets = offs;
             this.blockCompLens = lens;
+            this.blockSlotCaps = caps;
             this.tableDirty = false;
 
             // 仅当存在删除墓碑时扫描各块首字节恢复 tombstones 映射
@@ -131,6 +153,20 @@ public partial class RecordTable {
     }
 
     internal bool ReadBlockDecompressedLocked(int blockIdx, nint dstPtr, int expectedRawBytes) {
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        if (db != null) {
+            ByteBuffer dirtyBuf = null;
+            if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null) {
+                int dlen = dirtyBuf.Length();
+                int cpy = expectedRawBytes < dlen ? expectedRawBytes : dlen;
+                if (cpy > 0) { NativeMemory.Copy(dstPtr, dirtyBuf.Raw(), cpy); }
+                if (cpy < expectedRawBytes) {
+                    Span<byte> tail = new Span<byte>(dstPtr + (nint)cpy, expectedRawBytes - cpy);
+                    for (int z = 0; z < expectedRawBytes - cpy; z = z + 1) { tail[z] = 0; }
+                }
+                return true;
+            }
+        }
         List<long>? offs = this.blockOffsets;
         List<int>? lens = this.blockCompLens;
         if (offs == null || lens == null || blockIdx < 0 || blockIdx >= offs.Count) { return false; }
@@ -158,6 +194,14 @@ public partial class RecordTable {
         if (br <= 0 || id <= 0 || id > this.totalRows) { return false; }
         int blockIdx = (id - 1) / br;
         int inBlock = ((id - 1) - blockIdx * br) * rbytes;
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        if (db != null) {
+            ByteBuffer dirtyBuf = null;
+            if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null && inBlock + rbytes <= dirtyBuf.Length()) {
+                NativeMemory.Copy((nint)dst, dirtyBuf.Raw() + (nint)inBlock, rbytes);
+                return true;
+            }
+        }
         BlockCache c = this.rowCache;
         if (c != null) {
             if (c.TryCopySlice((long)blockIdx, inBlock, (nint)dst, rbytes)) {
@@ -205,6 +249,19 @@ public partial class RecordTable {
         if (br <= 0 || id <= 0 || id > this.totalRows) { return false; }
         int blockIdx = (id - 1) / br;
         int inBlock = ((id - 1) - blockIdx * br) * rbytes;
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        if (db != null) {
+            ByteBuffer dirtyBuf = null;
+            if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null && inBlock + rbytes <= dirtyBuf.Length()) {
+                Span<byte> rowSp = new Span<byte>(dirtyBuf.Raw() + (nint)inBlock, rbytes);
+                if (rowSp[0] == 0) { return false; }
+                value = ((int)rowSp[colOffset] & 255)
+                      | (((int)rowSp[colOffset + 1] & 255) << 8)
+                      | (((int)rowSp[colOffset + 2] & 255) << 16)
+                      | (((int)rowSp[colOffset + 3] & 255) << 24);
+                return true;
+            }
+        }
         BlockCache c = this.rowCache;
         if (c != null) {
             if (c.TryReadRowInt32((long)blockIdx, inBlock, colOffset, rbytes, out value)) {
@@ -244,6 +301,23 @@ public partial class RecordTable {
         if (br <= 0 || id <= 0 || id > this.totalRows) { return false; }
         int blockIdx = (id - 1) / br;
         int inBlock = ((id - 1) - blockIdx * br) * rbytes;
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        if (db != null) {
+            ByteBuffer dirtyBuf = null;
+            if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null && inBlock + rbytes <= dirtyBuf.Length()) {
+                Span<byte> rowSp = new Span<byte>(dirtyBuf.Raw() + (nint)inBlock, rbytes);
+                if (rowSp[0] == 0) { return false; }
+                value = ((long)rowSp[colOffset] & 255L)
+                      | (((long)rowSp[colOffset + 1] & 255L) << 8)
+                      | (((long)rowSp[colOffset + 2] & 255L) << 16)
+                      | (((long)rowSp[colOffset + 3] & 255L) << 24)
+                      | (((long)rowSp[colOffset + 4] & 255L) << 32)
+                      | (((long)rowSp[colOffset + 5] & 255L) << 40)
+                      | (((long)rowSp[colOffset + 6] & 255L) << 48)
+                      | (((long)rowSp[colOffset + 7] & 255L) << 56);
+                return true;
+            }
+        }
         BlockCache c = this.rowCache;
         if (c != null) {
             if (c.TryReadRowInt64((long)blockIdx, inBlock, colOffset, rbytes, out value)) {
@@ -293,6 +367,7 @@ public partial class RecordTable {
         ByteBuffer writeStage = ByteBuffer.Alloc(262144);
         List<long> offs = new List<long>();
         List<int> lens = new List<int>();
+        List<int> caps = new List<int>();
         long curOff = this.dataOffset;
         long stageStartOff = curOff;
         int stageLen = 0;
@@ -317,6 +392,7 @@ public partial class RecordTable {
 
                     offs.Add(curOff);
                     lens.Add(lenAndFlag);
+                    caps.Add(payloadLen);
 
                     if (stageLen + payloadLen > 262144) {
                         if (stageLen > 0) {
@@ -357,6 +433,7 @@ public partial class RecordTable {
                 }
             }
 
+            this.FreeDirtyBlocksLocked();
             this.DirectBufResetLocked();
             this.isCompactOnDisk = false;
             this.compactDirty = false;
@@ -365,6 +442,7 @@ public partial class RecordTable {
             this.blockFooterOffset = curOff;
             this.blockOffsets = offs;
             this.blockCompLens = lens;
+            this.blockSlotCaps = caps;
             this.totalRows = n;
             this.activeRows = n;
             this.blockFooterDirty = true;
@@ -378,8 +456,78 @@ public partial class RecordTable {
         }
     }
 
+    // 批量压缩刷盘所有脏块：压缩后若 <= 原槽容量则原地覆写（零文件膨胀），超出再追加尾部
+    internal void FlushDirtyBlocksLocked() {
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        if (db == null || db.Count == 0) { return; }
+        List<long>? offs = this.blockOffsets;
+        List<int>? lens = this.blockCompLens;
+        List<int>? caps = this.blockSlotCaps;
+        if (offs == null || lens == null) {
+            this.FreeDirtyBlocksLocked();
+            return;
+        }
+        if (caps == null) {
+            caps = new List<int>();
+            for (int i = 0; i < lens.Count; i = i + 1) { caps.Add(lens[i] & 2147483647); }
+            this.blockSlotCaps = caps;
+        }
+        foreach (int blockIdx in db) {
+            ByteBuffer rawBuf = db[blockIdx];
+            if (rawBuf == null) { continue; }
+            int rawLen = rawBuf.Length();
+            try {
+                ByteBuffer enc = RecordTable.ZBitEncode(rawBuf.Raw(), rawLen);
+                try {
+                    int compLen = enc.Length();
+                    bool useRaw = compLen >= rawLen;
+                    int payloadLen = useRaw ? rawLen : compLen;
+                    nint payloadPtr = useRaw ? rawBuf.Raw() : enc.Raw();
+                    int lenAndFlag = useRaw ? (rawLen | RecordTable.BLOCK_RAW_FLAG) : compLen;
+
+                    while (offs.Count <= blockIdx) {
+                        offs.Add(0L);
+                        lens.Add(0);
+                        caps.Add(0);
+                    }
+                    long curOff = offs[blockIdx];
+                    int curCap = caps[blockIdx];
+                    if (curOff >= this.dataOffset && curCap >= payloadLen) {
+                        Mutex.Lock(this.ioMtx);
+                        try {
+                            this.RequireIo(this.file.WriteAt(curOff, payloadPtr, payloadLen) == payloadLen, "overwrite v3 block in-place", this.file);
+                        } finally {
+                            Mutex.Unlock(this.ioMtx);
+                        }
+                        lens[blockIdx] = lenAndFlag;
+                    } else {
+                        long writeOff = this.blockFooterOffset;
+                        Mutex.Lock(this.ioMtx);
+                        try {
+                            this.RequireIo(this.file.WriteAt(writeOff, payloadPtr, payloadLen) == payloadLen, "append v3 updated block", this.file);
+                        } finally {
+                            Mutex.Unlock(this.ioMtx);
+                        }
+                        offs[blockIdx] = writeOff;
+                        lens[blockIdx] = lenAndFlag;
+                        caps[blockIdx] = payloadLen;
+                        this.blockFooterOffset = writeOff + (long)payloadLen;
+                    }
+                } finally {
+                    enc.Free();
+                }
+            } finally {
+                rawBuf.Free();
+            }
+        }
+        db.Clear();
+        this.blockFooterDirty = true;
+        this.tableDirty = true;
+    }
+
     internal void FlushBlockCompactFooterLocked(bool syncNow) {
         if (!this.isBlockCompact || this.schema == null || this.file == null || !this.file.IsOpen()) { return; }
+        this.FlushDirtyBlocksLocked();
         List<long>? offs = this.blockOffsets;
         List<int>? lens = this.blockCompLens;
         int bcnt = offs != null ? offs.Count : 0;
@@ -422,7 +570,7 @@ public partial class RecordTable {
         this.blockFooterDirty = false;
     }
 
-    // ZTAB v3 单行改写/追加：仅解压并重写受影响的单个 64 KiB 块
+    // ZTAB v3 单行改写/追加：写入内存脏块写回层（零逐行重压/零 CoW 膨胀），checkpoint/关闭/超阈值时批量原地回写
     internal void WriteBlockCompactSingleRowLocked(int id, byte[] rowData, int count) {
         if (!this.isBlockCompact || this.schema == null || id <= 0) { return; }
         int rbytes = this.schema.rowBytes;
@@ -433,65 +581,85 @@ public partial class RecordTable {
         List<int>? lens = this.blockCompLens;
         if (offs == null || lens == null) { return; }
 
+        List<int>? caps = this.blockSlotCaps;
+        while (offs.Count <= blockIdx) {
+            offs.Add(0L);
+            lens.Add(0);
+            if (caps != null) { caps.Add(0); }
+        }
         int curRowsInB = 0;
-        if (blockIdx < offs.Count) {
+        if (blockIdx < offs.Count && offs[blockIdx] >= this.dataOffset) {
             curRowsInB = this.BlockRowCount(blockIdx);
         }
         int newRowsInB = curRowsInB;
         if (rowInBlock + 1 > newRowsInB) { newRowsInB = rowInBlock + 1; }
         int rawLen = newRowsInB * rbytes;
-        ByteBuffer rawBuf = ByteBuffer.Alloc(rawLen);
-        try {
-            if (blockIdx < offs.Count && curRowsInB > 0) {
-                int oldRawLen = curRowsInB * rbytes;
-                this.ReadBlockDecompressedLocked(blockIdx, rawBuf.Raw(), oldRawLen);
-                if (rawLen > oldRawLen) {
-                    Span<byte> tailSp = new Span<byte>(rawBuf.Raw() + (nint)oldRawLen, rawLen - oldRawLen);
-                    for (int z = 0; z < rawLen - oldRawLen; z = z + 1) { tailSp[z] = 0; }
-                }
-            } else {
-                Span<byte> zeroSp = new Span<byte>(rawBuf.Raw(), rawLen);
-                for (int z = 0; z < rawLen; z = z + 1) { zeroSp[z] = 0; }
-            }
-            int cpy = count < rbytes ? count : rbytes;
-            NativeMemory.Copy(rawBuf.Raw() + (nint)(rowInBlock * rbytes), (nint)rowData, cpy);
+        int cpy = count < rbytes ? count : rbytes;
 
-            ByteBuffer enc = RecordTable.ZBitEncode(rawBuf.Raw(), rawLen);
-            try {
-                int compLen = enc.Length();
-                bool useRaw = compLen >= rawLen;
-                int payloadLen = useRaw ? rawLen : compLen;
-                nint payloadPtr = useRaw ? rawBuf.Raw() : enc.Raw();
-                int lenAndFlag = useRaw ? (rawLen | RecordTable.BLOCK_RAW_FLAG) : compLen;
-
-                long writeOff = this.blockFooterOffset;
-                Mutex.Lock(this.ioMtx);
-                try {
-                    this.RequireIo(this.file.WriteAt(writeOff, payloadPtr, payloadLen) == payloadLen, "write v3 updated block", this.file);
-                } finally {
-                    Mutex.Unlock(this.ioMtx);
-                }
-                while (offs.Count <= blockIdx) {
-                    offs.Add(0L);
-                    lens.Add(0);
-                }
-                offs[blockIdx] = writeOff;
-                lens[blockIdx] = lenAndFlag;
-                this.blockFooterOffset = writeOff + (long)payloadLen;
-                this.blockFooterDirty = true;
-                this.tableDirty = true;
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        if (db == null) {
+            db = new Dictionary<int, ByteBuffer>();
+            this.dirtyBlocks = db;
+        }
+        ByteBuffer existing = null;
+        if (db.TryGetValue(blockIdx, out existing) && existing != null) {
+            if (existing.Length() < rawLen) {
+                ByteBuffer grown = ByteBuffer.Alloc(rawLen);
+                int oldLen = existing.Length();
+                if (oldLen > 0) { NativeMemory.Copy(grown.Raw(), existing.Raw(), oldLen); }
+                Span<byte> tailSp = new Span<byte>(grown.Raw() + (nint)oldLen, rawLen - oldLen);
+                for (int z = 0; z < rawLen - oldLen; z = z + 1) { tailSp[z] = 0; }
+                grown.SetLength(rawLen);
+                existing.Free();
+                db[blockIdx] = grown;
+                existing = grown;
                 if (this.rowCache != null) { this.rowCache.Invalidate((long)blockIdx); }
-            } finally {
-                enc.Free();
             }
-        } finally {
-            rawBuf.Free();
+            NativeMemory.Copy(existing.Raw() + (nint)(rowInBlock * rbytes), (nint)rowData, cpy);
+            if (this.rowCache != null) {
+                if (!this.rowCache.TryOverwriteSlice((long)blockIdx, rowInBlock * rbytes, (nint)rowData, cpy)) {
+                    this.rowCache.Invalidate((long)blockIdx);
+                }
+            }
+            this.blockFooterDirty = true;
+            this.tableDirty = true;
+            return;
+        }
+
+        ByteBuffer rawBuf = ByteBuffer.Alloc(rawLen);
+        if (curRowsInB > 0) {
+            int oldRawLen = curRowsInB * rbytes;
+            bool loadedFromCache = this.rowCache != null && this.rowCache.TryCopySlice((long)blockIdx, 0, rawBuf.Raw(), oldRawLen);
+            if (!loadedFromCache) {
+                this.ReadBlockDecompressedLocked(blockIdx, rawBuf.Raw(), oldRawLen);
+            }
+            if (rawLen > oldRawLen) {
+                Span<byte> tailSp = new Span<byte>(rawBuf.Raw() + (nint)oldRawLen, rawLen - oldRawLen);
+                for (int z = 0; z < rawLen - oldRawLen; z = z + 1) { tailSp[z] = 0; }
+            }
+        } else {
+            Span<byte> zeroSp = new Span<byte>(rawBuf.Raw(), rawLen);
+            for (int z = 0; z < rawLen; z = z + 1) { zeroSp[z] = 0; }
+        }
+        NativeMemory.Copy(rawBuf.Raw() + (nint)(rowInBlock * rbytes), (nint)rowData, cpy);
+        rawBuf.SetLength(rawLen);
+        db[blockIdx] = rawBuf;
+        if (this.rowCache != null) {
+            if (!this.rowCache.TryOverwriteSlice((long)blockIdx, rowInBlock * rbytes, (nint)rowData, cpy)) {
+                this.rowCache.Invalidate((long)blockIdx);
+            }
+        }
+        this.blockFooterDirty = true;
+        this.tableDirty = true;
+        if (db.Count >= RecordTable.DIRTY_BLOCKS_FLUSH_LIMIT) {
+            this.FlushDirtyBlocksLocked();
         }
     }
 
-    // ZTAB v3 批量追加行（续写末尾未满块 + 流式追加新 64 KiB 块）
+    // ZTAB v3 批量追加行（续写末尾未满块 + 流式追加新压缩块）
     internal void WriteBlockCompactAppendRowsLocked(int firstId, List<RecordRow> rows) {
         if (!this.isBlockCompact || this.schema == null || rows.Count == 0) { return; }
+        this.FlushDirtyBlocksLocked();
         int rbytes = this.schema.rowBytes;
         int br = this.blockRows;
         List<long>? offs = this.blockOffsets;
@@ -532,6 +700,10 @@ public partial class RecordTable {
                     }
                     offs[firstBlock] = writeOff;
                     lens[firstBlock] = lenAndFlag;
+                    List<int>? caps1 = this.blockSlotCaps;
+                    if (caps1 != null && firstBlock < caps1.Count) {
+                        caps1[firstBlock] = payloadLen;
+                    }
                     this.blockFooterOffset = writeOff + (long)payloadLen;
                     if (this.rowCache != null) { this.rowCache.Invalidate((long)firstBlock); }
                 } finally {
@@ -569,6 +741,8 @@ public partial class RecordTable {
 
                         offs.Add(curOff);
                         lens.Add(lenAndFlag);
+                        List<int>? caps2 = this.blockSlotCaps;
+                        if (caps2 != null) { caps2.Add(payloadLen); }
 
                         if (stageLen + payloadLen > 262144) {
                             if (stageLen > 0) {
@@ -618,7 +792,7 @@ public partial class RecordTable {
         this.tableDirty = true;
     }
 
-    // ZTAB v3 流式块级零分配 SUM(Int64) 聚合（256 KiB 连续压缩块聚合预读 + 单一复用解压缓冲）
+    // ZTAB v3 流式块级零分配 SUM(Int64) 聚合（256 KiB 连续压缩块聚合预读 + 内存脏块直读）
     internal bool TrySumInt64BlockCompactLocked(int colOffset, out long sum) {
         sum = 0L;
         List<long>? offs = this.blockOffsets;
@@ -628,6 +802,8 @@ public partial class RecordTable {
         int br = this.blockRows;
         int bcnt = offs.Count;
         if (bcnt == 0 || this.totalRows == 0) { return true; }
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        bool hasDirty = db != null && db.Count > 0;
         int maxRaw = br * rbytes;
         ByteBuffer scratch = ByteBuffer.Alloc(maxRaw);
         ByteBuffer readBuf = ByteBuffer.Alloc(262144);
@@ -635,10 +811,40 @@ public partial class RecordTable {
             long acc = 0L;
             int b = 0;
             while (b < bcnt) {
+                if (hasDirty) {
+                    ByteBuffer dirtyBuf = null;
+                    if (db!.TryGetValue(b, out dirtyBuf) && dirtyBuf != null) {
+                        int rowsInB = this.BlockRowCount(b);
+                        int rawLen = rowsInB * rbytes;
+                        if (rawLen > dirtyBuf.Length()) { rawLen = dirtyBuf.Length(); }
+                        if (rawLen > 0) {
+                            Span<byte> sp = new Span<byte>(dirtyBuf.Raw(), rawLen);
+                            int baseOff = 0;
+                            while (baseOff < rawLen) {
+                                if (sp[baseOff] != 0) {
+                                    int o = baseOff + colOffset;
+                                    long v = ((long)sp[o] & 255L)
+                                           | (((long)sp[o + 1] & 255L) << 8)
+                                           | (((long)sp[o + 2] & 255L) << 16)
+                                           | (((long)sp[o + 3] & 255L) << 24)
+                                           | (((long)sp[o + 4] & 255L) << 32)
+                                           | (((long)sp[o + 5] & 255L) << 40)
+                                           | (((long)sp[o + 6] & 255L) << 48)
+                                           | (((long)sp[o + 7] & 255L) << 56);
+                                    acc = acc + v;
+                                }
+                                baseOff = baseOff + rbytes;
+                            }
+                        }
+                        b = b + 1;
+                        continue;
+                    }
+                }
                 long batchStartOff = offs[b];
                 int batchEnd = b;
                 long batchBytesL = 0L;
                 while (batchEnd < bcnt) {
+                    if (hasDirty && db!.ContainsKey(batchEnd)) { break; }
                     int lf = lens[batchEnd];
                     int dlen = lf & 2147483647;
                     if (offs[batchEnd] != batchStartOff + batchBytesL) { break; }
@@ -720,7 +926,7 @@ public partial class RecordTable {
         }
     }
 
-    // ZTAB v3 流式块级零分配多聚合（SUM / MIN / MAX / COUNT，256 KiB 连续块预读）
+    // ZTAB v3 流式块级零分配多聚合（SUM / MIN / MAX / COUNT，256 KiB 连续块预读 + 内存脏块直读）
     internal bool TryAggInt64BlockCompactLocked(int colOffset, out long sum, out long minVal, out long maxVal, out long count) {
         sum = 0L;
         minVal = 0L;
@@ -733,6 +939,8 @@ public partial class RecordTable {
         int br = this.blockRows;
         int bcnt = offs.Count;
         if (bcnt == 0 || this.totalRows == 0) { return true; }
+        Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
+        bool hasDirty = db != null && db.Count > 0;
         int maxRaw = br * rbytes;
         ByteBuffer scratch = ByteBuffer.Alloc(maxRaw);
         ByteBuffer readBuf = ByteBuffer.Alloc(262144);
@@ -743,10 +951,43 @@ public partial class RecordTable {
             long cnt = 0L;
             int b = 0;
             while (b < bcnt) {
+                if (hasDirty) {
+                    ByteBuffer dirtyBuf = null;
+                    if (db!.TryGetValue(b, out dirtyBuf) && dirtyBuf != null) {
+                        int rowsInB = this.BlockRowCount(b);
+                        int rawLen = rowsInB * rbytes;
+                        if (rawLen > dirtyBuf.Length()) { rawLen = dirtyBuf.Length(); }
+                        if (rawLen > 0) {
+                            Span<byte> sp = new Span<byte>(dirtyBuf.Raw(), rawLen);
+                            int baseOff = 0;
+                            while (baseOff < rawLen) {
+                                if (sp[baseOff] != 0) {
+                                    int o = baseOff + colOffset;
+                                    long v = ((long)sp[o] & 255L)
+                                           | (((long)sp[o + 1] & 255L) << 8)
+                                           | (((long)sp[o + 2] & 255L) << 16)
+                                           | (((long)sp[o + 3] & 255L) << 24)
+                                           | (((long)sp[o + 4] & 255L) << 32)
+                                           | (((long)sp[o + 5] & 255L) << 40)
+                                           | (((long)sp[o + 6] & 255L) << 48)
+                                           | (((long)sp[o + 7] & 255L) << 56);
+                                    acc = acc + v;
+                                    if (cnt == 0L) { mn = v; mx = v; }
+                                    else { if (v < mn) { mn = v; } if (v > mx) { mx = v; } }
+                                    cnt = cnt + 1L;
+                                }
+                                baseOff = baseOff + rbytes;
+                            }
+                        }
+                        b = b + 1;
+                        continue;
+                    }
+                }
                 long batchStartOff = offs[b];
                 int batchEnd = b;
                 long batchBytesL = 0L;
                 while (batchEnd < bcnt) {
+                    if (hasDirty && db!.ContainsKey(batchEnd)) { break; }
                     int lf = lens[batchEnd];
                     int dlen = lf & 2147483647;
                     if (offs[batchEnd] != batchStartOff + batchBytesL) { break; }
