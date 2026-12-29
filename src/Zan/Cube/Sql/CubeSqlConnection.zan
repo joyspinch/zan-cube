@@ -438,6 +438,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.lastError = "no such table: " + name;
             throw new DbException("no such table: " + name, 1, DbProvider.SQLite);
         }
+        if (this.durMode != RecordTable.DUR_SYNC) {
+            rt.SetDurability(this.durMode, 1024);
+        }
         this.tableCache[name] = rt;
         return rt;
     }

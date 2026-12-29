@@ -1153,7 +1153,7 @@ public partial class RecordTable {
         this.RequireIo(this.blobFile.WriteAt((long)oldOff, (nint)bytes, bytes.Length) == bytes.Length, "overwrite blob in-place", this.blobFile);
         RecordTable.StoreBlobRef(row.data, colOff, oldOff, bytes.Length);
         this.blobDirty = true;
-        this.InvalidateBlobPagesLocked((long)oldOff, bytes.Length);
+        this.WriteThroughBlobPagesLocked((long)oldOff, (nint)bytes, bytes.Length);
         return true;
     }
 
@@ -1367,16 +1367,29 @@ public partial class RecordTable {
         }
     }
 
-    // 高频 OLTP 稳态保护：.zwal 超过 4 MiB 自动截断检查点，防止长期运行 WAL 无限膨胀
+    // 高频 OLTP 稳态保护：.zwal 超过 4 MiB 自动截断检查点（与 SQLite WAL 1000页检查点语义一致）
     private void MaybeAutoCheckpointWalLocked() {
         if (this.inTx || this.beforePersistenceIo != null || this.isCompactOnDisk || this.isBlockCompact) { return; }
         if (this.walValidSize < 4194304L) { return; }
+        bool syncCp = this.durability != RecordTable.DUR_NONE;
         this.WriteHeaderLocked();
+        if (syncCp) {
+            Mutex.Lock(this.ioMtx);
+            try { this.RequireIo(this.file.Sync(), "sync table checkpoint", this.file); }
+            finally { Mutex.Unlock(this.ioMtx); }
+        }
         if (this.blobDirty) {
             this.WriteBlobHeaderLocked();
+            if (syncCp && this.blobFile != null && this.blobFile.IsOpen()) {
+                Mutex.Lock(this.ioMtx);
+                try { this.RequireIo(this.blobFile.Sync(), "sync blob checkpoint", this.blobFile); }
+                finally { Mutex.Unlock(this.ioMtx); }
+            }
             this.blobDirty = false;
         }
-        this.ResetWalLocked(this.durability == RecordTable.DUR_SYNC);
+        this.ResetWalLocked(syncCp);
+        this.walCommitsSinceSync = 0;
+        this.walBytesSinceSync = 0L;
     }
 
     private void AppendRowWalLocked(int op, int id, byte[] rowData) {
@@ -1419,7 +1432,7 @@ public partial class RecordTable {
             this.RequireIo(this.file.WriteAt(off, (nint)data, count) == count, operation, this.file);
         } finally { Mutex.Unlock(this.ioMtx); }
         this.DirectBufWriteRowLocked(id, data, count);
-        this.InvalidateRowPagesLocked(off, count);
+        this.WriteThroughRowPagesLocked(off, (nint)data, count);
         this.tableDirty = true;
     }
 
@@ -1723,6 +1736,11 @@ public partial class RecordTable {
 
     // 按主键就地更新：修改物理文件对应槽位
     public bool Update(int id, RecordRow row) {
+        return this.UpdateFast(id, row, true);
+    }
+
+    // 内部快速更新：当已知本次修改未涉及任何二级/唯一索引列时，免除冗余 oldRow 重读与索引比对
+    internal bool UpdateFast(int id, RecordRow row, bool indexesAffected) {
         this.EnterTableWrite();
         try {
             this.RequireWritable();
@@ -1732,14 +1750,17 @@ public partial class RecordTable {
             if (id <= 0 || id > this.totalRows || this.tombstones.ContainsKey(id)) {
                 return false;
             }
-            RecordRow oldRow = this.GetLocked(id);
+            bool needIdx = indexesAffected && (this.indexes.Count > 0 || (this.pagedIndexes != null && this.pagedIndexes.Count > 0));
+            RecordRow oldRow = needIdx ? this.GetLocked(id) : null;
             row.id = id;
             row.isActive = true;
             row.table = this;
             row.data[0] = 1;
 
             // 唯一索引写前校验（排除本行 id）
-            this.ValidateUniqueForRowLocked(row, id);
+            if (indexesAffected || this.uniqueIndexes.Count > 0) {
+                this.ValidateUniqueForRowLocked(row, id);
+            }
 
             this.FlushRowBlobsLocked(row);
 
@@ -1753,11 +1774,13 @@ public partial class RecordTable {
 
             this.WriteRowLocked(id, row.data, rbytes, "write row");
             this.MaybeAutoCheckpointWalLocked();
-            if (this.indexes.Count == 0) {
-                this.PagedUpdateRowLocked(oldRow, row);
-            } else {
-                if (oldRow != null) { this.UnindexRowLocked(oldRow); }
-                this.IndexRowLocked(row);
+            if (needIdx) {
+                if (this.indexes.Count == 0) {
+                    this.PagedUpdateRowLocked(oldRow, row);
+                } else {
+                    if (oldRow != null) { this.UnindexRowLocked(oldRow); }
+                    this.IndexRowLocked(row);
+                }
             }
             return true;
         } finally {

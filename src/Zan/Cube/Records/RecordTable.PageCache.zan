@@ -308,11 +308,39 @@ public partial class RecordTable {
         }
     }
 
+    internal void WriteThroughRowPagesLocked(long off, nint src, int count) {
+        BlockCache c = this.rowCache;
+        if (c == null || count <= 0) { return; }
+        long firstPage = off >> 12;
+        long lastPage = (off + (long)count - 1L) >> 12;
+        if (firstPage == lastPage) {
+            c.TryOverwriteSlice(firstPage, (int)(off & 4095L), src, count);
+            return;
+        }
+        for (long p = firstPage; p <= lastPage; p = p + 1L) {
+            c.Invalidate(p);
+        }
+    }
+
     internal void InvalidateBlobPagesLocked(long off, int count) {
         BlockCache c = this.blobCache;
         if (c == null || count <= 0) { return; }
         long firstPage = off >> 12;
         long lastPage = (off + (long)count - 1L) >> 12;
+        for (long p = firstPage; p <= lastPage; p = p + 1L) {
+            c.Invalidate(p);
+        }
+    }
+
+    internal void WriteThroughBlobPagesLocked(long off, nint src, int count) {
+        BlockCache c = this.blobCache;
+        if (c == null || count <= 0) { return; }
+        long firstPage = off >> 12;
+        long lastPage = (off + (long)count - 1L) >> 12;
+        if (firstPage == lastPage) {
+            c.TryOverwriteSlice(firstPage, (int)(off & 4095L), src, count);
+            return;
+        }
         for (long p = firstPage; p <= lastPage; p = p + 1L) {
             c.Invalidate(p);
         }

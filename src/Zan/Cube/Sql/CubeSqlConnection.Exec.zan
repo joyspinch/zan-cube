@@ -121,7 +121,40 @@ public partial class CubeSqlConnection {
         } else {
             c.kind = 2;
             cells.Add(c);
-            texts.Add(row.GetStr(col.name));
+            texts.Add(row.GetStrFast(col));
+        }
+    }
+
+    private static void AppendCellFromColumn(RecordRow row, RecordColumn col, List<DbCell> cells, List<string> texts) {
+        int dt = col.dataType;
+        DbCell c = new DbCell();
+        if (dt == RecordDataType.Int32) {
+            c.kind = 1;
+            c.ival = (long)row.GetInt32Fast(col);
+            cells.Add(c);
+            texts.Add("");
+        } else if (dt == RecordDataType.Int64) {
+            c.kind = 1;
+            c.ival = row.GetInt64Fast(col);
+            cells.Add(c);
+            texts.Add("");
+        } else if (dt == RecordDataType.Bool) {
+            c.kind = 1;
+            c.ival = row.GetBool(col.name) ? 1L : 0L;
+            cells.Add(c);
+            texts.Add("");
+        } else if (dt == RecordDataType.Float32) {
+            c.kind = 2;
+            cells.Add(c);
+            texts.Add(Convert.ToString((double)row.GetFloat32(col.name)));
+        } else if (dt == RecordDataType.Float64) {
+            c.kind = 2;
+            cells.Add(c);
+            texts.Add(Convert.ToString(row.GetFloat64(col.name)));
+        } else {
+            c.kind = 2;
+            cells.Add(c);
+            texts.Add(row.GetStrFast(col));
         }
     }
 
@@ -330,7 +363,7 @@ public partial class CubeSqlConnection {
             }
             ZanDatabase d = this.db!;
             for (int i = 0; i < d.recordTables.Count; i = i + 1) {
-                d.recordTables[i].table.SetDurability(this.durMode, 8);
+                d.recordTables[i].table.SetDurability(this.durMode, 1024);
             }
         } else if (pn == "wal_checkpoint") {
             ZanDatabase d = this.db!;
@@ -390,7 +423,7 @@ public partial class CubeSqlConnection {
             schema.AddInt64("id");
         }
         RecordTable rt = this.db!.GetRecordTableInternal(plan.tableName, schema, this.durMode != RecordTable.DUR_SYNC);
-        rt.SetDurability(this.durMode, 8);
+        rt.SetDurability(this.durMode, 1024);
         this.tableCache[plan.tableName] = rt;
         if (hasVirtualId) {
             this.db!.kv.Put("__sql_has_id:" + plan.tableName, "1");
@@ -756,8 +789,21 @@ public partial class CubeSqlConnection {
             RecordRow? row = tx != null ? tx.Get(plan.tableName, id) : rt.Get(id);
             if (row == null) { this.lastChanges = 0; return 0; }
             CubeSqlConnection.ApplySetItems(row, schema, setItems, prms);
-            if (tx != null) { tx.Update(plan.tableName, id, row); }
-            else { rt.Update(id, row); }
+            if (tx != null) {
+                tx.Update(plan.tableName, id, row);
+            } else {
+                bool idxAffected = rt.uniqueIndexes.Count > 0 || rt.compositeIndexes.Count > 0;
+                if (!idxAffected) {
+                    for (int i = 0; i < setItems.Count; i = i + 1) {
+                        string cn = setItems[i].colName;
+                        if (rt.HasIndex(cn) || rt.GetPagedIndex(cn) != null) {
+                            idxAffected = true;
+                            break;
+                        }
+                    }
+                }
+                rt.UpdateFast(id, row, idxAffected);
+            }
             this.lastChanges = 1;
             return 1;
         }
@@ -1536,7 +1582,7 @@ public partial class CubeSqlConnection {
                     cells.Add(idc); texts.Add("");
                 }
                 for (int c = 0; c < schema.columns.Count; c = c + 1) {
-                    CubeSqlConnection.AppendCellFromRow(row, rowId, schema.columns[c].name, schema, cells, texts);
+                    CubeSqlConnection.AppendCellFromColumn(row, schema.columns[c], cells, texts);
                 }
             } else if (it.kind == CubeSqlSelectItem.SEL_CONST_INT) {
                 DbCell c = new DbCell(); c.kind = 1; c.ival = it.constInt;

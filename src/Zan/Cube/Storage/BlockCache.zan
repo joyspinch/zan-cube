@@ -156,6 +156,26 @@ internal class BlockCacheShard {
         }
     }
 
+    public bool TryOverwriteSlice(long key, int offset, nint src, int len) {
+        lock (this.gate) {
+            if (this.closed) { return false; }
+            CachePin pin = null;
+            if (this.map.TryGetValue(key, out pin)) {
+                if (offset >= 0 && offset + len <= pin.size && pin.buf != null) {
+                    NativeMemory.Copy(pin.buf.Raw() + (nint)offset, src, len);
+                    return true;
+                }
+                this.map.Remove(key);
+                this.bytes = this.bytes - (long)pin.size;
+                if (pin.pins == 0 && pin.buf != null) {
+                    pin.buf.Free();
+                    pin.buf = null;
+                }
+            }
+            return false;
+        }
+    }
+
     public void Invalidate(long key) {
         lock (this.gate) {
             if (this.closed) { return; }
@@ -270,6 +290,11 @@ public class BlockCache {
 
     public bool TryReadRowInt64(long key, int rowOff, int colOff, int rowBytes, out long val) {
         return this.shards[BlockCache.ShardIndex(key)].TryReadRowInt64(key, rowOff, colOff, rowBytes, out val);
+    }
+
+    // 原地写穿已缓存页（避免高频更新驱逐整页导致下次读穿透磁盘）。
+    public bool TryOverwriteSlice(long key, int offset, nint src, int len) {
+        return this.shards[BlockCache.ShardIndex(key)].TryOverwriteSlice(key, offset, src, len);
     }
 
     // 使单块失效（供原地写穿/失效使用）。

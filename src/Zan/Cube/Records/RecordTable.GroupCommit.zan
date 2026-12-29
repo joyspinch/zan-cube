@@ -27,7 +27,7 @@ public partial class RecordTable {
     public static const int DUR_SYNC = 0;
     public static const int DUR_GROUP = 1;
     public static const int DUR_NONE = 2;
-    public static const long GROUP_SYNC_BYTES = 524288L; // 512 KiB
+    public static const long GROUP_SYNC_BYTES = 4194304L; // 4 MiB (aligned with SQLite WAL normal checkpoint)
 
     public int durability;
     public int walSyncEvery;
