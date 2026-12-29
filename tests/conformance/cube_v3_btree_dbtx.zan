@@ -356,11 +356,93 @@ public class Program {
         Console.WriteLine("PASS_DB_CROSS_TABLE_CRASH_RECOVERY");
     }
 
+    static void TestBackupAndDropWithPagedIndex() {
+        string dir = "_scratch/cube_v3_backup";
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        string srcPath = dir + "/src";
+        string bakPath = dir + "/bak";
+        string encBakPath = dir + "/bak_enc";
+
+        try {
+            // 空 PagedBTree 边界：Find/Range/Delete 安全无崩溃
+            string emptyBtPath = dir + "/empty.zbpt";
+            PagedBTree emptyBt = PagedBTree.Open(emptyBtPath, null, 99L, 65536L, false, null);
+            try {
+                Assert(emptyBt.Count() == 0L, "empty btree count == 0");
+                Assert(emptyBt.Find(42L).Count == 0, "empty btree Find == 0");
+                Assert(emptyBt.Range(-10L, 10L).Count == 0, "empty btree Range == 0");
+                Assert(!emptyBt.Delete(42L, 1), "empty btree Delete == false");
+            } finally {
+                emptyBt.Close();
+            }
+
+            ZanDatabase db = ZanDatabase.Open(srcPath);
+            try {
+                RecordSchema s = new RecordSchema();
+                s.AddInt64("bal");
+                RecordTable t = db.GetRecordTable("wallets", s);
+                t.EnsurePagedIndex("bal", 65536L);
+                for (int i = 1; i <= 50; i = i + 1) {
+                    RecordRow r = t.NewRow();
+                    r.SetInt64("bal", (long)i * 100L);
+                    t.Add(r);
+                }
+
+                // 显式 Rollback 不污染表与页式索引
+                CubeDbTx rbTx = db.BeginDbTransaction();
+                RecordRow w1 = RequireRow(rbTx.Get("wallets", 1), "w1");
+                w1.SetInt64("bal", 999999L);
+                rbTx.Update("wallets", 1, w1);
+                rbTx.Rollback();
+                Assert(t.Get(1).GetInt64("bal") == 100L, "rollback preserved wallet 1");
+                Assert(t.FindIdsByPagedIndex("bal", 999999L).Count == 0, "rollback did not leak paged index");
+
+                db.Backup(bakPath);
+                db.Backup(encBakPath, "cube-secret-2026");
+                Assert(File.Exists(bakPath + ".wallets.bal.zbpt"), "plaintext backup copied .zbpt");
+                Assert(File.Exists(encBakPath + ".wallets.bal.zbpt"), "encrypted backup copied .zbpt");
+
+                // DropRecordTable 必须连带清理 .zbpt 文件
+                Assert(db.DropRecordTable("wallets"), "drop record table");
+                Assert(!File.Exists(srcPath + ".wallets.bal.zbpt"), "drop removed .zbpt");
+            } finally {
+                db.Close();
+            }
+
+            // 重开明文备份，校验页式 B+Tree 索引完整可用
+            ZanDatabase bak = ZanDatabase.Open(bakPath);
+            try {
+                RecordTable bt = bak.GetRecordTable("wallets");
+                Assert(bt.GetPagedIndex("bal") != null, "backup reopened with paged index");
+                List<int> hit = bt.FindIdsByPagedIndex("bal", 2500L);
+                Assert(hit.Count == 1 && hit[0] == 25, "backup paged index lookup intact");
+            } finally {
+                bak.Close();
+            }
+
+            // 重开加密备份，校验加密 .zbpt 页式索引完整可用
+            ZanDatabase ebak = ZanDatabase.Open(encBakPath, "cube-secret-2026");
+            try {
+                RecordTable ebt = ebak.GetRecordTable("wallets");
+                Assert(ebt.GetPagedIndex("bal") != null, "encrypted backup reopened with paged index");
+                List<int> ehit = ebt.FindIdsByPagedIndex("bal", 4000L);
+                Assert(ehit.Count == 1 && ehit[0] == 40, "encrypted backup paged index lookup intact");
+            } finally {
+                ebak.Close();
+            }
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+        Console.WriteLine("PASS_BACKUP_DROP_PAGED_INDEX");
+    }
+
     public static void Main() {
         TestPagedBTreeStandalone();
         TestRecordTablePagedIndex();
         TestDbCrossTableAcidAndMvcc();
         TestDbCrossTableCrashRecovery();
+        TestBackupAndDropWithPagedIndex();
         Console.WriteLine("ALL_CUBE_V3_TESTS_PASSED");
     }
 }

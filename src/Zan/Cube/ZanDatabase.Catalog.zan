@@ -72,6 +72,7 @@ public partial class ZanDatabase {
                     item.PutDouble("tombstoneRatio", tombRatio);
                     item.PutInt("rowBytes", rt.schema != null ? rt.schema.rowBytes : 0);
                     item.PutInt("indexCount", rt.indexes != null ? rt.indexes.Count : 0);
+                    item.PutInt("pagedIndexCount", rt.pagedIndexes != null ? rt.pagedIndexes.Count : 0);
                 } else {
                     item.PutBool("loaded", false);
                 }
@@ -174,6 +175,14 @@ public partial class ZanDatabase {
                 string p = prefix + exts[i];
                 if (File.Exists(p)) {
                     File.Delete(p);
+                    existed = true;
+                }
+            }
+            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(this.kv.basePath, name);
+            for (int z = 0; z < zbptCols.Count; z = z + 1) {
+                string zp = prefix + "." + zbptCols[z] + ".zbpt";
+                if (File.Exists(zp)) {
+                    File.Delete(zp);
                     existed = true;
                 }
             }
@@ -349,7 +358,39 @@ public partial class ZanDatabase {
             if (File.Exists(prefix + ".zblob")) { persistence.SyncFile(prefix + ".zblob"); }
             if (File.Exists(prefix + ".zidx")) { persistence.SyncFile(prefix + ".zidx"); }
             if (File.Exists(prefix + ".zwal")) { persistence.SyncFile(prefix + ".zwal"); }
+            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(target, recNames[i]);
+            for (int z = 0; z < zbptCols.Count; z = z + 1) {
+                string zp = prefix + "." + zbptCols[z] + ".zbpt";
+                if (File.Exists(zp)) { persistence.SyncFile(zp); }
+            }
         }
+    }
+
+    internal static List<string> DiscoverTableZbptColumns(string basePath, string tableName) {
+        List<string> cols = new List<string>();
+        if (basePath == null || basePath.Length == 0 || tableName == null || tableName.Length == 0) {
+            return cols;
+        }
+        string dir = ZanStore.DirOf(basePath);
+        if (dir == "") { dir = "."; }
+        if (!Directory.Exists(dir)) { return cols; }
+        string baseFile = Path.GetFileName(basePath);
+        string prefix = baseFile + "." + tableName + ".";
+        string suffix = ".zbpt";
+        int prefixLen = prefix.Length;
+        int suffixLen = suffix.Length;
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string fn = files[i];
+            if (fn.Length <= prefixLen + suffixLen) { continue; }
+            if (!fn.StartsWith(prefix) || !fn.EndsWith(suffix)) { continue; }
+            string col = fn.Substring(prefixLen, fn.Length - prefixLen - suffixLen);
+            if (col.Length > 0 && col.IndexOf(".") < 0) {
+                cols.Add(col);
+            }
+        }
+        cols.Sort();
+        return cols;
     }
 
     internal static void CleanTargetVectorNames(string target, List<string> vecNames) {
@@ -368,6 +409,11 @@ public partial class ZanDatabase {
             for (int j = 0; j < exts.Length; j = j + 1) {
                 string p = prefix + exts[j];
                 if (File.Exists(p)) { File.Delete(p); }
+            }
+            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(target, recNames[i]);
+            for (int z = 0; z < zbptCols.Count; z = z + 1) {
+                string zp = prefix + "." + zbptCols[z] + ".zbpt";
+                if (File.Exists(zp)) { File.Delete(zp); }
             }
         }
     }

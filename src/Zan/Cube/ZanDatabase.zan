@@ -4,6 +4,7 @@ using System.Text;
 using System.Threading;
 namespace Zan.Cube;
 
+[ThreadSafe]
 public partial class ZanDatabase : IDisposable {
     // 并发模型：rw 是协程闸（配 await），tlock 是线程读写锁（读共享/
     // 写排他、写优先）。集合与检索门面都在 tlock 下运行；Begin/Commit/
@@ -458,6 +459,15 @@ public partial class ZanDatabase : IDisposable {
                 if (File.Exists(dstWal)) { File.Delete(dstWal); }
                 persistence.Copy(srcWal, dstWal);
             }
+            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(this.kv.basePath, rname);
+            for (int z = 0; z < zbptCols.Count; z = z + 1) {
+                string srcZbpt = this.kv.basePath + "." + rname + "." + zbptCols[z] + ".zbpt";
+                string dstZbpt = target + "." + rname + "." + zbptCols[z] + ".zbpt";
+                if (File.Exists(srcZbpt)) {
+                    if (File.Exists(dstZbpt)) { File.Delete(dstZbpt); }
+                    persistence.Copy(srcZbpt, dstZbpt);
+                }
+            }
         }
 
         // 对导出的数据库做全库巡检审计（包含已注册集合的索引代审计、全部向量表与表格校验）
@@ -532,6 +542,11 @@ public partial class ZanDatabase : IDisposable {
             if (File.Exists(dstIdx)) { File.Delete(dstIdx); }
             string dstWal = target + "." + this.recordTables[i].name + ".zwal";
             if (File.Exists(dstWal)) { File.Delete(dstWal); }
+            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(target, this.recordTables[i].name);
+            for (int z = 0; z < zbptCols.Count; z = z + 1) {
+                string dstZbpt = target + "." + this.recordTables[i].name + "." + zbptCols[z] + ".zbpt";
+                if (File.Exists(dstZbpt)) { File.Delete(dstZbpt); }
+            }
         }
     }
 

@@ -169,7 +169,7 @@ public partial class ZanDbServer {
         if (!this.BeginAccepting()) { return; }
         try {
             while (!this.IsStopping()) {
-                TcpClient client = await this.listener.AcceptTcpClientAsync();
+                TcpClient? client = await this.listener.AcceptTcpClientAsync();
                 if (client == null) {
                     if (this.IsStopping()) { break; }
                     throw new IOException("ZanDB accept failed.");

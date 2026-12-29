@@ -90,10 +90,10 @@ class ZanDbWalDirectoryTest {
 
             LogFile log = LogFile.Open(root + "/file-sync-failure.zdb");
             Require(log.IsOpen(), "file-only log open");
-            int fd = log.file.fd;
-            log.file.fd = -1;
+            RandomAccessFile savedFile = log.file.rawFile;
+            log.file.rawFile = null;
             bool synced = log.Sync();
-            log.file.fd = fd;
+            log.file.rawFile = savedFile;
             Require(!synced && log.GetError() != "", "file sync error propagated");
             log.Close(false);
             Console.WriteLine("wal-file-sync-failure");
