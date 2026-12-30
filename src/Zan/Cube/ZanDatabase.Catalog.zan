@@ -30,21 +30,21 @@ public partial class ZanDatabase {
             root.PutBool("open", false);
             return root;
         }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             root.PutBool("open", this.IsOpen());
 
             JsonValue kvStat = JsonValue.NewObject();
-            kvStat.PutInt("segments", this.kv.SegCount());
-            kvStat.Put( "logBytes", JsonValue.NewNum(Convert.ToString(this.kv.LogBytes())));
-            kvStat.Put("revision", JsonValue.NewNum(Convert.ToString(this.kv.GetRevision())));
-            kvStat.PutInt("memtableCount", this.kv.memtable != null ? this.kv.memtable.Count : 0);
-            if (this.kv.cache != null) {
-                long cBytes = this.kv.cache.TotalBytes();
-                long cHits = this.kv.cache.TotalHits();
-                long cMisses = this.kv.cache.TotalMisses();
+            kvStat.PutInt("segments", this.kv!.SegCount());
+            kvStat.Put( "logBytes", JsonValue.NewNum(Convert.ToString(this.kv!.LogBytes())));
+            kvStat.Put("revision", JsonValue.NewNum(Convert.ToString(this.kv!.GetRevision())));
+            kvStat.PutInt("memtableCount", this.kv!.memtable != null ? this.kv!.memtable.Count : 0);
+            if (this.kv!.cache != null) {
+                long cBytes = this.kv!.cache!.TotalBytes();
+                long cHits = this.kv!.cache!.TotalHits();
+                long cMisses = this.kv!.cache!.TotalMisses();
                 kvStat.Put("cacheBytes", JsonValue.NewNum(Convert.ToString(cBytes)));
-                kvStat.Put("cacheCap", JsonValue.NewNum(Convert.ToString(this.kv.cache.cap)));
+                kvStat.Put("cacheCap", JsonValue.NewNum(Convert.ToString(this.kv!.cache!.cap)));
                 kvStat.Put("cacheHits", JsonValue.NewNum(Convert.ToString(cHits)));
                 kvStat.Put("cacheMisses", JsonValue.NewNum(Convert.ToString(cMisses)));
                 long totalReq = cHits + cMisses;
@@ -57,7 +57,7 @@ public partial class ZanDatabase {
             List<string> rNames = this.CollectAllSidecarNamesLocked(".ztab", false);
             for (int i = 0; i < rNames.Count; i = i + 1) {
                 string rname = rNames[i];
-                RecordTable rt = this.FindOpenedRecordTableLocked(rname);
+                RecordTable? rt = this.FindOpenedRecordTableLocked(rname);
                 JsonValue item = JsonValue.NewObject();
                 item.PutStr("name", rname);
                 if (rt != null) {
@@ -70,7 +70,7 @@ public partial class ZanDatabase {
                     item.PutInt("activeRows", active);
                     item.PutInt("tombstones", tombs);
                     item.PutDouble("tombstoneRatio", tombRatio);
-                    item.PutInt("rowBytes", rt.schema != null ? rt.schema.rowBytes : 0);
+                    item.PutInt("rowBytes", rt.schema != null ? rt.schema!.rowBytes : 0);
                     item.PutInt("indexCount", rt.indexes != null ? rt.indexes.Count : 0);
                     item.PutInt("pagedIndexCount", rt.pagedIndexes != null ? rt.pagedIndexes.Count : 0);
                 } else {
@@ -84,7 +84,7 @@ public partial class ZanDatabase {
             List<string> vNames = this.CollectAllSidecarNamesLocked(".zvec", true);
             for (int i = 0; i < vNames.Count; i = i + 1) {
                 string vname = vNames[i];
-                VectorTable vt = this.FindOpenedVectorTableLocked(vname);
+                VectorTable? vt = this.FindOpenedVectorTableLocked(vname);
                 JsonValue item = JsonValue.NewObject();
                 item.PutStr("name", vname);
                 if (vt != null) {
@@ -94,7 +94,7 @@ public partial class ZanDatabase {
                     item.PutInt("indexedRows", vt.IndexedRows());
                     item.PutInt("pendingAppend", vt.PendingAppendCount());
                     item.PutInt("dimensions", vt.Dimensions());
-                    item.PutBool("quantize", vt.options != null && vt.options.quantize);
+                    item.PutBool("quantize", vt.options != null && vt.options!.quantize);
                 } else {
                     item.PutBool("loaded", false);
                 }
@@ -115,29 +115,29 @@ public partial class ZanDatabase {
             root.Put("collections", colArr);
             return root;
         } finally {
-            this.tlock.ExitRead();
+            this.tlock!.ExitRead();
         }
     }
 
     public List<string> ListRecordTables() {
         if (this.tlock == null || this.kv == null) { return new List<string>(); }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             return this.CollectAllSidecarNamesLocked(".ztab", false);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public List<string> ListVectorTables() {
         if (this.tlock == null || this.kv == null) { return new List<string>(); }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             return this.CollectAllSidecarNamesLocked(".zvec", true);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public List<string> ListCollections() {
         if (this.tlock == null || this.kv == null) { return new List<string>(); }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             HashSet<string> set = new HashSet<string>();
             for (int i = 0; i < this.entries.Count; i = i + 1) {
@@ -150,7 +150,7 @@ public partial class ZanDatabase {
             for (int i = 0; i < all.Count; i = i + 1) { res.Add(all[i]); }
             res.Sort();
             return res;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public bool DropRecordTable(string name) {
@@ -159,7 +159,7 @@ public partial class ZanDatabase {
         if (this.tlock == null || this.kv == null) {
             throw new InvalidOperationException("ZanDatabase is closed");
         }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             bool existed = false;
             for (int i = this.recordTables.Count - 1; i >= 0; i = i - 1) {
@@ -169,7 +169,7 @@ public partial class ZanDatabase {
                     existed = true;
                 }
             }
-            string prefix = this.kv.basePath + "." + name;
+            string prefix = this.kv!.basePath + "." + name;
             string[] exts = new string[] { ".ztab", ".zblob", ".zidx", ".zwal" };
             for (int i = 0; i < exts.Length; i = i + 1) {
                 string p = prefix + exts[i];
@@ -178,7 +178,7 @@ public partial class ZanDatabase {
                     existed = true;
                 }
             }
-            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(this.kv.basePath, name);
+            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(this.kv!.basePath, name);
             for (int z = 0; z < zbptCols.Count; z = z + 1) {
                 string zp = prefix + "." + zbptCols[z] + ".zbpt";
                 if (File.Exists(zp)) {
@@ -187,7 +187,7 @@ public partial class ZanDatabase {
                 }
             }
             return existed;
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     public bool DropVectorTable(string name) {
@@ -196,7 +196,7 @@ public partial class ZanDatabase {
         if (this.tlock == null || this.kv == null) {
             throw new InvalidOperationException("ZanDatabase is closed");
         }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             bool existed = false;
             for (int i = this.vectorTables.Count - 1; i >= 0; i = i - 1) {
@@ -206,7 +206,7 @@ public partial class ZanDatabase {
                     existed = true;
                 }
             }
-            string prefix = this.kv.basePath + "." + name;
+            string prefix = this.kv!.basePath + "." + name;
             string[] exts = new string[] { ".zvec", ".zhnsw" };
             for (int i = 0; i < exts.Length; i = i + 1) {
                 string p = prefix + exts[i];
@@ -216,7 +216,7 @@ public partial class ZanDatabase {
                 }
             }
             return existed;
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     public bool DropCollection(string name) {
@@ -225,7 +225,7 @@ public partial class ZanDatabase {
         if (this.tlock == null || this.kv == null) {
             throw new InvalidOperationException("ZanDatabase is closed");
         }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             bool existed = false;
             for (int i = this.entries.Count - 1; i >= 0; i = i - 1) {
@@ -251,29 +251,29 @@ public partial class ZanDatabase {
                 "q:vec:" + name + ";"
             };
             for (int p = 0; p < prefixes.Length; p = p + 1) {
-                this.kv.ScanBetween(prefixes[p], ends[p], delegate(string k, string _v) {
+                this.kv!.ScanBetween(prefixes[p], ends[p], delegate(string k, string _v) {
                     delKeys.Add(k);
                     return true;
                 });
             }
             if (delKeys.Count > 0) {
                 existed = true;
-                this.kv.Begin();
+                this.kv!.Begin();
                 for (int i = 0; i < delKeys.Count; i = i + 1) {
-                    this.kv.Delete(delKeys[i]);
+                    this.kv!.Delete(delKeys[i]);
                 }
-                if (!this.kv.Commit()) {
-                    this.kv.Rollback();
-                    throw new IOException("failed to drop collection " + name + ": " + this.kv.GetError());
+                if (!this.kv!.Commit()) {
+                    this.kv!.Rollback();
+                    throw new IOException("failed to drop collection " + name + ": " + this.kv!.GetError());
                 }
             }
             return existed;
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     private void ScanCollectionNamesWithPrefixLocked(string startKey, string endKey, HashSet<string> set) {
         int startLen = startKey.Length;
-        this.kv.ScanBetween(startKey, endKey, delegate(string k, string _v) {
+        this.kv!.ScanBetween(startKey, endKey, delegate(string k, string _v) {
             int colon = k.IndexOf(":", startLen);
             if (colon > startLen) {
                 string cname = k.Substring(startLen, colon - startLen);
@@ -285,13 +285,13 @@ public partial class ZanDatabase {
 
     internal List<string> DiscoverDiskSidecarsLocked(string ext) {
         List<string> names = new List<string>();
-        if (this.kv == null || this.kv.basePath == null || this.kv.basePath.Length == 0) {
+        if (this.kv == null || this.kv!.basePath == null || this.kv!.basePath.Length == 0) {
             return names;
         }
-        string dir = ZanStore.DirOf(this.kv.basePath);
+        string dir = ZanStore.DirOf(this.kv!.basePath);
         if (dir == "") { dir = "."; }
         if (!Directory.Exists(dir)) { return names; }
-        string baseFile = Path.GetFileName(this.kv.basePath);
+        string baseFile = Path.GetFileName(this.kv!.basePath);
         string prefix = baseFile + ".";
         int prefixLen = prefix.Length;
         int extLen = ext.Length;
@@ -329,14 +329,14 @@ public partial class ZanDatabase {
         return res;
     }
 
-    internal VectorTable FindOpenedVectorTableLocked(string name) {
+    internal VectorTable? FindOpenedVectorTableLocked(string name) {
         for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
             if (this.vectorTables[i].name == name) { return this.vectorTables[i].table; }
         }
         return null;
     }
 
-    internal RecordTable FindOpenedRecordTableLocked(string name) {
+    internal RecordTable? FindOpenedRecordTableLocked(string name) {
         for (int i = 0; i < this.recordTables.Count; i = i + 1) {
             if (this.recordTables[i].name == name) { return this.recordTables[i].table; }
         }
@@ -421,9 +421,9 @@ public partial class ZanDatabase {
 
 // Per-export collaborator keeps failure injection local to one backup.
 internal class BackupPersistence {
-    internal DbCipher sourceKey;
-    internal DbCipher targetKey;
-    internal string password;
+    internal DbCipher? sourceKey;
+    internal DbCipher? targetKey;
+    internal string? password;
 
     internal void Prepare(ZanStore store, string target) {
         this.sourceKey = store.cipher;
@@ -435,7 +435,7 @@ internal class BackupPersistence {
         if (this.password != null) {
             this.targetKey = DbCipher.Create(target, this.password);
         } else {
-            this.targetKey = this.sourceKey.ForPath(target);
+            this.targetKey = this.sourceKey!.ForPath(target);
             File.Copy(store.basePath + ".zkey", target + ".zkey");
             this.SyncFile(target + ".zkey");
         }
@@ -455,7 +455,7 @@ internal class BackupPersistence {
     }
 
     internal void Clear() {
-        if (this.targetKey != null) { this.targetKey.Clear(); this.targetKey = null; }
+        if (this.targetKey != null) { this.targetKey!.Clear(); this.targetKey = null; }
         this.password = null;
     }
 
@@ -476,20 +476,20 @@ internal class BackupPersistence {
         } else {
             // 明文迁移和独立口令备份均按块转写，目标文件从第一字节开始就是密文。
             PageFile input = PageFile.OpenReadOnly(source).Protect(this.sourceKey, source, false);
-            PageFile output = null;
+            PageFile? output = null;
             try {
                 output = PageFile.Open(target).Protect(this.targetKey, target, true);
-                if (!input.IsOpen() || !output.IsOpen()) { throw new IOException("backup file open failed"); }
+                if (!input.IsOpen() || !output!.IsOpen()) { throw new IOException("backup file open failed"); }
                 long size = input.Size();
                 if (size < 0) { throw new IOException("backup file size failed"); }
                 byte[] buffer = new byte[65536];
                 for (long pos = 0; pos < size; pos = pos + 65536) {
                     int n = size - pos < 65536 ? (int)(size - pos) : 65536;
-                    if (input.ReadRaw(pos, (nint)buffer, n) != n || output.WriteAt(pos, (nint)buffer, n) != n) {
+                    if (input.ReadRaw(pos, (nint)buffer, n) != n || output!.WriteAt(pos, (nint)buffer, n) != n) {
                         throw new IOException("encrypted backup copy failed");
                     }
                 }
-                if (!output.Sync()) { throw new IOException("encrypted backup sync failed"); }
+                if (!output!.Sync()) { throw new IOException("encrypted backup sync failed"); }
             } finally {
                 input.Close();
                 if (output != null) { output.Close(); }

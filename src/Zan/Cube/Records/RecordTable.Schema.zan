@@ -24,12 +24,12 @@ public partial class RecordTable {
             if (!this.IsOpen() || this.schema == null) {
                 throw new InvalidOperationException("RecordTable is not open");
             }
-            RecordColumn col = this.schema.FindColumn(colName);
+            RecordColumn? col = this.schema!.FindColumn(colName);
             if (col == null) {
                 throw new ArgumentException("column not found: " + colName);
             }
             colName = col.name;
-            Dictionary<string, List<int>> existing = null;
+            Dictionary<string, List<int>> existing;
             if (this.indexes.TryGetValue(colName, out existing)) {
                 this.VerifyMapUniqueLocked(colName, existing);
                 this.uniqueIndexes[colName] = true;
@@ -57,7 +57,7 @@ public partial class RecordTable {
         try {
             if (indexName == null || this.uniqueIndexes == null) { return false; }
             if (this.uniqueIndexes.ContainsKey(indexName)) { return true; }
-            string resolved = this.ResolveIndexKey(indexName);
+            string? resolved = this.ResolveIndexKey(indexName);
             return resolved != null && this.uniqueIndexes.ContainsKey(resolved);
         } finally {
             this.tlock.ExitRead();
@@ -87,7 +87,7 @@ public partial class RecordTable {
             List<string> resolvedNames = new List<string>();
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < colNames.Length; i = i + 1) {
-                RecordColumn c = this.schema.FindColumn(colNames[i]);
+                RecordColumn? c = this.schema!.FindColumn(colNames[i]);
                 if (c == null) {
                     throw new ArgumentException("column not found: " + colNames[i]);
                 }
@@ -100,7 +100,7 @@ public partial class RecordTable {
                 sb.Append(c.name);
             }
             string idxName = sb.ToString();
-            Dictionary<string, List<int>> existing = null;
+            Dictionary<string, List<int>> existing;
             if (this.indexes.TryGetValue(idxName, out existing)) {
                 if (unique) {
                     this.VerifyMapUniqueLocked(idxName, existing);
@@ -135,14 +135,14 @@ public partial class RecordTable {
         this.tlock.EnterRead();
         try {
             List<int> res = new List<int>();
-            string idxName = this.ResolveCompositeIndexNameLocked(colNames);
+            string? idxName = this.ResolveCompositeIndexNameLocked(colNames);
             if (idxName == null) {
                 throw new InvalidOperationException("composite index not found");
             }
             List<string> partCols = this.compositeIndexes[idxName];
-            string key = this.EncodeCompositeQueryKeyLocked(partCols, vals);
+            string? key = this.EncodeCompositeQueryKeyLocked(partCols, vals);
             Dictionary<string, List<int>> map = this.indexes[idxName];
-            List<int> ids = null;
+            List<int> ids;
             if (map.TryGetValue(key, out ids)) {
                 for (int i = 0; i < ids.Count; i = i + 1) {
                     int id = ids[i];
@@ -161,7 +161,7 @@ public partial class RecordTable {
         List<int> ids = this.FindIdsByCompositeIndex(colNames, vals);
         List<RecordRow> res = new List<RecordRow>();
         for (int i = 0; i < ids.Count; i = i + 1) {
-            RecordRow r = this.Get(ids[i]);
+            RecordRow? r = this.Get(ids[i]);
             if (r != null) { res.Add(r); }
         }
         return res;
@@ -178,11 +178,11 @@ public partial class RecordTable {
         this.tlock.EnterRead();
         try {
             List<int> res = new List<int>();
-            string idxName = this.ResolveCompositeIndexNameLocked(colNames);
+            string? idxName = this.ResolveCompositeIndexNameLocked(colNames);
             if (idxName == null) {
                 throw new InvalidOperationException("composite index not found");
             }
-            SortedKeyTree tree = null;
+            SortedKeyTree tree;
             if (this.indexKeyTrees == null || !this.indexKeyTrees.TryGetValue(idxName, out tree)) {
                 return res;
             }
@@ -212,7 +212,7 @@ public partial class RecordTable {
             for (int k = 0; k < matchedKeys.Count; k = k + 1) {
                 string key = matchedKeys[k];
                 if (!key.StartsWith(prefix)) { continue; }
-                List<int> ids = null;
+                List<int> ids;
                 if (map.TryGetValue(key, out ids)) {
                     for (int i = 0; i < ids.Count; i = i + 1) {
                         int id = ids[i];
@@ -246,22 +246,22 @@ public partial class RecordTable {
             if (this.inTx) {
                 throw new InvalidOperationException("cannot alter RecordTable schema during transaction");
             }
-            if (this.schema.FindColumn(colName) != null) {
+            if (this.schema!.FindColumn(colName) != null) {
                 throw new InvalidOperationException("column already exists: " + colName);
             }
 
             // 1. 克隆旧 Schema 并追加新列
             RecordSchema newSchema = new RecordSchema();
-            for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-                RecordColumn c = this.schema.columns[i];
+            for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+                RecordColumn c = this.schema!.columns[i];
                 RecordTable.AppendSchemaColumn(newSchema, c.name, c.dataType, c.fixedLen);
             }
             RecordTable.AppendSchemaColumn(newSchema, colName, dataType, fixedLen);
 
-            int oldRowBytes = this.schema.rowBytes;
+            int oldRowBytes = this.schema!.rowBytes;
             int newRowBytes = newSchema.rowBytes;
-            ByteBuffer sb = newSchema.Serialize();
-            int sbytes = sb.Length();
+            ByteBuffer? sb = newSchema.Serialize();
+            int sbytes = sb!.Length();
             int rem = sbytes % 64;
             int paddedSbytes = rem == 0 ? sbytes : sbytes + (64 - rem);
             long newDataOffset = 64L + (long)paddedSbytes;
@@ -273,15 +273,15 @@ public partial class RecordTable {
 
             PageFile newFile = PageFile.Open(tmpTab).Protect(this.cipher, this.tabPath, true);
             if (newFile == null || !newFile.IsOpen()) {
-                sb.Free();
+                sb!.Free();
                 throw new IOException("failed to open temp file for AddColumn");
             }
 
             try {
-                if (newFile.WriteAt(64L, sb.Raw(), sbytes) != sbytes) {
+                if (newFile.WriteAt(64L, sb!.Raw(), sbytes) != sbytes) {
                     throw new IOException("failed to write evolved schema");
                 }
-                sb.Free();
+                sb!.Free();
                 sb = null;
 
                 if (this.totalRows == 0) {
@@ -336,10 +336,10 @@ public partial class RecordTable {
             newFile.Close();
 
             // 同步 .zblob 后原子替换 .ztab
-            if (this.blobFile != null && this.blobFile.IsOpen()) {
-                this.RequireIo(this.blobFile.Sync(), "sync blob before AddColumn swap", this.blobFile);
+            if (this.blobFile != null && this.blobFile!.IsOpen()) {
+                this.RequireIo(this.blobFile!.Sync(), "sync blob before AddColumn swap", this.blobFile);
             }
-            this.file.Close();
+            this.file!.Close();
             bool backed = false;
             try {
                 if (File.Exists(this.tabPath)) {
@@ -368,7 +368,7 @@ public partial class RecordTable {
                 this.ResetWalLocked();
                 this.SaveIndexesLocked();
             } catch (Exception ex) {
-                if (this.file != null && this.file.IsOpen()) { this.file.Close(); }
+                if (this.file != null && this.file!.IsOpen()) { this.file!.Close(); }
                 if (backed && File.Exists(bakTab)) {
                     if (File.Exists(this.tabPath)) { File.Delete(this.tabPath); }
                     File.Move(bakTab, this.tabPath);
@@ -394,12 +394,12 @@ public partial class RecordTable {
         }
         StringBuilder sb = new StringBuilder();
         int exported = 0;
-        RecordSchema s = this.schema;
+        RecordSchema? s = this.schema;
         this.Scan((int id, RecordRow row) => {
             JsonValue obj = JsonValue.NewObject();
             obj.PutInt("_id", id);
-            for (int i = 0; i < s.columns.Count; i = i + 1) {
-                RecordColumn col = s.columns[i];
+            for (int i = 0; i < s!.columns.Count; i = i + 1) {
+                RecordColumn col = s!.columns[i];
                 if (col.dataType == RecordDataType.Int32) {
                     obj.PutInt(col.name, row.GetInt32(col.name));
                 } else if (col.dataType == RecordDataType.Int64) {
@@ -443,13 +443,13 @@ public partial class RecordTable {
         string content = File.ReadAllText(filePath);
         if (content == null || content.Length == 0) { return 0; }
         List<string> lines = content.Split("\n");
-        RecordSchema s = this.schema;
+        RecordSchema? s = this.schema;
         List<RecordRow> batch = new List<RecordRow>();
         int imported = 0;
         for (int li = 0; li < lines.Count; li = li + 1) {
             string line = lines[li].Trim();
             if (line.Length == 0) { continue; }
-            JsonValue obj = null;
+            JsonValue? obj = null;
             try {
                 obj = JsonValue.Parse(line);
             } catch (Exception _ex) {
@@ -459,8 +459,8 @@ public partial class RecordTable {
                 throw new ArgumentException("invalid JSONL object at line " + Convert.ToString(li + 1));
             }
             RecordRow row = this.NewRow();
-            for (int i = 0; i < s.columns.Count; i = i + 1) {
-                RecordColumn col = s.columns[i];
+            for (int i = 0; i < s!.columns.Count; i = i + 1) {
+                RecordColumn col = s!.columns[i];
                 JsonValue v = obj.Get(col.name);
                 if (v == null || v.IsNull()) { continue; }
                 if (col.dataType == RecordDataType.Int32) {
@@ -544,14 +544,14 @@ public partial class RecordTable {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < partCols.Count; i = i + 1) {
             if (i > 0) { sb.Append(nulSep); }
-            RecordColumn c = this.schema.FindColumn(partCols[i]);
-            string part = c != null ? RecordTable.ExtractColKeyFor(r, c) : "";
+            RecordColumn? c = this.schema!.FindColumn(partCols[i]);
+            string? part = c != null ? RecordTable.ExtractColKeyFor(r, c) : "";
             sb.Append(RecordTable.EscapeTuplePart(part != null ? part : ""));
         }
         return sb.ToString();
     }
 
-    internal string EncodeCompositeQueryKeyLocked(List<string> partCols, string[] vals) {
+    internal string? EncodeCompositeQueryKeyLocked(List<string> partCols, string[] vals) {
         string nulSep = RecordTable.ByteStr(0);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < partCols.Count; i = i + 1) {
@@ -562,11 +562,11 @@ public partial class RecordTable {
         return sb.ToString();
     }
 
-    private string ResolveCompositeIndexNameLocked(string[] colNames) {
+    private string? ResolveCompositeIndexNameLocked(string[] colNames) {
         if (this.compositeIndexes == null || this.compositeIndexes.Count == 0) { return null; }
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < colNames.Length; i = i + 1) {
-            RecordColumn c = this.schema.FindColumn(colNames[i]);
+            RecordColumn? c = this.schema!.FindColumn(colNames[i]);
             if (c == null) { return null; }
             if (i > 0) { sb.Append("+"); }
             sb.Append(c.name);
@@ -577,7 +577,7 @@ public partial class RecordTable {
 
     private void VerifyMapUniqueLocked(string idxName, Dictionary<string, List<int>> map) {
         foreach (string mk in map) {
-            List<int> ids = null;
+            List<int> ids;
             if (!map.TryGetValue(mk, out ids) || ids == null) { continue; }
             int activeCount = 0;
             for (int j = 0; j < ids.Count; j = j + 1) {
@@ -592,7 +592,7 @@ public partial class RecordTable {
     }
 
     private void BuildSingleIndexDataLocked(RecordColumn col, Dictionary<string, List<int>> idx, List<string> sortedKeys, bool unique) {
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int total = this.totalRows;
         if (rbytes <= 0 || total <= 0) { return; }
         nint dptr = this.directPtr;
@@ -600,17 +600,17 @@ public partial class RecordTable {
             bool hasTombsD = this.tombstones.Count > 0;
             for (int curId = 1; curId <= total; curId = curId + 1) {
                 if (hasTombsD && this.tombstones.ContainsKey(curId)) { continue; }
-                byte[] buf = new byte[rbytes];
+                byte[]? buf = new byte[rbytes];
                 NativeMemory.Copy((nint)buf, dptr + (nint)((long)(curId - 1) * (long)rbytes), rbytes);
                 if (buf[0] == 0) {
                     this.tombstones[curId] = true;
                     hasTombsD = true;
                     continue;
                 }
-                RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
-                string key = RecordTable.ExtractColKeyFor(r, col);
+                RecordRow r = new RecordRow(this.schema!, buf, curId, true, this);
+                string? key = RecordTable.ExtractColKeyFor(r, col);
                 if (key != null) {
-                    List<int> bucket = null;
+                    List<int> bucket;
                     if (!idx.TryGetValue(key, out bucket)) {
                         bucket = new List<int>();
                         idx[key] = bucket;
@@ -639,17 +639,17 @@ public partial class RecordTable {
                         for (int k = 0; k < rowsInB; k = k + 1) {
                             int curId = baseId + k;
                             if (hasTombsB && this.tombstones.ContainsKey(curId)) { continue; }
-                            byte[] buf = new byte[rbytes];
+                            byte[]? buf = new byte[rbytes];
                             NativeMemory.Copy((nint)buf, bScratch.Raw() + (nint)(k * rbytes), rbytes);
                             if (buf[0] == 0) {
                                 this.tombstones[curId] = true;
                                 hasTombsB = true;
                                 continue;
                             }
-                            RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
-                            string key = RecordTable.ExtractColKeyFor(r, col);
+                            RecordRow r = new RecordRow(this.schema!, buf!, curId, true, this);
+                            string? key = RecordTable.ExtractColKeyFor(r, col);
                             if (key != null) {
-                                List<int> bucket = null;
+                                List<int> bucket;
                                 if (!idx.TryGetValue(key, out bucket)) {
                                     bucket = new List<int>();
                                     idx[key] = bucket;
@@ -681,7 +681,7 @@ public partial class RecordTable {
             int got = 0;
             Mutex.Lock(this.ioMtx);
             try {
-                got = this.file.ReadRaw(off, chunkPtr, wantBytes);
+                got = this.file!.ReadRaw(off, chunkPtr, wantBytes);
             } finally {
                 Mutex.Unlock(this.ioMtx);
             }
@@ -699,10 +699,10 @@ public partial class RecordTable {
                 }
                 byte[] buf = new byte[rbytes];
                 Buffer.BlockCopy(chunk, rowOff, buf, 0, rbytes);
-                RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
-                string key = RecordTable.ExtractColKeyFor(r, col);
+                RecordRow r = new RecordRow(this.schema!, buf, curId, true, this);
+                string? key = RecordTable.ExtractColKeyFor(r, col);
                 if (key != null) {
-                    List<int> bucket = null;
+                    List<int> bucket;
                     if (!idx.TryGetValue(key, out bucket)) {
                         bucket = new List<int>();
                         idx[key] = bucket;
@@ -719,7 +719,7 @@ public partial class RecordTable {
     }
 
     private void BuildCompositeIndexDataLocked(string idxName, List<RecordColumn> cols, Dictionary<string, List<int>> idx, List<string> sortedKeys, bool unique) {
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int total = this.totalRows;
         if (rbytes <= 0 || total <= 0) { return; }
         List<string> partNames = new List<string>();
@@ -736,9 +736,9 @@ public partial class RecordTable {
                     hasTombsD = true;
                     continue;
                 }
-                RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
+                RecordRow r = new RecordRow(this.schema!, buf, curId, true, this);
                 string key = this.ExtractCompositeKeyLocked(r, partNames);
-                List<int> bucket = null;
+                List<int> bucket;
                 if (!idx.TryGetValue(key, out bucket)) {
                     bucket = new List<int>();
                     idx[key] = bucket;
@@ -773,9 +773,9 @@ public partial class RecordTable {
                                 hasTombsB = true;
                                 continue;
                             }
-                            RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
+                            RecordRow r = new RecordRow(this.schema!, buf, curId, true, this);
                             string key = this.ExtractCompositeKeyLocked(r, partNames);
-                            List<int> bucket = null;
+                            List<int> bucket;
                             if (!idx.TryGetValue(key, out bucket)) {
                                 bucket = new List<int>();
                                 idx[key] = bucket;
@@ -806,7 +806,7 @@ public partial class RecordTable {
             int got = 0;
             Mutex.Lock(this.ioMtx);
             try {
-                got = this.file.ReadRaw(off, chunkPtr, wantBytes);
+                got = this.file!.ReadRaw(off, chunkPtr, wantBytes);
             } finally {
                 Mutex.Unlock(this.ioMtx);
             }
@@ -824,9 +824,9 @@ public partial class RecordTable {
                 }
                 byte[] buf = new byte[rbytes];
                 Buffer.BlockCopy(chunk, rowOff, buf, 0, rbytes);
-                RecordRow r = new RecordRow(this.schema, buf, curId, true, this);
+                RecordRow r = new RecordRow(this.schema!, buf, curId, true, this);
                 string key = this.ExtractCompositeKeyLocked(r, partNames);
-                List<int> bucket = null;
+                List<int> bucket;
                 if (!idx.TryGetValue(key, out bucket)) {
                     bucket = new List<int>();
                     idx[key] = bucket;
@@ -842,23 +842,23 @@ public partial class RecordTable {
     }
 
     internal string ExtractIndexKeyByNameLocked(RecordRow r, string idxName) {
-        List<string> partCols = null;
+        List<string> partCols;
         if (this.compositeIndexes != null && this.compositeIndexes.TryGetValue(idxName, out partCols)) {
             return this.ExtractCompositeKeyLocked(r, partCols);
         }
-        RecordColumn col = this.schema.FindColumn(idxName);
-        return col != null ? RecordTable.ExtractColKeyFor(r, col) : null;
+        RecordColumn? col = this.schema!.FindColumn(idxName);
+        return col != null ? RecordTable.ExtractColKeyFor(r, col) : null!;
     }
 
     internal void ValidateUniqueForRowLocked(RecordRow r, int ignoreId) {
         if (this.uniqueIndexes == null || this.uniqueIndexes.Count == 0) { return; }
         foreach (string idxName in this.uniqueIndexes) {
-            Dictionary<string, List<int>> map = null;
+            Dictionary<string, List<int>> map;
             if (!this.indexes.TryGetValue(idxName, out map)) { continue; }
             string key = this.ExtractIndexKeyByNameLocked(r, idxName);
             if (key == null) { continue; }
-            List<int> ids = null;
-            if (map.TryGetValue(key, out ids)) {
+            List<int> ids;
+            if (map!.TryGetValue(key, out ids)) {
                 for (int j = 0; j < ids.Count; j = j + 1) {
                     int existingId = ids[j];
                     if (existingId != ignoreId && !this.tombstones.ContainsKey(existingId)) {
@@ -872,7 +872,7 @@ public partial class RecordTable {
     internal void ValidateUniqueForBatchLocked(List<RecordRow> rows) {
         if (this.uniqueIndexes == null || this.uniqueIndexes.Count == 0 || rows == null) { return; }
         foreach (string idxName in this.uniqueIndexes) {
-            Dictionary<string, List<int>> map = null;
+            Dictionary<string, List<int>> map;
             if (!this.indexes.TryGetValue(idxName, out map)) { continue; }
             HashSet<string> seenInBatch = new HashSet<string>();
             for (int rIdx = 0; rIdx < rows.Count; rIdx = rIdx + 1) {
@@ -881,8 +881,8 @@ public partial class RecordTable {
                 if (!seenInBatch.Add(key)) {
                     throw new InvalidOperationException("unique index violation on '" + idxName + "': duplicate key in batch");
                 }
-                List<int> ids = null;
-                if (map.TryGetValue(key, out ids)) {
+                List<int> ids;
+                if (map!.TryGetValue(key, out ids)) {
                     for (int j = 0; j < ids.Count; j = j + 1) {
                         if (!this.tombstones.ContainsKey(ids[j])) {
                             throw new InvalidOperationException("unique index violation on '" + idxName + "': duplicate key");
@@ -910,19 +910,19 @@ public partial class RecordTable {
             }
         }
         foreach (string idxName in this.uniqueIndexes) {
-            Dictionary<string, List<int>> map = null;
+            Dictionary<string, List<int>> map;
             if (!this.indexes.TryGetValue(idxName, out map)) { continue; }
             HashSet<string> seenInTx = new HashSet<string>();
             foreach (int id in finalRows) {
-                RecordRow txRow = null;
+                RecordRow txRow;
                 if (!finalRows.TryGetValue(id, out txRow)) { continue; }
                 string key = this.ExtractIndexKeyByNameLocked(txRow, idxName);
                 if (key == null) { continue; }
                 if (!seenInTx.Add(key)) {
                     throw new InvalidOperationException("unique index violation on '" + idxName + "': duplicate key in transaction");
                 }
-                List<int> ids = null;
-                if (map.TryGetValue(key, out ids)) {
+                List<int> ids;
+                if (map!.TryGetValue(key, out ids)) {
                     for (int j = 0; j < ids.Count; j = j + 1) {
                         int existingId = ids[j];
                         if (!touchedIds.Contains(existingId) && !this.tombstones.ContainsKey(existingId)) {

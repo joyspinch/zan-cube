@@ -10,9 +10,9 @@ public partial class ZanDatabase : IDisposable {
     // 写排他、写优先）。集合与检索门面都在 tlock 下运行；Begin/Commit/
     // Rollback/InTransaction/GetRevision/CacheVersion/SetSyncEvery/Close
     // 直通 kv 原语不受锁保护——调用方自行串行（手工事务纪律不变）。
-    public ZanStore kv;
-    public AsyncRwLock rw;
-    public RwLock tlock;
+    public ZanStore? kv;
+    public AsyncRwLock? rw;
+    public RwLock? tlock;
     public List<CollectionEntry> entries;
     public List<VectorTableEntry> vectorTables;
     public List<RecordTableEntry> recordTables;
@@ -49,9 +49,9 @@ public partial class ZanDatabase : IDisposable {
 
     public bool ChangePassword(string oldPassword, string newPassword) {
         if (this.tlock == null || !this.IsOpen()) { return false; }
-        this.tlock.EnterWrite();
-        try { return this.kv.ChangePassword(oldPassword, newPassword); }
-        finally { this.tlock.ExitWrite(); }
+        this.tlock!.EnterWrite();
+        try { return this.kv!.ChangePassword(oldPassword, newPassword); }
+        finally { this.tlock!.ExitWrite(); }
     }
 
     private static ZanDatabase FromStore(ZanStore store) {
@@ -59,10 +59,10 @@ public partial class ZanDatabase : IDisposable {
         d.kv = store;
         d.readOnly = store.IsReadOnly();
         if (store.IsOpen() && store.cipher != null) {
-            try { store.cipher.VerifySidecars(); }
+            try { store.cipher!.VerifySidecars(); }
             catch (Exception ex) { store.Fail("sidecar verification failed: " + ex.Message); }
         }
-        if (!d.kv.IsOpen()) { d.lastError = d.kv.GetError(); }
+        if (!d.kv!.IsOpen()) { d.lastError = d.kv!.GetError(); }
         d.rw = new AsyncRwLock();
         d.tlock = new RwLock();
         if (!d.readOnly && d.IsOpen()) {
@@ -83,25 +83,25 @@ public partial class ZanDatabase : IDisposable {
     public bool IsReadOnly() { return this.readOnly; }
 
     // 打开是否成功（失败原因见 <see cref="GetError"/>）。
-    public bool IsOpen() { return this.lastError == "" && this.kv != null && this.kv.IsOpen(); }
+    public bool IsOpen() { return this.lastError == "" && this.kv != null && this.kv!.IsOpen(); }
 
     // 打开及后续读写/维护失败的诊断。
     public string GetError() {
-        return this.kv != null && this.kv.GetError() != "" ? this.kv.GetError() : this.lastError;
+        return this.kv != null && this.kv!.GetError() != "" ? this.kv!.GetError() : this.lastError;
     }
 
     // fsync 频率：1 = 每次提交，N = 分组提交。
     public void SetSyncEvery(int n) {
-        if (this.kv != null) { this.kv.SetSyncEvery(n); }
+        if (this.kv != null) { this.kv!.SetSyncEvery(n); }
     }
 
     // 返回指定名称的文档集合（惰性创建）。
     public Collection GetCollection(string name) {
         if (this.tlock == null || this.kv == null) { throw new InvalidOperationException("ZanDatabase is closed"); }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
         return GetCollectionLocked(name);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 刀12：GetCollection 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
@@ -119,55 +119,56 @@ public partial class ZanDatabase : IDisposable {
         return this.GetVectorTable(name, new VectorIndexOptions(dimensions, metric, quantize));
     }
 
-    public VectorTable GetVectorTable(string name, VectorIndexOptions options = null) {
+    public VectorTable GetVectorTable(string name, VectorIndexOptions? options = null) {
         if (this.tlock == null || this.kv == null) { throw new InvalidOperationException("ZanDatabase is closed"); }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             return this.GetVectorTableLocked(name, options);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
-    public VectorTable GetVectorTableLocked(string name, VectorIndexOptions options = null) {
+    public VectorTable GetVectorTableLocked(string name, VectorIndexOptions? options = null) {
         for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
             if (this.vectorTables[i].name == name) { return this.vectorTables[i].table; }
         }
         if (!this.IsOpen()) { throw new InvalidOperationException("database is closed"); }
-        string basePath = this.kv.basePath;
+        string basePath = this.kv!.basePath;
         VectorTable vt = this.readOnly
-            ? VectorTable.OpenReadOnlyCore(basePath, name, options, this.kv.cipher)
-            : VectorTable.OpenCore(basePath, name, options, this.kv.cipher);
+            ? VectorTable.OpenReadOnlyCore(basePath, name, options, this.kv!.cipher)
+            : VectorTable.OpenCore(basePath, name, options, this.kv!.cipher);
         this.vectorTables.Add(new VectorTableEntry(name, vt));
         return vt;
     }
 
     // 返回指定名称的纯二进制结构化表格（RecordTable），零 JsonValue 装箱
-    public RecordTable GetRecordTable(string name, RecordSchema schema = null) {
+    public RecordTable GetRecordTable(string name, RecordSchema? schema = null) {
         return this.GetRecordTableInternal(name, schema, false);
     }
 
-    internal RecordTable GetRecordTableInternal(string name, RecordSchema schema, bool skipInitialSync) {
+    internal RecordTable GetRecordTableInternal(string name, RecordSchema? schema, bool skipInitialSync) {
         if (this.tlock == null || this.kv == null) { throw new InvalidOperationException("ZanDatabase is closed"); }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             return this.GetRecordTableLocked(name, schema, skipInitialSync);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
-    public RecordTable GetRecordTableLocked(string name, RecordSchema schema = null, bool skipInitialSync = false) {
+    public RecordTable GetRecordTableLocked(string name, RecordSchema? schema = null, bool skipInitialSync = false) {
         for (int i = 0; i < this.recordTables.Count; i = i + 1) {
             if (this.recordTables[i].name == name) { return this.recordTables[i].table; }
         }
         if (!this.IsOpen()) { throw new InvalidOperationException("database is closed"); }
-        string basePath = this.kv.basePath;
+        string basePath = this.kv!.basePath;
         RecordTable rt = this.readOnly
-            ? RecordTable.OpenReadOnlyCore(basePath, name, this.kv.cipher)
-            : RecordTable.OpenWithPersistenceIo(basePath, name, schema, null, this.kv.cipher, skipInitialSync);
+            ? RecordTable.OpenReadOnlyCore(basePath, name, this.kv!.cipher)
+            : RecordTable.OpenWithPersistenceIo(basePath, name, schema, null, this.kv!.cipher, skipInitialSync);
+        rt.ownerDb = this;
         this.recordTables.Add(new RecordTableEntry(name, rt));
         return rt;
     }
 
     // 直接访问底层的键/值存储。
-    public ZanStore Kv() { return this.kv; }
+    public ZanStore Kv() { return this.kv!; }
 
     // 全库巡检：内核段 CRC/WAL/清单双槽 + 已加载集合的快照代
     // 审计。只读不修复；返回问题清单，空 = 健康。
@@ -177,11 +178,11 @@ public partial class ZanDatabase : IDisposable {
             closedProblems.Add("database is closed");
             return closedProblems;
         }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
-        List<string> problems = this.kv.IntegrityCheck();
+        List<string> problems = this.kv!.IntegrityCheck();
         for (int i = 0; i < this.entries.Count; i = i + 1) {
-            this.entries[i].collection.search.AuditSnapshots(problems);
+            this.entries[i].collection.search!.AuditSnapshots(problems);
         }
         List<string> allVecNames = this.DiscoverDiskSidecarsLocked(".zvec");
         HashSet<string> checkedVecs = new HashSet<string>();
@@ -198,7 +199,7 @@ public partial class ZanDatabase : IDisposable {
         for (int i = 0; i < allVecNames.Count; i = i + 1) {
             string vname = allVecNames[i];
             if (checkedVecs.Contains(vname)) { continue; }
-            VectorTable vt = VectorTable.OpenReadOnlyCore(this.kv.basePath, vname, new VectorIndexOptions(0, 0, true), this.kv.cipher);
+            VectorTable vt = VectorTable.OpenReadOnlyCore(this.kv!.basePath, vname, new VectorIndexOptions(0, 0, true), this.kv!.cipher);
             if (!vt.IsOpen()) {
                 problems.Add("vector table " + vname + " is not open: " + vt.GetError());
             } else if (vt.TotalRows() < vt.Count()) {
@@ -222,7 +223,7 @@ public partial class ZanDatabase : IDisposable {
             string rname = allRecNames[i];
             if (checkedRecs.Contains(rname)) { continue; }
             try {
-                RecordTable rt = RecordTable.OpenReadOnlyCore(this.kv.basePath, rname, this.kv.cipher);
+                RecordTable rt = RecordTable.OpenReadOnlyCore(this.kv!.basePath, rname, this.kv!.cipher);
                 if (!rt.IsOpen()) {
                     problems.Add("record table " + rname + " is not open: " + rt.GetError());
                 } else if (rt.TotalRows() < rt.Count()) {
@@ -234,7 +235,7 @@ public partial class ZanDatabase : IDisposable {
             }
         }
         return problems;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 开启批处理事务：底座 KV（含 Collection）单引擎原子提交；
@@ -244,7 +245,7 @@ public partial class ZanDatabase : IDisposable {
     public void Begin() {
         if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.kv == null) { return; }
-        this.kv.Begin();
+        this.kv!.Begin();
         for (int i = 0; i < this.recordTables.Count; i = i + 1) {
             this.recordTables[i].table.BeginTransaction();
         }
@@ -257,7 +258,7 @@ public partial class ZanDatabase : IDisposable {
     public bool Commit() {
         if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.kv == null) { return false; }
-        bool ok = this.kv.Commit();
+        bool ok = this.kv!.Commit();
         if (!ok) {
             for (int i = 0; i < this.recordTables.Count; i = i + 1) {
                 this.recordTables[i].table.Rollback();
@@ -282,30 +283,30 @@ public partial class ZanDatabase : IDisposable {
     // 丢弃最外层批次的全部暂存写入，同时使事务读缓存失效。
     public void Rollback() {
         if (this.kv == null) { return; }
-        this.kv.Rollback();
+        this.kv!.Rollback();
         for (int i = 0; i < this.recordTables.Count; i = i + 1) {
             this.recordTables[i].table.Rollback();
         }
     }
-    public bool InTransaction() { return this.kv != null && this.kv.InTransaction(); }
-    public long GetRevision() { return this.kv != null ? this.kv.GetRevision() : 0L; }
-    public long CacheVersion() { return this.kv != null ? this.kv.CacheVersion() : 0L; }
+    public bool InTransaction() { return this.kv != null && this.kv!.InTransaction(); }
+    public long GetRevision() { return this.kv != null ? this.kv!.GetRevision() : 0L; }
+    public long CacheVersion() { return this.kv != null ? this.kv!.CacheVersion() : 0L; }
 
     // 将迄今写入的内容强制落盘到稳定存储。
     public void Checkpoint() {
         if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return; }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             this.CheckpointDbTxWalLocked();
-            this.kv.Checkpoint();
+            this.kv!.Checkpoint();
             for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
                 this.vectorTables[i].table.Flush();
             }
             for (int i = 0; i < this.recordTables.Count; i = i + 1) {
                 this.recordTables[i].table.Flush();
             }
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 把 memtable 中尚未固化的写入立即固化为新段
@@ -314,17 +315,17 @@ public partial class ZanDatabase : IDisposable {
     public void Flush() {
         if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return; }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             this.CheckpointDbTxWalLocked();
-            this.kv.FlushToSegment();
+            this.kv!.FlushToSegment();
             for (int i = 0; i < this.vectorTables.Count; i = i + 1) {
                 this.vectorTables[i].table.Flush();
             }
             for (int i = 0; i < this.recordTables.Count; i = i + 1) {
                 this.recordTables[i].table.Flush();
             }
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 把全部已固化段归并为一个段：掉落被新版压住的
@@ -332,18 +333,18 @@ public partial class ZanDatabase : IDisposable {
     public void MergeSegments() {
         if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return; }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
-        this.kv.MergeSegments();
-        } finally { this.tlock.ExitWrite(); }
+        this.kv!.MergeSegments();
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 当前已固化段数（观测/运维用）。
     public int SegCount() {
         if (this.tlock == null || this.kv == null) { return 0; }
-        this.tlock.EnterRead();
-        try { return this.kv.SegCount(); }
-        finally { this.tlock.ExitRead(); }
+        this.tlock!.EnterRead();
+        try { return this.kv!.SegCount(); }
+        finally { this.tlock!.ExitRead(); }
     }
 
     // 增量归并：把最老 maxMerge（≥2）个段归并为一个，
@@ -352,18 +353,18 @@ public partial class ZanDatabase : IDisposable {
     public int MergeSomeSegments(int maxMerge) {
         if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (this.tlock == null || this.kv == null) { return 0; }
-        this.tlock.EnterWrite();
-        try { return this.kv.MergeSomeSegments(maxMerge); }
-        finally { this.tlock.ExitWrite(); }
+        this.tlock!.EnterWrite();
+        try { return this.kv!.MergeSomeSegments(maxMerge); }
+        finally { this.tlock!.ExitWrite(); }
     }
 
     // 开启自动增量归并：固化新段后段数达 atSegs 就归并
     // 最老 mergeK 段（0 = 关闭，默认）。见
     public void SetAutoMerge(int atSegs, int mergeK) {
         if (this.tlock == null || this.kv == null) { return; }
-        this.tlock.EnterWrite();
-        try { this.kv.SetAutoMerge(atSegs, mergeK); }
-        finally { this.tlock.ExitWrite(); }
+        this.tlock!.EnterWrite();
+        try { this.kv!.SetAutoMerge(atSegs, mergeK); }
+        finally { this.tlock!.ExitWrite(); }
     }
 
     // 热备份 / 一致快照导出（SQLite backup API 对位）：
@@ -372,11 +373,11 @@ public partial class ZanDatabase : IDisposable {
         if (this.tlock == null || this.kv == null) {
             throw new InvalidOperationException("cannot backup closed database: " + this.GetError());
         }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             this.BackupLocked(targetPath);
         } finally {
-            this.tlock.ExitWrite();
+            this.tlock!.ExitWrite();
         }
     }
 
@@ -392,9 +393,9 @@ public partial class ZanDatabase : IDisposable {
         if (this.tlock == null) { throw new InvalidOperationException("database is closed"); }
         BackupPersistence persistence = new BackupPersistence();
         persistence.password = password;
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try { this.BackupLockedWithPersistence(targetPath, persistence); }
-        finally { persistence.Clear(); this.tlock.ExitWrite(); }
+        finally { persistence.Clear(); this.tlock!.ExitWrite(); }
     }
 
     internal void BackupLockedWithPersistence(string targetPath, BackupPersistence persistence) {
@@ -410,9 +411,9 @@ public partial class ZanDatabase : IDisposable {
         if (persistence == null) { persistence = new BackupPersistence(); }
         this.CheckpointDbTxWalLocked();
         string target = Path.Normalize(targetPath);
-        this.kv.BackupWithPersistence(target, persistence);
-        long segmentBound = this.kv.man.NextSegId();
-        ZanDatabase probe = null;
+        this.kv!.BackupWithPersistence(target, persistence);
+        long segmentBound = this.kv!.man!.NextSegId();
+        ZanDatabase? probe = null;
         // 发现磁盘上所有伴生表（含本次进程尚未打开的冷表），彻底根除热备漏表盲区
         List<string> backupVecNames = this.CollectAllSidecarNamesLocked(".zvec", true);
         List<string> backupRecNames = this.CollectAllSidecarNamesLocked(".ztab", false);
@@ -421,15 +422,15 @@ public partial class ZanDatabase : IDisposable {
         // 刀14：备份全部 VectorTable 物理文件（已打开先 Flush，冷表直接一致拷贝）
         for (int i = 0; i < backupVecNames.Count; i = i + 1) {
             string vname = backupVecNames[i];
-            VectorTable vt = this.FindOpenedVectorTableLocked(vname);
+            VectorTable? vt = this.FindOpenedVectorTableLocked(vname);
             if (vt != null) { vt.Flush(); }
-            string srcVec = this.kv.basePath + "." + vname + ".zvec";
+            string srcVec = this.kv!.basePath + "." + vname + ".zvec";
             string dstVec = target + "." + vname + ".zvec";
             if (File.Exists(srcVec)) {
                 if (File.Exists(dstVec)) { File.Delete(dstVec); }
                 persistence.Copy(srcVec, dstVec);
             }
-            string srcHnsw = this.kv.basePath + "." + vname + ".zhnsw";
+            string srcHnsw = this.kv!.basePath + "." + vname + ".zhnsw";
             string dstHnsw = target + "." + vname + ".zhnsw";
             if (File.Exists(srcHnsw)) {
                 if (File.Exists(dstHnsw)) { File.Delete(dstHnsw); }
@@ -440,35 +441,35 @@ public partial class ZanDatabase : IDisposable {
         // 备份全部 RecordTable 物理文件（已打开先 Flush，冷表直接一致拷贝）
         for (int i = 0; i < backupRecNames.Count; i = i + 1) {
             string rname = backupRecNames[i];
-            RecordTable rt = this.FindOpenedRecordTableLocked(rname);
+            RecordTable? rt = this.FindOpenedRecordTableLocked(rname);
             if (rt != null) { rt.Flush(); }
-            string srcTab = this.kv.basePath + "." + rname + ".ztab";
+            string srcTab = this.kv!.basePath + "." + rname + ".ztab";
             string dstTab = target + "." + rname + ".ztab";
             if (File.Exists(srcTab)) {
                 if (File.Exists(dstTab)) { File.Delete(dstTab); }
                 persistence.Copy(srcTab, dstTab);
             }
-            string srcBlob = this.kv.basePath + "." + rname + ".zblob";
+            string srcBlob = this.kv!.basePath + "." + rname + ".zblob";
             string dstBlob = target + "." + rname + ".zblob";
             if (File.Exists(srcBlob)) {
                 if (File.Exists(dstBlob)) { File.Delete(dstBlob); }
                 persistence.Copy(srcBlob, dstBlob);
             }
-            string srcIdx = this.kv.basePath + "." + rname + ".zidx";
+            string srcIdx = this.kv!.basePath + "." + rname + ".zidx";
             string dstIdx = target + "." + rname + ".zidx";
             if (File.Exists(srcIdx)) {
                 if (File.Exists(dstIdx)) { File.Delete(dstIdx); }
                 persistence.Copy(srcIdx, dstIdx);
             }
-            string srcWal = this.kv.basePath + "." + rname + ".zwal";
+            string srcWal = this.kv!.basePath + "." + rname + ".zwal";
             string dstWal = target + "." + rname + ".zwal";
             if (File.Exists(srcWal)) {
                 if (File.Exists(dstWal)) { File.Delete(dstWal); }
                 persistence.Copy(srcWal, dstWal);
             }
-            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(this.kv.basePath, rname);
+            List<string> zbptCols = ZanDatabase.DiscoverTableZbptColumns(this.kv!.basePath, rname);
             for (int z = 0; z < zbptCols.Count; z = z + 1) {
-                string srcZbpt = this.kv.basePath + "." + rname + "." + zbptCols[z] + ".zbpt";
+                string srcZbpt = this.kv!.basePath + "." + rname + "." + zbptCols[z] + ".zbpt";
                 string dstZbpt = target + "." + rname + "." + zbptCols[z] + ".zbpt";
                 if (File.Exists(srcZbpt)) {
                     if (File.Exists(dstZbpt)) { File.Delete(dstZbpt); }
@@ -480,26 +481,26 @@ public partial class ZanDatabase : IDisposable {
         // 对导出的数据库做全库巡检审计（包含已注册集合的索引代审计、全部向量表与表格校验）
         persistence.SyncParents(ZanStore.DirOf(target) == "" ? "." : ZanStore.DirOf(target), "backup-sidecars");
         probe = ZanDatabase.FromStore(persistence.VerifyStore(target));
-        if (!probe.IsOpen()) {
-            throw new IOException("backup database probe failed: " + probe.GetError());
+        if (!probe!.IsOpen()) {
+            throw new IOException("backup database probe failed: " + probe!.GetError());
         }
         for (int i = 0; i < this.entries.Count; i = i + 1) {
-            probe.GetCollection(this.entries[i].name);
+            probe!.GetCollection(this.entries[i].name);
         }
         for (int i = 0; i < backupVecNames.Count; i = i + 1) {
             string vname = backupVecNames[i];
-            VectorTable openedVt = this.FindOpenedVectorTableLocked(vname);
-            VectorIndexOptions vopts = openedVt != null ? openedVt.options : new VectorIndexOptions(0, 0, true);
-            probe.GetVectorTable(vname, vopts);
+            VectorTable? openedVt = this.FindOpenedVectorTableLocked(vname);
+            VectorIndexOptions? vopts = openedVt != null ? openedVt.options : new VectorIndexOptions(0, 0, true);
+            probe!.GetVectorTable(vname, vopts);
         }
         for (int i = 0; i < backupRecNames.Count; i = i + 1) {
-            probe.GetRecordTable(backupRecNames[i]);
+            probe!.GetRecordTable(backupRecNames[i]);
         }
-        List<string> problems = probe.IntegrityCheck();
-        probe.Close();
-        string closeError = probe.GetError();
-        for (int i = 0; i < probe.recordTables.Count; i = i + 1) {
-            string tableError = probe.recordTables[i].table.GetError();
+        List<string> problems = probe!.IntegrityCheck();
+        probe!.Close();
+        string closeError = probe!.GetError();
+        for (int i = 0; i < probe!.recordTables.Count; i = i + 1) {
+            string tableError = probe!.recordTables[i].table.GetError();
             if (closeError == "" && tableError != "") { closeError = tableError; }
         }
         probe = null;
@@ -562,16 +563,16 @@ public partial class ZanDatabase : IDisposable {
         if (this.rw == null || this.tlock == null || this.kv == null) {
             throw new InvalidOperationException("cannot backup closed database: " + this.GetError());
         }
-        await this.rw.EnterWrite();
+        await this.rw!.EnterWrite();
         try {
-            this.tlock.EnterWrite();
+            this.tlock!.EnterWrite();
             try {
                 this.BackupLocked(targetPath);
             } finally {
-                this.tlock.ExitWrite();
+                this.tlock!.ExitWrite();
             }
         } finally {
-            this.rw.ExitWrite();
+            this.rw!.ExitWrite();
         }
     }
 
@@ -592,14 +593,14 @@ public partial class ZanDatabase : IDisposable {
         this.recordTables.Clear();
         this.CloseDbTxWalLocked();
         if (this.kv != null) {
-            this.kv.Close();
+            this.kv!.Close();
         }
         if (this.rw != null) {
-            this.rw.Close();
+            this.rw!.Close();
             this.rw = null;
         }
         if (this.tlock != null) {
-            this.tlock.Close();
+            this.tlock!.Close();
             this.tlock = null;
         }
     }

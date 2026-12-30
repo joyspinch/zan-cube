@@ -181,7 +181,7 @@ public partial class Collection {
             if (Collection.HasLaterKey(doc, doc.KeyAt(i), i)) { doc.RemoveAt(i); }
             else { i = i + 1; }
         }
-        this.search.Validate(doc);
+        this.search!.Validate(doc);
     }
 
     public static int MAX_DECODE_DEPTH = 128;

@@ -12,9 +12,9 @@ public partial class ZanDbServer {
     private const int MAX_IDEMPOTENCY_KEYS = 10000;
 
     private ZanDatabase db;
-    private RwLock ownerRw;
+    private RwLock? ownerRw;
     private object lifecycleGate;
-    private TcpListener listener;
+    private TcpListener? listener;
     private List<ZanDbServiceConnection> connections;
     private List<long> tasks;
     private Queue<string> idempKeys;
@@ -29,7 +29,7 @@ public partial class ZanDbServer {
     private bool stopping;
     private bool accepting;
     private bool closed;
-    private List<Gate> acceptWaiters;
+    private List<Gate>? acceptWaiters;
 
     // 以同步持久化方式打开存储；对外暴露监听并支持执行离线操作。
     public ZanDbServer(ZanDbServerOptions options) {
@@ -64,7 +64,7 @@ public partial class ZanDbServer {
         if (!this.db.IsOpen()) {
             string reason = this.db.GetError();
             this.db.Close();
-            this.ownerRw.Close();
+            this.ownerRw!.Close();
             this.ownerRw = null;
             this.closed = true;
             throw new IOException("Cannot open ZanDB owner: " + reason);
@@ -100,7 +100,7 @@ public partial class ZanDbServer {
     // 手动裁剪持久化幂等键至不超过 maxKeep 条，返回实际删除条数
     public int PruneIdempotencyKeys(int maxKeep) {
         if (maxKeep < 0) { maxKeep = 0; }
-        RwLock rw = this.ownerRw;
+        RwLock? rw = this.ownerRw;
         if (rw == null) { return 0; }
         rw.EnterWrite();
         try {
@@ -130,7 +130,7 @@ public partial class ZanDbServer {
             if (this.stopping || this.closed) { throw new InvalidOperationException("ZanDB service is stopping."); }
             if (this.started) { return; }
             this.listener = new TcpListener(this.host, this.port);
-            this.listener.Start();
+            this.listener!.Start();
             this.started = true;
         }
     }
@@ -169,7 +169,7 @@ public partial class ZanDbServer {
         if (!this.BeginAccepting()) { return; }
         try {
             while (!this.IsStopping()) {
-                TcpClient? client = await this.listener.AcceptTcpClientAsync();
+                TcpClient? client = await this.listener!.AcceptTcpClientAsync();
                 if (client == null) {
                     if (this.IsStopping()) { break; }
                     throw new IOException("ZanDB accept failed.");
@@ -178,10 +178,10 @@ public partial class ZanDbServer {
             }
         } finally {
             lock (this.lifecycleGate) {
-                this.listener.Stop();
+                this.listener!.Stop();
                 this.accepting = false;
                 if (this.acceptWaiters != null) {
-                    for (int i = 0; i < this.acceptWaiters.Count; i = i + 1) {
+                    for (int i = 0; i < this.acceptWaiters!.Count; i = i + 1) {
                         this.acceptWaiters[i].Signal();
                     }
                 }
@@ -218,7 +218,7 @@ public partial class ZanDbServer {
     }
 
     private long CurrentRevision() {
-        RwLock rw = this.ownerRw;
+        RwLock? rw = this.ownerRw;
         if (rw == null) { return 0; }
         rw.EnterRead();
         try { return this.closed ? 0 : this.db.GetRevision(); }
@@ -262,7 +262,7 @@ public partial class ZanDbServer {
         lock (this.lifecycleGate) {
             if (this.stopping) { return; }
             this.stopping = true;
-            if (this.listener != null) { this.listener.Stop(); }
+            if (this.listener != null) { this.listener!.Stop(); }
             for (int i = 0; i < this.connections.Count; i = i + 1) {
                 if (!this.connections[i].busy) { Socket.ShutdownBoth(this.connections[i].client.GetSocket()); }
             }
@@ -280,24 +280,24 @@ public partial class ZanDbServer {
 
     public async void StopAsync() {
         this.RequestStop();
-        TcpListener activeListener = null;
+        TcpListener? activeListener = null;
         lock (this.lifecycleGate) { activeListener = this.listener; }
         if (activeListener != null) { await activeListener.StopAsync(); }
         while (true) {
-            Gate wait = null;
+            Gate? wait = null;
             lock (this.lifecycleGate) {
                 if (!this.accepting) { break; }
                 wait = new Gate();
                 if (this.acceptWaiters == null) { this.acceptWaiters = new List<Gate>(); }
-                this.acceptWaiters.Add(wait);
+                this.acceptWaiters!.Add(wait);
             }
             try {
                 await wait.Wait(5000);
             } finally {
                 lock (this.lifecycleGate) {
                     if (this.acceptWaiters != null) {
-                        for (int i = this.acceptWaiters.Count - 1; i >= 0; i = i - 1) {
-                            if (this.acceptWaiters[i] == wait) { this.acceptWaiters.RemoveAt(i); break; }
+                        for (int i = this.acceptWaiters!.Count - 1; i >= 0; i = i - 1) {
+                            if (this.acceptWaiters[i] == wait) { this.acceptWaiters!.RemoveAt(i); break; }
                         }
                     }
                 }
@@ -306,7 +306,7 @@ public partial class ZanDbServer {
         }
         List<long> handles = this.DrainSnapshot();
         if (handles.Count > 0) { await Task.WhenAll(handles); }
-        RwLock rw = this.ownerRw;
+        RwLock? rw = this.ownerRw;
         if (rw != null) {
             rw.EnterWrite();
             try {
@@ -575,7 +575,7 @@ public partial class ZanDbServer {
             string fingerprint = ZanDbProtocol.Fingerprint(request);
             string recorded = this.db.Kv().Get(key);
             if (recorded.Length > 0) {
-                JsonValue previous = null;
+                JsonValue? previous = null;
                 try {
                     previous = JsonValue.Parse(recorded);
                 } catch (Exception _ex) {
@@ -605,7 +605,7 @@ public partial class ZanDbServer {
             record.Put("response", response);
             this.db.Kv().Put(key, record.ToJson());
             // 限制跨重启累计的幂等键表规模，防止 _service:req:* 无界增长。
-            string evicted = null;
+            string? evicted = null;
             if (this.idempKeys.Count() >= this.maxIdempotencyKeys) {
                 evicted = this.idempKeys.Dequeue();
                 if (evicted != null && evicted != key) {
@@ -695,7 +695,7 @@ public partial class ZanDbServer {
         } catch (Exception _e) {
             return ZanDbProtocol.Error(id, 0, "internal_error", "Request failed.");
         }
-        RwLock rw = this.ownerRw;
+        RwLock? rw = this.ownerRw;
         if (rw == null) {
             return ZanDbProtocol.Error(id, 0, "service_stopped", "Service is closed.");
         }

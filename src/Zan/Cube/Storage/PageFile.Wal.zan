@@ -24,7 +24,7 @@ public partial class PageFile {
             Span<byte> srcSp = new Span<byte>(raw, n);
             for (int k = 0; k < n; k = k + 1) { data[k] = srcSp[k]; }
         }
-        byte[] body = this.cipher.Encrypt(this.WalAad(offset, code), data);
+        byte[] body = this.cipher!.Encrypt(this.WalAad(offset, code), data);
         ByteBuffer record = ByteBuffer.Alloc(body.Length + 8);
         try {
             record.WriteRaw("ZAE1", 4);
@@ -56,7 +56,7 @@ public partial class PageFile {
         if (this.PhysicalReadRaw(physical + 8, (nint)body, body.Length) != body.Length) {
             throw new IOException("short encrypted WAL block");
         }
-        return this.cipher.Decrypt(this.WalAad(offset, code), body);
+        return this.cipher!.Decrypt(this.WalAad(offset, code), body);
     }
 
     private void OpenWal(long physicalSize, bool fresh) {

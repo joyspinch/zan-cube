@@ -42,10 +42,10 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private int durMode;
     private long lastInsertId;
     private int lastChanges;
-    private string lastError;
+    private string? lastError;
     public bool inTxn;
 
-    private CubeSqlConnection(string dbKey, ZanDatabase db) {
+    private CubeSqlConnection(string dbKey, ZanDatabase? db) {
         this.dbKey = dbKey;
         this.db = db;
         this.connected = true;
@@ -136,7 +136,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     }
 
     public string GetError() {
-        return this.lastError;
+        return this.lastError!;
     }
 
     public void BeginTransaction() {
@@ -451,7 +451,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             return true;
         }
         ZanDatabase d = this.db!;
-        string tabPath = d.kv.basePath + "." + name + ".ztab";
+        string tabPath = d.kv!.basePath + "." + name + ".ztab";
         return File.Exists(tabPath);
     }
 }

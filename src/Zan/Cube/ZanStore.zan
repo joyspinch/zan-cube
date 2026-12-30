@@ -26,13 +26,13 @@ public partial class ZanStore {
     // 系统调用——扫描/聚合路径的 IO 下限由它决定。
     public static int KERNEL_SPAN_BYTES = 262144;
 
-    public LogFile log;
+    public LogFile? log;
     public Dictionary<string, string> memtable;
     public List<SegRef> segs;
-    public Manifest man;
+    public Manifest? man;
     public string basePath;
-    public BlockCache cache;
-    public AsyncRwLock rw;
+    public BlockCache? cache;
+    public AsyncRwLock? rw;
     public int durability;
     public int syncEvery;
     public int commitsSinceSync;
@@ -129,7 +129,7 @@ public partial class ZanStore {
         return OpenCore(path, durability, null, false, null);
     }
 
-    internal DbCipher cipher;
+    internal DbCipher? cipher;
 
     public static ZanStore Open(string path, string password, int durability = ZanStore.DUR_GROUP) {
         return OpenCore(path, durability, password, true, null);
@@ -137,10 +137,10 @@ public partial class ZanStore {
 
     public bool ChangePassword(string oldPassword, string newPassword) {
         if (!this.IsOpen() || this.readOnly || this.cipher == null || this.InTransaction()) { return false; }
-        return this.cipher.Rotate(oldPassword, newPassword);
+        return this.cipher!.Rotate(oldPassword, newPassword);
     }
 
-    private void LoadKey(string password, bool encrypted, DbCipher backupKey) {
+    private void LoadKey(string? password, bool encrypted, DbCipher? backupKey) {
         string path = this.basePath;
         if (File.Exists(path + ".zkey")) {
             if (!File.Exists(path)) { throw new IOException("encrypted WAL missing"); }
@@ -155,7 +155,7 @@ public partial class ZanStore {
         }
     }
 
-    internal static ZanStore OpenCore(string path, int durability, string password, bool encrypted, DbCipher backupKey) {
+    internal static ZanStore OpenCore(string path, int durability, string? password, bool encrypted, DbCipher? backupKey) {
         ZanStore s = new ZanStore();
         s.durability = durability;
         if (path == null || path.Length == 0) { s.Fail("store path is empty"); return s; }
@@ -169,9 +169,9 @@ public partial class ZanStore {
         try {
             s.LoadKey(password, encrypted, backupKey);
             s.log = LogFile.OpenCore(s.basePath, s.cipher);
-            if (!s.log.IsOpen()) { s.Fail(s.log.GetError()); return s; }
+            if (!s.log!.IsOpen()) { s.Fail(s.log!.GetError()); return s; }
             // WAL 锁保留为兼容守卫：旧版写入者尚不认识稳定 .lock。
-            if (!s.log.TryLockExclusive()) {
+            if (!s.log!.TryLockExclusive()) {
                 s.Fail("store is locked by another writer");
                 return s;
             }
@@ -183,12 +183,12 @@ public partial class ZanStore {
                 return s;
             }
             s.man = Manifest.LoadCore(s.basePath, s.cipher);
-            if (s.man.GetError() != "") { s.Fail(s.man.GetError()); return s; }
-            if (s.man.Exists()) {
-                s.logStartSeq = s.man.LogStartSeq();
+            if (s.man!.GetError() != "") { s.Fail(s.man!.GetError()); return s; }
+            if (s.man!.Exists()) {
+                s.logStartSeq = s.man!.LogStartSeq();
                 s.seq = s.logStartSeq;
-                s.nextSegId = s.man.NextSegId();
-                List<long> ids = s.man.SegIds();
+                s.nextSegId = s.man!.NextSegId();
+                List<long> ids = s.man!.SegIds();
                 for (int i = 0; i < ids.Count; i = i + 1) {
                     SegmentFile sf = SegmentFile.OpenCore(ZanStore.SegPath(s.basePath, ids[i]), s.cipher);
                     s.segs.Add(new SegRef(sf, ids[i]));
@@ -198,8 +198,8 @@ public partial class ZanStore {
                     }
                 }
             }
-            if (s.log.Replay(s.ApplyFrame) < 0 || s.lastError != "") {
-                s.Fail(s.lastError != "" ? s.lastError : s.log.GetError());
+            if (s.log!.Replay(s.ApplyFrame) < 0 || s.lastError != "") {
+                s.Fail(s.lastError != "" ? s.lastError : s.log!.GetError());
                 return s;
             }
             s.cacheEpoch = s.seq;
@@ -219,26 +219,26 @@ public partial class ZanStore {
         return OpenReadOnlyCore(path, password, true);
     }
 
-    private static ZanStore OpenReadOnlyCore(string path, string password, bool encrypted) {
+    private static ZanStore OpenReadOnlyCore(string path, string? password, bool encrypted) {
         ZanStore s = new ZanStore();
         s.readOnly = true;
         if (path == null || path.Length == 0) { s.Fail("store path is empty"); return s; }
         s.basePath = Path.Normalize(path);
         if (s.basePath == "") { s.Fail("store path is empty"); return s; }
         try {
-            s.LoadKey(password, encrypted, null);
+            s.LoadKey(password!, encrypted, null);
             s.man = Manifest.LoadCore(s.basePath, s.cipher);
-            if (s.man.GetError() != "") { s.Fail(s.man.GetError()); return s; }
+            if (s.man!.GetError() != "") { s.Fail(s.man!.GetError()); return s; }
             bool hasWal = File.Exists(s.basePath);
-            if (!s.man.Exists() && !hasWal) {
+            if (!s.man!.Exists() && !hasWal) {
                 s.Fail("store does not exist: " + s.basePath);
                 return s;
             }
-            if (s.man.Exists()) {
-                s.logStartSeq = s.man.LogStartSeq();
+            if (s.man!.Exists()) {
+                s.logStartSeq = s.man!.LogStartSeq();
                 s.seq = s.logStartSeq;
-                s.nextSegId = s.man.NextSegId();
-                List<long> ids = s.man.SegIds();
+                s.nextSegId = s.man!.NextSegId();
+                List<long> ids = s.man!.SegIds();
                 for (int i = 0; i < ids.Count; i = i + 1) {
                     SegmentFile sf = SegmentFile.OpenCore(ZanStore.SegPath(s.basePath, ids[i]), s.cipher);
                     s.segs.Add(new SegRef(sf, ids[i]));
@@ -250,9 +250,9 @@ public partial class ZanStore {
             }
             if (hasWal) {
                 s.log = LogFile.OpenReadOnlyCore(s.basePath, s.cipher);
-                if (!s.log.IsOpen()) { s.Fail(s.log.GetError()); return s; }
-                if (s.log.ReplayReadOnly(s.ApplyFrame) < 0 || s.lastError != "") {
-                    s.Fail(s.lastError != "" ? s.lastError : s.log.GetError());
+                if (!s.log!.IsOpen()) { s.Fail(s.log!.GetError()); return s; }
+                if (s.log!.ReplayReadOnly(s.ApplyFrame) < 0 || s.lastError != "") {
+                    s.Fail(s.lastError != "" ? s.lastError : s.log!.GetError());
                     return s;
                 }
             }
@@ -335,7 +335,7 @@ public partial class ZanStore {
     public bool IsOpen() {
         if (this.closed || this.lastError != "") { return false; }
         if (this.readOnly) { return true; }
-        return this.log != null && this.log.IsOpen();
+        return this.log != null && this.log!.IsOpen();
     }
 
     public string GetError() { return this.lastError; }
@@ -358,7 +358,7 @@ public partial class ZanStore {
     }
 
     public int SegCount() { return this.segs.Count; }
-    public long LogBytes() { return this.log != null ? this.log.Size() : -1; }
+    public long LogBytes() { return this.log != null ? this.log!.Size() : -1; }
     public void SetDurability(int d) { this.durability = d; }
 
     public void SetSyncEvery(int n) {
@@ -370,7 +370,7 @@ public partial class ZanStore {
     }
 
     public void SetCacheCap(long bytes) {
-        if (bytes >= 1) { this.cache.SetCap(bytes); }
+        if (bytes >= 1) { this.cache!.SetCap(bytes); }
     }
 
     public void SetAutoMerge(int atSegs, int mergeK) {
@@ -393,8 +393,8 @@ public partial class ZanStore {
         for (int i = this.segs.Count - 1; i >= 0; i = i - 1) {
             SegRef r = this.segs[i];
             string sv = "";
-            int hit = r.seg.Lookup(key, out sv, this.cache, r.id);
-            if (r.seg.GetError() != "") { this.Fail(r.seg.GetError()); return ""; }
+            int hit = r.seg!.Lookup(key, out sv, this.cache!, r.id);
+            if (r.seg!.GetError() != "") { this.Fail(r.seg!.GetError!()); return ""; }
             if (hit == 1) { return sv; }
             if (hit == 2) { return ""; }
         }
@@ -412,8 +412,8 @@ public partial class ZanStore {
         for (int i = this.segs.Count - 1; i >= 0; i = i - 1) {
             SegRef r = this.segs[i];
             string unused = "";
-            int hit = r.seg.Lookup(key, out unused, this.cache, r.id);
-            if (r.seg.GetError() != "") { this.Fail(r.seg.GetError()); return false; }
+            int hit = r.seg!.Lookup(key, out unused, this.cache!, r.id);
+            if (r.seg!.GetError() != "") { this.Fail(r.seg!.GetError!()); return false; }
             if (hit == 1) { return true; }
             if (hit == 2) { return false; }
         }
@@ -456,22 +456,22 @@ public partial class ZanStore {
         if (this.txDepth > 0) { return true; }
         if (this.txPut.Count == 0 && this.txDel.Count == 0) { return true; }
         if (this.seq == 9223372036854775807) { this.Fail("store revision exhausted"); return false; }
-        ByteBuffer b = null;
+        ByteBuffer? b = null;
         try {
             b = this.BuildTxFrame();
             if (b == null) { return false; }
             int bytes = b.Length() + LogFile.HEADER_LEN;
             if (ZanStore.CrashHook != null) { ZanStore.CrashHook("wal_before_commit"); }
-            if (!this.log.AppendFrame(b) || !this.PersistCommit(bytes)) {
-                this.Fail(this.log.GetError());
+            if (!this.log!.AppendFrame(b) || !this.PersistCommit(bytes)) {
+                this.Fail(this.log!.GetError());
                 return false;
             }
             if (ZanStore.CrashHook != null) { ZanStore.CrashHook("wal_after_append"); }
             this.MergeTxOverlay();
             this.seq = this.seq + 1;
             this.cacheEpoch = this.cacheEpoch + 1;
-            long logBytes = this.log.Size();
-            if (logBytes < 0) { this.Fail(this.log.GetError()); return false; }
+            long logBytes = this.log!.Size();
+            if (logBytes < 0) { this.Fail(this.log!.GetError()); return false; }
             if (logBytes >= this.flushThreshold) { this.FlushToSegment(); }
             return this.IsOpen();
         } catch (Exception ex) {
@@ -488,7 +488,7 @@ public partial class ZanStore {
         return bytes;
     }
 
-    public ByteBuffer BuildTxFrame() {
+    public ByteBuffer? BuildTxFrame() {
         int delCount = this.txDel.Count;
         int putCount = this.txPut.Count;
         long size = ZanStore.BATCH_HEADER_LEN;
@@ -543,25 +543,25 @@ public partial class ZanStore {
 
     public bool PersistCommit(int bytes) {
         if (this.durability == ZanStore.DUR_SYNC) {
-            if (!this.log.Sync()) { return false; }
+            if (!this.log!.Sync()) { return false; }
             this.commitsSinceSync = 0;
             this.bytesSinceSync = 0;
         } else if (this.durability == ZanStore.DUR_GROUP) {
-            if (!this.log.Flush()) { return false; }
+            if (!this.log!.Flush()) { return false; }
             this.commitsSinceSync = this.commitsSinceSync + 1;
             this.bytesSinceSync = this.bytesSinceSync + bytes;
             if (this.commitsSinceSync >= this.syncEvery || this.bytesSinceSync >= ZanStore.GROUP_FLUSH_BYTES) {
-                if (!this.log.Sync()) { return false; }
+                if (!this.log!.Sync()) { return false; }
                 this.commitsSinceSync = 0;
                 this.bytesSinceSync = 0;
             }
-        } else if (this.log.PendingBytes() >= ZanStore.NONE_FLUSH_BYTES) {
-            if (!this.log.Flush()) { return false; }
+        } else if (this.log!.PendingBytes() >= ZanStore.NONE_FLUSH_BYTES) {
+            if (!this.log!.Flush()) { return false; }
         }
         return true;
     }
 
-    public static List<string> CollectSortedKeys(List<string> a, List<string> b) {
+    public static List<string>? CollectSortedKeys(List<string> a, List<string> b) {
         List<string> keys = new List<string>();
         for (int i = 0; i < a.Count; i = i + 1) { keys.Add(a[i]); }
         for (int i = 0; i < b.Count; i = i + 1) { keys.Add(b[i]); }
@@ -569,11 +569,11 @@ public partial class ZanStore {
         return keys;
     }
 
-    public SegmentFile FinishAndOpenSegment(SegmentWriter wtr, string segPath) {
-        if (!wtr.Finish()) { this.Fail(wtr.GetError()); return null; }
+    public SegmentFile? FinishAndOpenSegment(SegmentWriter? wtr, string segPath) {
+        if (!wtr!.Finish()) { this.Fail(wtr!.GetError()); return null; }
         SegmentFile seg = SegmentFile.OpenCore(segPath, this.cipher);
         if (seg.GetError() != "") {
-            this.Fail(seg.GetError());
+            this.Fail(seg.GetError!());
             seg.Close();
             return null;
         }
@@ -589,14 +589,14 @@ public partial class ZanStore {
     public void FlushToSegment() {
         if (this.readOnly) { throw new InvalidOperationException("ZanStore is opened read-only"); }
         if (!this.WriteReady() || this.txDepth > 0) { return; }
-        long logBytes = this.log.Size();
-        if (logBytes < 0) { this.Fail(this.log.GetError()); return; }
+        long logBytes = this.log!.Size();
+        if (logBytes < 0) { this.Fail(this.log!.GetError()); return; }
         if (this.memtable.Count == 0 && this.tombstones.Count == 0 && logBytes == 0) { return; }
-        if (!this.log.Sync()) { this.Fail(this.log.GetError()); return; }
+        if (!this.log!.Sync()) { this.Fail(this.log!.GetError()); return; }
         if (this.memtable.Count == 0 && this.tombstones.Count == 0) {
             List<long> ids = this.SegIdList();
             if (!this.PublishBoth(this.seq, this.nextSegId, ids)) { return; }
-            if (!this.log.Reset()) { this.Fail(this.log.GetError()); return; }
+            if (!this.log!.Reset()) { this.Fail(this.log!.GetError()); return; }
             this.logStartSeq = this.seq;
             this.commitsSinceSync = 0;
             this.bytesSinceSync = 0;
@@ -606,20 +606,20 @@ public partial class ZanStore {
         if (segId == 9223372036854775807) { this.Fail("store segment id exhausted"); return; }
         string segPath = ZanStore.SegPath(this.basePath, segId);
         File.Delete(segPath);
-        List<string> keys = ZanStore.CollectSortedKeys(this.memtable.Keys, this.tombstones.Keys);
-        SegmentWriter wtr = null;
-        SegmentFile seg = null;
+        List<string>? keys = ZanStore.CollectSortedKeys(this.memtable.Keys, this.tombstones.Keys);
+        SegmentWriter? wtr = null;
+        SegmentFile? seg = null;
         bool published = false;
         bool adopted = false;
         try {
             wtr = SegmentWriter.CreateCore(segPath, this.cipher);
-            if (wtr.Failed()) { this.Fail(wtr.GetError()); return; }
-            for (int i = 0; i < keys.Count; i = i + 1) {
-                if (this.tombstones.ContainsKey(keys[i])) { wtr.Add(keys[i], "", 2); }
+            if (wtr!.Failed()) { this.Fail(wtr!.GetError()); return; }
+            for (int i = 0; i < keys!.Count; i = i + 1) {
+                if (this.tombstones.ContainsKey(keys[i])) { wtr!.Add(keys[i], "", 2); }
                 else {
                     string v = "";
                     this.memtable.TryGetValue(keys[i], out v);
-                    wtr.Add(keys[i], v, 1);
+                    wtr!.Add(keys[i], v, 1);
                 }
             }
             seg = this.FinishAndOpenSegment(wtr, segPath);
@@ -633,7 +633,7 @@ public partial class ZanStore {
                 return;
             }
             published = true;
-            if (!this.log.Reset()) { this.Fail(this.log.GetError()); return; }
+            if (!this.log!.Reset()) { this.Fail(this.log!.GetError()); return; }
             this.memtable.Clear();
             this.tombstones.Clear();
             this.segs.Add(new SegRef(seg, segId));
@@ -649,7 +649,7 @@ public partial class ZanStore {
         } catch (Exception ex) {
             this.Fail("store flush failed: " + ex.Message);
         } finally {
-            ZanStore.CloseWriter(wtr);
+            ZanStore.CloseWriter(wtr!);
             if (seg != null && !adopted) { seg.Close(); }
             if (!published) { File.Delete(segPath); }
         }
@@ -666,32 +666,32 @@ public partial class ZanStore {
         if (this.seq == 9223372036854775807) { this.Fail("store revision exhausted"); return false; }
         this.FlushToSegment();
         if (!this.IsOpen()) { return false; }
-        long logBytes = this.log.Size();
-        if (logBytes < 0) { this.Fail(this.log.GetError()); return false; }
+        long logBytes = this.log!.Size();
+        if (logBytes < 0) { this.Fail(this.log!.GetError()); return false; }
         if (logBytes > 0) { this.Fail("bulk commit requires an empty log"); return false; }
-        if (!this.log.Sync()) { this.Fail(this.log.GetError()); return false; }
+        if (!this.log!.Sync()) { this.Fail(this.log!.GetError()); return false; }
         long newSeq = this.seq + 1;
         long segId = this.nextSegId;
         if (segId == 9223372036854775807) { this.Fail("store segment id exhausted"); return false; }
         string segPath = ZanStore.SegPath(this.basePath, segId);
         File.Delete(segPath);
-        List<string> keys = ZanStore.CollectSortedKeys(this.txPut.Keys, this.txDel.Keys);
-        SegmentWriter wtr = null;
-        SegmentFile seg = null;
+        List<string>? keys = ZanStore.CollectSortedKeys(this.txPut.Keys, this.txDel.Keys);
+        SegmentWriter? wtr = null;
+        SegmentFile? seg = null;
         bool published = false;
         bool adopted = false;
         try {
             wtr = SegmentWriter.CreateCore(segPath, this.cipher);
-            if (wtr.Failed()) { this.Fail(wtr.GetError()); return false; }
-            for (int i = 0; i < keys.Count; i = i + 1) {
-                if (this.txDel.ContainsKey(keys[i])) { wtr.Add(keys[i], "", 2); }
+            if (wtr!.Failed()) { this.Fail(wtr!.GetError()); return false; }
+            for (int i = 0; i < keys!.Count; i = i + 1) {
+                if (this.txDel.ContainsKey(keys[i])) { wtr!.Add(keys[i], "", 2); }
                 else {
                     string v = "";
                     this.txPut.TryGetValue(keys[i], out v);
-                    wtr.Add(keys[i], v, 1);
+                    wtr!.Add(keys[i], v, 1);
                 }
             }
-            seg = this.FinishAndOpenSegment(wtr, segPath);
+            seg = this.FinishAndOpenSegment(wtr!, segPath);
             if (seg == null) { return false; }
             List<long> ids = this.SegIdList();
             ids.Add(segId);
@@ -701,7 +701,7 @@ public partial class ZanStore {
                 return false;
             }
             published = true;
-            if (!this.log.Reset()) { this.Fail(this.log.GetError()); return false; }
+            if (!this.log!.Reset()) { this.Fail(this.log!.GetError()); return false; }
             this.segs.Add(new SegRef(seg, segId));
             adopted = true;
             this.nextSegId = segId + 1;
@@ -721,7 +721,7 @@ public partial class ZanStore {
             this.Fail("store bulk commit failed: " + ex.Message);
             return false;
         } finally {
-            ZanStore.CloseWriter(wtr);
+            ZanStore.CloseWriter(wtr!);
             if (seg != null && !adopted) { seg.Close(); }
             if (!published) { File.Delete(segPath); }
         }
@@ -736,7 +736,7 @@ public partial class ZanStore {
 
     private bool PublishBothTrack(long logSeq, long nextId, List<long> ids, out bool firstSaved) {
         firstSaved = false;
-        if (!this.man.Save(logSeq, nextId, ids)) { this.Fail(this.man.GetError()); return false; }
+        if (!this.man!.Save(logSeq, nextId, ids)) { this.Fail(this.man!.GetError()); return false; }
         firstSaved = true;
         // 第一槽目录项持久化后才能发布第二槽：POSIX 上新建文件的
         // fsync 不保证目录项落盘，两槽皆失等于整库拒开。
@@ -745,14 +745,14 @@ public partial class ZanStore {
             return false;
         }
         if (ZanStore.CrashHook != null) { ZanStore.CrashHook("manifest_mid_slot"); }
-        if (!this.man.Save(logSeq, nextId, ids)) { this.Fail(this.man.GetError()); return false; }
+        if (!this.man!.Save(logSeq, nextId, ids)) { this.Fail(this.man!.GetError()); return false; }
         return true;
     }
 
-public static void CloseWriter(SegmentWriter wtr) {
+public static void CloseWriter(SegmentWriter? wtr) {
     if (wtr == null) { return; }
-    if (wtr.file != null) { wtr.file.Close(); }
-    if (wtr.buf != null) { wtr.buf.Free(); wtr.buf = null; }
+    if (wtr.file != null) { wtr.file!.Close(); }
+    if (wtr.buf != null) { wtr.buf!.Free(); wtr.buf = null; }
 }
 
 // 把全部已固化段（≥2 个）归并为一个新段：同键只留
@@ -768,9 +768,9 @@ public void MergeSegments() {
 
 // 独占锁下的 <see cref="MergeSegments"/>。
 public async void MergeAsync() {
-    await this.rw.EnterWrite();
+    await this.rw!.EnterWrite();
     try { MergeSegments(); }
-    finally { this.rw.ExitWrite(); }
+    finally { this.rw!.ExitWrite(); }
 }
 
 }

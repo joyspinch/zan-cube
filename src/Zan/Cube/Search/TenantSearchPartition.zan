@@ -35,12 +35,12 @@ public class TenantSearchPartition : IDisposable {
     public string generation;
     public string storePath;
     public TenantSearchConfig config;
-    public ZanDatabase db;
-    public Collection docs;
+    public ZanDatabase? db;
+    public Collection? docs;
     public TextTokenizer tokenizer;
     public bool readOnly;
 
-    public TenantSearchPartition(string tenantId, string generation, string storePath, TenantSearchConfig config, bool readOnly) {
+    public TenantSearchPartition(string tenantId, string? generation, string storePath, TenantSearchConfig config, bool readOnly) {
         this.tenantId = TenantSearchIdGuard.RequireSafeId(tenantId, "tenantId");
         this.generation = generation != null ? generation : "gen_1";
         this.storePath = storePath;
@@ -50,22 +50,22 @@ public class TenantSearchPartition : IDisposable {
         this.db = readOnly
             ? ZanDatabase.OpenReadOnly(storePath)
             : ZanDatabase.Open(storePath, config.durability);
-        if (!this.db.IsOpen()) {
-            string err = this.db.GetError();
-            this.db.Close();
+        if (!this.db!.IsOpen()) {
+            string err = this.db!.GetError();
+            this.db!.Close();
             throw new IOException("TenantSearchPartition open failed for tenant " + this.tenantId + ": " + err);
         }
         // 纵深防御：校验物理库内置租户印记，防止目录误指导致跨租户混读。
-        string stamped = this.db.Kv().Get(TenantSearchPartition.META_TENANT_KEY);
+        string stamped = this.db!.Kv().Get(TenantSearchPartition.META_TENANT_KEY);
         if (stamped.Length == 0) {
             if (!readOnly) {
-                this.db.Kv().Put(TenantSearchPartition.META_TENANT_KEY, this.tenantId);
+                this.db!.Kv().Put(TenantSearchPartition.META_TENANT_KEY, this.tenantId);
             }
         } else if (stamped != this.tenantId) {
-            this.db.Close();
+            this.db!.Close();
             throw new InvalidOperationException("TenantSearchPartition tenant isolation mismatch: expected " + this.tenantId + ", found " + stamped);
         }
-        this.docs = this.db.GetCollection(TenantSearchPartition.DOCS_COLLECTION);
+        this.docs = this.db!.GetCollection(TenantSearchPartition.DOCS_COLLECTION);
         if (!readOnly) {
             this.EnsureIndexes();
         }
@@ -83,11 +83,11 @@ public class TenantSearchPartition : IDisposable {
 
     private void EnsureIndexes() {
         for (int i = 0; i < this.config.textFields.Count; i = i + 1) {
-            this.docs.EnsureFullTextIndex(this.config.textFields[i], this.tokenizer);
+            this.docs!.EnsureFullTextIndex(this.config.textFields[i], this.tokenizer);
         }
-        this.docs.EnsureIndex("_scope");
+        this.docs!.EnsureIndex("_scope");
         for (int i = 0; i < this.config.filterFields.Count; i = i + 1) {
-            this.docs.EnsureIndex(this.config.filterFields[i]);
+            this.docs!.EnsureIndex(this.config.filterFields[i]);
         }
         if (this.config.vectorDimensions > 0 && this.config.vectorField.Length > 0) {
             VectorIndexOptions opts = new VectorIndexOptions(
@@ -95,7 +95,7 @@ public class TenantSearchPartition : IDisposable {
                 this.config.vectorMetric,
                 this.config.vectorQuantize
             );
-            this.docs.EnsureVectorIndex(this.config.vectorField, opts);
+            this.docs!.EnsureVectorIndex(this.config.vectorField, opts);
         }
     }
 
@@ -119,14 +119,14 @@ public class TenantSearchPartition : IDisposable {
             if (j.Get(tf) == null) { j.PutStr(tf, ""); }
         }
         if (doc.payload != null) {
-            j.Put("_payload", doc.payload.Clone());
+            j.Put("_payload", doc.payload!.Clone());
         }
         if (this.config.vectorDimensions > 0 && this.config.vectorField.Length > 0 && doc.vector != null) {
-            if (doc.vector.Length != this.config.vectorDimensions) {
+            if (doc.vector!.Length != this.config.vectorDimensions) {
                 throw new ArgumentException("TenantSearch: vector dimensions mismatch");
             }
-            double[] dv = new double[doc.vector.Length];
-            for (int i = 0; i < doc.vector.Length; i = i + 1) {
+            double[] dv = new double[doc.vector!.Length];
+            for (int i = 0; i < doc.vector!.Length; i = i + 1) {
                 dv[i] = doc.vector[i];
             }
             j.Put(this.config.vectorField, JsonValue.NewDoubleArray(dv));
@@ -140,15 +140,15 @@ public class TenantSearchPartition : IDisposable {
         TenantSearchIdGuard.RequireDocId(doc.docId);
         string extKey = TenantSearchPartition.EXT_PREFIX + doc.docId;
         JsonValue jdoc = this.EncodeDoc(doc);
-        string existing = this.db.Kv().Get(extKey);
+        string existing = this.db!.Kv().Get(extKey);
         if (existing.Length > 0) {
             int oldId = Convert.ToInt(existing);
-            if (oldId > 0 && this.docs.Update(oldId, jdoc)) {
+            if (oldId > 0 && this.docs!.Update(oldId, jdoc)) {
                 return oldId;
             }
         }
-        int newId = this.docs.Insert(jdoc);
-        this.db.Kv().Put(extKey, Convert.ToString(newId));
+        int newId = this.docs!.Insert(jdoc);
+        this.db!.Kv().Put(extKey, Convert.ToString(newId));
         return newId;
     }
 
@@ -167,29 +167,29 @@ public class TenantSearchPartition : IDisposable {
         if (this.readOnly) { throw new InvalidOperationException("TenantSearchPartition is read-only"); }
         TenantSearchIdGuard.RequireDocId(docId);
         string extKey = TenantSearchPartition.EXT_PREFIX + docId;
-        string existing = this.db.Kv().Get(extKey);
+        string existing = this.db!.Kv().Get(extKey);
         if (existing.Length == 0) { return false; }
         int id = Convert.ToInt(existing);
-        bool removed = id > 0 ? this.docs.DeleteById(id) : false;
-        this.db.Kv().Delete(extKey);
+        bool removed = id > 0 ? this.docs!.DeleteById(id) : false;
+        this.db!.Kv().Delete(extKey);
         return removed;
     }
 
     public long GetWatermark() {
-        string raw = this.db.Kv().Get(TenantSearchPartition.META_WATERMARK_KEY);
+        string raw = this.db!.Kv().Get(TenantSearchPartition.META_WATERMARK_KEY);
         if (raw.Length == 0) { return 0L; }
         return Convert.ToLong(raw);
     }
 
     public void SetWatermark(long watermark) {
         if (this.readOnly) { throw new InvalidOperationException("TenantSearchPartition is read-only"); }
-        this.db.Kv().Put(TenantSearchPartition.META_WATERMARK_KEY, Convert.ToString(watermark));
+        this.db!.Kv().Put(TenantSearchPartition.META_WATERMARK_KEY, Convert.ToString(watermark));
     }
 
     public void Checkpoint() {
         if (this.readOnly) { return; }
-        this.docs.CheckpointSearchIndexes();
-        this.db.Checkpoint();
+        this.docs!.CheckpointSearchIndexes();
+        this.db!.Checkpoint();
     }
 
     private bool MatchesFilter(JsonValue doc, TenantSearchQuery q) {
@@ -212,7 +212,7 @@ public class TenantSearchPartition : IDisposable {
     }
 
     private bool MatchesById(int id, TenantSearchQuery q) {
-        JsonValue d = this.docs.FindById(id);
+        JsonValue d = this.docs!.FindById(id);
         return this.MatchesFilter(d, q);
     }
 
@@ -265,7 +265,7 @@ public class TenantSearchPartition : IDisposable {
             for (int f = 0; f < this.config.textFields.Count; f = f + 1) {
                 string tf = this.config.textFields[f];
                 double weight = this.config.textWeights[f];
-                List<Bm25Hit> fieldHits = this.docs.SearchTextFiltered(
+                List<Bm25Hit> fieldHits = this.docs!.SearchTextFiltered(
                     tf, q.text, fetchK, (int id) => this.MatchesById(id, q)
                 );
                 for (int i = 0; i < fieldHits.Count; i = i + 1) {
@@ -285,10 +285,10 @@ public class TenantSearchPartition : IDisposable {
 
         List<VectorHit> vecHits = new List<VectorHit>();
         if (hasVec) {
-            if (q.vector.Length != this.config.vectorDimensions) {
+            if (q.vector!.Length != this.config.vectorDimensions) {
                 throw new ArgumentException("TenantSearch: query vector dimensions mismatch");
             }
-            vecHits = this.docs.SearchVectorFiltered(
+            vecHits = this.docs!.SearchVectorFiltered(
                 this.config.vectorField, q.vector, fetchK, q.efSearch, (int id) => this.MatchesById(id, q)
             );
         }
@@ -332,7 +332,7 @@ public class TenantSearchPartition : IDisposable {
         List<ScoredDocEntry> entries = new List<ScoredDocEntry>();
         for (int i = 0; i < finalIds.Count; i = i + 1) {
             int id = finalIds[i];
-            JsonValue d = this.docs.FindById(id);
+            JsonValue d = this.docs!.FindById(id);
             if (!this.MatchesFilter(d, q)) { continue; }
             string extId = TenantSearchPartition.FieldStr(d, "_ext_id");
             string scope = TenantSearchPartition.FieldStr(d, "_scope");
@@ -361,7 +361,7 @@ public class TenantSearchPartition : IDisposable {
             }
         }
 
-        List<string> hlTerms = null;
+        List<string>? hlTerms = null;
         if (q.highlightField != null && q.highlightField.Length > 0 && hasText) {
             hlTerms = TenantSearchHighlighter.ExtractQueryTerms(q.text, this.tokenizer);
         }
@@ -382,7 +382,7 @@ public class TenantSearchPartition : IDisposable {
     public TenantSearchStats Stats() {
         return new TenantSearchStats(
             this.tenantId,
-            this.docs.Count(),
+            this.docs!.Count(),
             this.GetWatermark(),
             this.generation,
             this.readOnly
@@ -391,7 +391,7 @@ public class TenantSearchPartition : IDisposable {
 
     public void Close() {
         if (this.db != null) {
-            this.db.Close();
+            this.db!.Close();
             this.db = null;
             this.docs = null;
         }

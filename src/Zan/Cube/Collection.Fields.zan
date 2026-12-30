@@ -8,7 +8,7 @@ namespace Zan.Cube;
 
 public partial class Collection {
     // 跳过其余字段只读取单字段，避免整篇文档解码；缺失返回 null。
-    public JsonValue FieldOf(string body, int kid) {
+    public JsonValue? FieldOf(string body, int kid) {
         if (kid == 0 || body == null || body.Length < 2 || (body[0] & 255) != 66) { return null; }
         int slen = body.Length;
         int p = 1;
@@ -144,7 +144,7 @@ public partial class Collection {
         return FieldNum(row.Val(), kid, out v);
     }
 
-    public string FieldTextRow(ScanRow row, int kid) {
+    public string? FieldTextRow(ScanRow row, int kid) {
         if (kid == 0) { return null; }
         if (row.Block() != null) {
             string s;
@@ -155,7 +155,7 @@ public partial class Collection {
         return FieldText(row.Val(), kid);
     }
 
-    public JsonValue FieldOfRow(ScanRow row, int kid) {
+    public JsonValue? FieldOfRow(ScanRow row, int kid) {
         if (kid == 0) { return null; }
         if (row.Block() == null) { return FieldOf(row.Val(), kid); }
         JsonValue value;
@@ -199,7 +199,7 @@ public partial class Collection {
         return false;
     }
 
-    public string FieldText(string body, int kid) {
+    public string? FieldText(string body, int kid) {
         if (kid == 0 || body == null || body.Length < 2 || (body[0] & 255) != 66) { return null; }
         int slen = body.Length;
         int p = 1;
@@ -247,11 +247,11 @@ public partial class Collection {
         return 0;
     }
 
-    public JsonValue ReadValPtr(nint basePtr, int p, int end, out int np) {
+    public JsonValue? ReadValPtr(nint basePtr, int p, int end, out int np) {
         return this.ReadValPtrDepth(basePtr, p, end, out np, 0);
     }
 
-    private JsonValue ReadValPtrDepth(nint basePtr, int p, int end, out int np, int depth) {
+    private JsonValue? ReadValPtrDepth(nint basePtr, int p, int end, out int np, int depth) {
         np = p;
         if (p < 0 || p >= end || depth > Collection.MAX_DECODE_DEPTH) { return null; }
         int tag = Collection.PeekB(basePtr + p);
@@ -293,7 +293,7 @@ public partial class Collection {
             if (c < 0L || c > (long)(end - p)) { return null; }
             JsonValue a = JsonValue.NewArray();
             for (int i = 0; i < (int)c; i = i + 1) {
-                JsonValue v = this.ReadValPtrDepth(basePtr, p, end, out p, depth + 1);
+                JsonValue? v = this.ReadValPtrDepth(basePtr, p, end, out p, depth + 1);
                 if (v == null) { return null; }
                 a.Append(v);
             }
@@ -307,7 +307,7 @@ public partial class Collection {
             for (int i = 0; i < (int)c; i = i + 1) {
                 long k = Collection.ReadVarIntRaw(basePtr, ref p, end);
                 if (k < 0) { return null; }
-                JsonValue v = this.ReadValPtrDepth(basePtr, p, end, out p, depth + 1);
+                JsonValue? v = this.ReadValPtrDepth(basePtr, p, end, out p, depth + 1);
                 if (v == null) { return null; }
                 obj.Set(this.KeyName((int)k), v);
             }
@@ -460,7 +460,7 @@ public partial class Collection {
     internal static string PtrGetString(nint basePtr, int offset, int len) {
         if (len <= 0) { return ""; }
         Span<byte> sp = new Span<byte>(basePtr + (nint)offset, len);
-        byte[] buf = new byte[len];
+        byte[]? buf = new byte[len];
         for (int i = 0; i < len; i = i + 1) { buf[i] = sp[i]; }
         return Buffer.GetString(buf, 0, len);
     }

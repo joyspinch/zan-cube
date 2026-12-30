@@ -186,8 +186,8 @@ public partial class RecordTable {
 
     // 打开已有 ZTAB v2 文件时一次性解压至 directBuf 并扫描墓碑（零逐行磁盘读）
     internal bool LoadCompactDataLocked(long compBytes) {
-        if (this.schema == null || this.file == null || !this.file.IsOpen()) { return false; }
-        int rbytes = this.schema.rowBytes;
+        if (this.schema == null || this.file == null || !this.file!.IsOpen()) { return false; }
+        int rbytes = this.schema!.rowBytes;
         int total = this.totalRows;
         if (total == 0) {
             this.isCompactOnDisk = true;
@@ -200,9 +200,9 @@ public partial class RecordTable {
         int rawBytes = (int)rawBytesL;
         int cLen = (int)compBytes;
         ByteBuffer cbuf = ByteBuffer.Alloc(cLen);
-        ByteBuffer dbuf = null;
+        ByteBuffer? dbuf = null;
         try {
-            if (this.file.ReadRaw(this.dataOffset, cbuf.Raw(), cLen) != cLen) {
+            if (this.file!.ReadRaw(this.dataOffset, cbuf.Raw(), cLen) != cLen) {
                 return false;
             }
             int capRows = total + 64;
@@ -216,16 +216,16 @@ public partial class RecordTable {
                 allocBytes = rawBytesL;
             }
             dbuf = ByteBuffer.Alloc((int)allocBytes);
-            if (!RecordTable.ZBitDecode(cbuf.Raw(), cLen, dbuf.Raw(), rawBytes)) {
-                dbuf.Free();
+            if (!RecordTable.ZBitDecode(cbuf.Raw(), cLen, dbuf!.Raw(), rawBytes)) {
+                dbuf!.Free();
                 dbuf = null;
                 return false;
             }
-            dbuf.SetLength(rawBytes);
+            dbuf!.SetLength(rawBytes);
             this.DirectBufResetLocked();
             this.directBuf = dbuf;
             dbuf = null;
-            this.directPtr = this.directBuf.Raw();
+            this.directPtr = this.directBuf!.Raw();
             this.directRows = total;
             this.directCapRows = capRows;
             this.isCompactOnDisk = true;
@@ -249,8 +249,8 @@ public partial class RecordTable {
         ByteBuffer h = ByteBuffer.Alloc(HEADER_SIZE);
         h.WriteRaw(MAGIC_TAB, 4);
         h.WriteU32((long)ver);
-        h.WriteU32((long)this.schema.rowBytes);
-        h.WriteU32((long)this.schema.columns.Count);
+        h.WriteU32((long)this.schema!.rowBytes);
+        h.WriteU32((long)this.schema!.columns.Count);
         h.WriteU64((long)this.totalRows);
         h.WriteU64((long)this.activeRows);
         h.WriteU64(64L);
@@ -259,7 +259,7 @@ public partial class RecordTable {
         h.WriteU64(compBytes);
         Mutex.Lock(this.ioMtx);
         try {
-            this.RequireIo(this.file.WriteAt(0, h.Raw(), HEADER_SIZE) == HEADER_SIZE, "write table header", this.file);
+            this.RequireIo(this.file!.WriteAt(0, h.Raw(), HEADER_SIZE) == HEADER_SIZE, "write table header", this.file);
         } finally {
             Mutex.Unlock(this.ioMtx);
             h.Free();
@@ -272,7 +272,7 @@ public partial class RecordTable {
     internal bool WriteCompactSnapshotLocked(bool atomicTemp) {
         if (this.beforePersistenceIo != null || this.cipher != null || this.schema == null) { return false; }
         if (this.directPtr == (nint)0 || this.directRows != this.totalRows || this.totalRows <= 0) { return false; }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         long rawBytesL = (long)this.totalRows * (long)rbytes;
         if (rawBytesL <= 0L || rawBytesL > 268435456L) { return false; }
         int rawBytes = (int)rawBytesL;
@@ -287,13 +287,13 @@ public partial class RecordTable {
             if (!atomicTemp) {
                 Mutex.Lock(this.ioMtx);
                 try {
-                    this.RequireIo(this.file.WriteAt(this.dataOffset, encoded.Raw(), compLen) == compLen, "write compact bulk data", this.file);
+                    this.RequireIo(this.file!.WriteAt(this.dataOffset, encoded.Raw(), compLen) == compLen, "write compact bulk data", this.file);
                     long targetSize = this.dataOffset + (long)compLen;
-                    if (this.file.Size() != targetSize) {
-                        this.RequireIo(this.file.Truncate(targetSize), "truncate compact table", this.file);
+                    if (this.file!.Size() != targetSize) {
+                        this.RequireIo(this.file!.Truncate(targetSize), "truncate compact table", this.file);
                     }
                     if (this.durability == RecordTable.DUR_SYNC) {
-                        this.RequireIo(this.file.Sync(), "sync compact bulk data", this.file);
+                        this.RequireIo(this.file!.Sync(), "sync compact bulk data", this.file);
                     }
                 } finally {
                     Mutex.Unlock(this.ioMtx);
@@ -302,7 +302,7 @@ public partial class RecordTable {
                 if (this.durability == RecordTable.DUR_SYNC) {
                     Mutex.Lock(this.ioMtx);
                     try {
-                        this.RequireIo(this.file.Sync(), "sync compact header", this.file);
+                        this.RequireIo(this.file!.Sync(), "sync compact header", this.file);
                     } finally {
                         Mutex.Unlock(this.ioMtx);
                     }
@@ -316,15 +316,15 @@ public partial class RecordTable {
             // 原子快照重写（Checkpoint 路径）：写 .tmp -> Sync -> Move -> 重新打开
             string tmpPath = this.tabPath + ".tmp";
             if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
-            PageFile tmpPf = PageFile.Open(tmpPath);
+            PageFile? tmpPf = PageFile.Open(tmpPath);
             if (tmpPf == null || !tmpPf.IsOpen()) { return false; }
-            ByteBuffer sb = this.schema.Serialize();
+            ByteBuffer? sb = this.schema!.Serialize();
             ByteBuffer hdr = ByteBuffer.Alloc(HEADER_SIZE);
             try {
                 hdr.WriteRaw(MAGIC_TAB, 4);
                 hdr.WriteU32((long)VERSION_COMPACT);
                 hdr.WriteU32((long)rbytes);
-                hdr.WriteU32((long)this.schema.columns.Count);
+                hdr.WriteU32((long)this.schema!.columns.Count);
                 hdr.WriteU64((long)this.totalRows);
                 hdr.WriteU64((long)this.activeRows);
                 hdr.WriteU64(64L);
@@ -332,9 +332,9 @@ public partial class RecordTable {
                 hdr.WriteU64(this.dataOffset);
                 hdr.WriteU64((long)compLen);
 
-                int sbytes = sb.Length();
+                int sbytes = sb!.Length();
                 this.RequireIo(tmpPf.WriteAt(0L, hdr.Raw(), HEADER_SIZE) == HEADER_SIZE, "write compact tmp header", tmpPf);
-                this.RequireIo(tmpPf.WriteAt(64L, sb.Raw(), sbytes) == sbytes, "write compact tmp schema", tmpPf);
+                this.RequireIo(tmpPf.WriteAt(64L, sb!.Raw(), sbytes) == sbytes, "write compact tmp schema", tmpPf);
                 this.RequireIo(tmpPf.WriteAt(this.dataOffset, encoded.Raw(), compLen) == compLen, "write compact tmp data", tmpPf);
                 this.RequireIo(tmpPf.Sync(), "sync compact tmp table", tmpPf);
                 tmpPf.Close();
@@ -342,11 +342,11 @@ public partial class RecordTable {
 
                 Mutex.Lock(this.ioMtx);
                 try {
-                    this.file.Close();
+                    this.file!.Close();
                     if (File.Exists(this.tabPath)) { File.Delete(this.tabPath); }
                     File.Move(tmpPath, this.tabPath);
                     this.file = PageFile.OpenExisting(this.tabPath);
-                    this.RequireIo(this.file != null && this.file.IsOpen(), "reopen compact table", this.file);
+                    this.RequireIo(this.file != null && this.file!.IsOpen(), "reopen compact table", this.file);
                 } finally {
                     Mutex.Unlock(this.ioMtx);
                 }
@@ -360,7 +360,7 @@ public partial class RecordTable {
                 throw;
             } finally {
                 hdr.Free();
-                sb.Free();
+                sb!.Free();
             }
         } finally {
             encoded.Free();
@@ -374,43 +374,43 @@ public partial class RecordTable {
             this.isCompactOnDisk = false;
             return;
         }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int rows = this.directRows;
         long rawBytesL = (long)rows * (long)rbytes;
         string tmpPath = this.tabPath + ".rawtmp";
         if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
-        PageFile tmpPf = PageFile.Open(tmpPath);
+        PageFile? tmpPf = PageFile.Open(tmpPath);
         this.RequireIo(tmpPf != null && tmpPf.IsOpen(), "open raw materialize tmp", tmpPf);
-        ByteBuffer sb = this.schema.Serialize();
+        ByteBuffer? sb = this.schema!.Serialize();
         ByteBuffer hdr = ByteBuffer.Alloc(HEADER_SIZE);
         try {
             hdr.WriteRaw(MAGIC_TAB, 4);
             hdr.WriteU32((long)VERSION);
             hdr.WriteU32((long)rbytes);
-            hdr.WriteU32((long)this.schema.columns.Count);
+            hdr.WriteU32((long)this.schema!.columns.Count);
             hdr.WriteU64((long)this.totalRows);
             hdr.WriteU64((long)this.activeRows);
             hdr.WriteU64(64L);
             hdr.WriteU64(this.dataOffset - 64L);
             hdr.WriteU64(this.dataOffset);
             hdr.WriteU64(0L);
-            int sbytes = sb.Length();
-            this.RequireIo(tmpPf.WriteAt(0L, hdr.Raw(), HEADER_SIZE) == HEADER_SIZE, "write raw tmp header", tmpPf);
-            this.RequireIo(tmpPf.WriteAt(64L, sb.Raw(), sbytes) == sbytes, "write raw tmp schema", tmpPf);
+            int sbytes = sb!.Length();
+            this.RequireIo(tmpPf!.WriteAt(0L, hdr.Raw(), HEADER_SIZE) == HEADER_SIZE, "write raw tmp header", tmpPf!);
+            this.RequireIo(tmpPf!.WriteAt(64L, sb!.Raw(), sbytes) == sbytes, "write raw tmp schema", tmpPf!);
             if (rawBytesL > 0L) {
-                this.RequireIo(tmpPf.WriteAt(this.dataOffset, this.directPtr, (int)rawBytesL) == (int)rawBytesL, "write raw tmp data", tmpPf);
+                this.RequireIo(tmpPf!.WriteAt(this.dataOffset, this.directPtr, (int)rawBytesL) == (int)rawBytesL, "write raw tmp data", tmpPf!);
             }
-            this.RequireIo(tmpPf.Sync(), "sync raw tmp table", tmpPf);
-            tmpPf.Close();
+            this.RequireIo(tmpPf!.Sync(), "sync raw tmp table", tmpPf!);
+            tmpPf!.Close();
             tmpPf = null;
 
             Mutex.Lock(this.ioMtx);
             try {
-                this.file.Close();
+                this.file!.Close();
                 if (File.Exists(this.tabPath)) { File.Delete(this.tabPath); }
                 File.Move(tmpPath, this.tabPath);
                 this.file = PageFile.OpenExisting(this.tabPath);
-                this.RequireIo(this.file != null && this.file.IsOpen(), "reopen materialized table", this.file);
+                this.RequireIo(this.file != null && this.file!.IsOpen(), "reopen materialized table", this.file);
             } finally {
                 Mutex.Unlock(this.ioMtx);
             }
@@ -423,7 +423,7 @@ public partial class RecordTable {
             throw;
         } finally {
             hdr.Free();
-            sb.Free();
+            sb!.Free();
         }
     }
 }

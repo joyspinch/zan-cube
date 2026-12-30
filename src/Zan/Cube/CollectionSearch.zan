@@ -8,14 +8,14 @@ namespace Zan.Cube;
 public class CollectionSearch {
     public const int BATCH_ROWS = 256;
     public const long BATCH_BYTES = 4194304;
-    private ZanStore kv;
+    private ZanStore? kv;
     private string prefix;
     private Dictionary<string, CollectionSearchState> states;
     private string catalogBody;
     private List<JsonValue> catalog;
     private nint smtx;
 
-    public CollectionSearch(ZanStore kv, string name) {
+    public CollectionSearch(ZanStore? kv, string name) {
         this.kv = kv;
         this.prefix = "q:" + name + ":";
         this.states = new Dictionary<string, CollectionSearchState>();
@@ -101,15 +101,15 @@ public class CollectionSearch {
         Mutex.Lock(this.smtx);
         try {
         foreach (string ck in this.states) {
-            CollectionSearchState st = null;
+            CollectionSearchState st;
             if (!this.states.TryGetValue(ck, out st) || st == null) { continue; }
             string headKey = this.IndexPrefix(st.kind, st.field) + "snapshot";
-            string raw = this.kv.Get(headKey);
+            string raw = this.kv!.Get(headKey);
             if (raw == "") {
                 problems.Add(headKey + " missing for a loaded index");
                 continue;
             }
-            JsonValue head = null;
+            JsonValue? head = null;
             try {
                 head = JsonValue.Parse(raw);
             } catch (Exception _ex) {
@@ -126,7 +126,7 @@ public class CollectionSearch {
             string snapGen = head.Str("generation", "");
             string ip = this.IndexPrefix(st.kind, st.field);
             List<KvEntry> rows = new List<KvEntry>();
-            this.kv.ScanPrefix(ip + "snap:" + snapGen + ":", 0, rows);
+            this.kv!.ScanPrefix(ip + "snap:" + snapGen + ":", 0, rows);
             if (rows.Count != batches) {
                 problems.Add(ip + "snap batch rows " + Convert.ToString(rows.Count)
                 + " != declared " + Convert.ToString(batches));
@@ -154,7 +154,7 @@ public class CollectionSearch {
     public List<JsonValue> Definitions() {
         if (this.smtx != 0) { Mutex.Lock(this.smtx); }
         try {
-            string body = this.kv.Get(this.prefix + "catalog");
+            string body = this.kv!.Get(this.prefix + "catalog");
             if (body == null) { body = ""; }
             if (body == this.catalogBody) { return this.catalog; }
             List<JsonValue> defs = new List<JsonValue>();
@@ -182,7 +182,7 @@ public class CollectionSearch {
         return result;
     }
     public void Finish() {
-        if (!this.kv.Commit()) { this.kv.Rollback(); throw new IOException(this.kv.GetError()); }
+        if (!this.kv!.Commit()) { this.kv!.Rollback(); throw new IOException(this.kv!.GetError()); }
     }
     public void WriteRows(List<KvEntry> rows) {
         int from = 0;
@@ -195,11 +195,11 @@ public class CollectionSearch {
                 bytes = bytes + next;
                 to = to + 1;
             }
-            this.kv.Begin();
+            this.kv!.Begin();
             try {
-                for (int i = from; i < to; i = i + 1) { this.kv.Put(rows[i].key, rows[i].val); }
+                for (int i = from; i < to; i = i + 1) { this.kv!.Put(rows[i].key, rows[i].val); }
                 Finish();
-            } catch (Exception _ex) { this.kv.Rollback(); throw; }
+            } catch (Exception _ex) { this.kv!.Rollback(); throw; }
             from = to;
         }
     }
@@ -219,7 +219,7 @@ public class CollectionSearch {
             dead.Clear();
             last[0] = null;
             visited[0] = 0;
-            this.kv.Scan(cursor, (string key, string value) => {
+            this.kv!.Scan(cursor, (string key, string value) => {
                 if (!key.StartsWith(ip)) { return false; }
                 last[0] = key;
                 visited[0] = visited[0] + 1;
@@ -231,11 +231,11 @@ public class CollectionSearch {
             });
             if (visited[0] == 0) { break; }
             if (dead.Count > 0) {
-                this.kv.Begin();
+                this.kv!.Begin();
                 try {
-                    for (int i = 0; i < dead.Count; i = i + 1) { this.kv.Delete(dead[i]); }
+                    for (int i = 0; i < dead.Count; i = i + 1) { this.kv!.Delete(dead[i]); }
                     Finish();
-                } catch (Exception _ex) { this.kv.Rollback(); throw; }
+                } catch (Exception _ex) { this.kv!.Rollback(); throw; }
             }
             cursor = last[0] + "\u0001";
         }
@@ -251,17 +251,17 @@ public class CollectionSearch {
             string prefix = prefixes[i];
             while (true) {
                 dead.Clear();
-                this.kv.Scan(prefix, (string key, string value) => {
+                this.kv!.Scan(prefix, (string key, string value) => {
                     if (!key.StartsWith(prefix)) { return false; }
                     dead.Add(key);
                     return dead.Count < CollectionSearch.BATCH_ROWS;
                 });
                 if (dead.Count == 0) { break; }
-                this.kv.Begin();
+                this.kv!.Begin();
                 try {
-                    for (int j = 0; j < dead.Count; j = j + 1) { this.kv.Delete(dead[j]); }
+                    for (int j = 0; j < dead.Count; j = j + 1) { this.kv!.Delete(dead[j]); }
                     Finish();
-                } catch (Exception _ex) { this.kv.Rollback(); throw; }
+                } catch (Exception _ex) { this.kv!.Rollback(); throw; }
             }
         }
     }
@@ -288,7 +288,7 @@ public class CollectionSearch {
         RequireCommitted();
         CollectionSearch.CheckField(field);
         string defKey = DefinitionKey(kind, field);
-        string oldBody = this.kv.Get(defKey);
+        string oldBody = this.kv!.Get(defKey);
         if (oldBody.Length > 0) {
             JsonValue oldDef = CollectionSearch.ParseMetaJson(oldBody, "invalid search index definition");
             CollectionSearch.CheckDefinition(oldDef);
@@ -298,7 +298,7 @@ public class CollectionSearch {
                 if (TextTokenizer.ImportState(previous).Fingerprint() == TextTokenizer.ImportState(config).Fingerprint()) { return; }
             } else if (previous.ToJson() == config.ToJson()) { return; }
         }
-        string generation = CollectionSearch.RevisionKey(this.kv.GetRevision() + 1);
+        string generation = CollectionSearch.RevisionKey(this.kv!.GetRevision() + 1);
         JsonValue def = JsonValue.NewObject();
         def.PutInt("format", 1);
         def.PutStr("status", "ready");
@@ -312,7 +312,7 @@ public class CollectionSearch {
         try {
             BuildInputs(collection, state);
             JsonValue snapshot = StageCheckpoint(collection, state, generation);
-            state.applied = this.kv.GetRevision() + 1;
+            state.applied = this.kv!.GetRevision() + 1;
             snapshot.Set("revision", JsonValue.NewInt(state.applied));
             List<JsonValue> old = Definitions();
             JsonValue catalog = JsonValue.NewArray();
@@ -323,14 +323,14 @@ public class CollectionSearch {
             }
             catalog.Append(def.Clone());
             state.checkpoint = snapshot.ToJson();
-            this.kv.Begin();
-            this.kv.Put(this.prefix + "catalog", catalog.ToJson());
-            this.kv.Put(defKey, body);
-            this.kv.Put(ip + "last", Convert.ToString(state.applied));
-            this.kv.Put(ip + "snapshot", state.checkpoint);
+            this.kv!.Begin();
+            this.kv!.Put(this.prefix + "catalog", catalog.ToJson());
+            this.kv!.Put(defKey, body);
+            this.kv!.Put(ip + "last", Convert.ToString(state.applied));
+            this.kv!.Put(ip + "snapshot", state.checkpoint);
             Finish();
         } catch (Exception _ex) {
-            this.kv.Rollback();
+            this.kv!.Rollback();
             DiscardGeneration(state, generation, true);
             throw;
         }
@@ -349,12 +349,12 @@ public class CollectionSearch {
         string data = DataPrefix(state);
         while (true) {
             List<KvEntry> docs = new List<KvEntry>();
-            this.kv.ScanRange(start, end, CollectionSearch.BATCH_ROWS, docs);
+            this.kv!.ScanRange(start, end, CollectionSearch.BATCH_ROWS, docs);
             if (docs.Count == 0) { break; }
             List<KvEntry> rows = new List<KvEntry>();
             for (int i = 0; i < docs.Count; i = i + 1) {
                 int id = Collection.IdOfKey(docs[i].key);
-                JsonValue value = collection.FieldOf(docs[i].val, kid);
+                JsonValue? value = collection.FieldOf(docs[i].val, kid);
                 if (value != null && !value.IsNull()) {
                     if (state.kind == "text" && !value.IsString()) {
                         throw new ArgumentException("text index requires string values");
@@ -374,7 +374,7 @@ public class CollectionSearch {
         }
     }
 
-    public static float[] ReadVector(JsonValue value, VectorIndexOptions options) {
+    public static float[] ReadVector(JsonValue value, VectorIndexOptions? options) {
         if (value == null || options == null || !value.IsArray() || value.Count() != options.dimensions) {
             throw new ArgumentException("vector dimensions do not match index");
         }
@@ -412,9 +412,9 @@ public class CollectionSearch {
     }
 
     // 同批多次更新同一 id 只保留最终输入，回滚不会污染常驻索引。
-    public void Stage(int id, JsonValue doc) {
+    public void Stage(int id, JsonValue? doc) {
         List<JsonValue> defs = Definitions();
-        long revision = this.kv.GetRevision() + 1;
+        long revision = this.kv!.GetRevision() + 1;
         for (int i = 0; i < defs.Count; i = i + 1) {
             string field = defs[i].Str("field", "");
             string kind = defs[i].Str("type", "");
@@ -426,20 +426,20 @@ public class CollectionSearch {
             string ip = IndexPrefix(kind, field);
             if (kind != "vector") {
                 string dataKey = ip + "data:" + generation + ":" + Collection.PadId(id);
-                if (value == null || value.IsNull()) { this.kv.Delete(dataKey); }
-                else { this.kv.Put(dataKey, value.ToJson()); }
+                if (value == null || value.IsNull()) { this.kv!.Delete(dataKey); }
+                else { this.kv!.Put(dataKey, value.ToJson()); }
             }
-            this.kv.Put(ip + "journal:" + CollectionSearch.RevisionKey(revision) + ":" + Collection.PadId(id), change.ToJson());
-            this.kv.Put(ip + "last", Convert.ToString(revision));
+            this.kv!.Put(ip + "journal:" + CollectionSearch.RevisionKey(revision) + ":" + Collection.PadId(id), change.ToJson());
+            this.kv!.Put(ip + "last", Convert.ToString(revision));
         }
     }
     public void Apply(CollectionSearchState state, int id, JsonValue value) {
         if (state.kind == "text") {
-            if (value.IsNull()) { state.text.Remove(id); }
-            else { state.text.Add(id, value.AsString("")); }
+            if (value.IsNull()) { state.text!.Remove(id); }
+            else { state.text!.Add(id, value.AsString("")); }
         } else {
-            if (value.IsNull()) { state.vector.Remove(id); }
-            else { state.vector.Add(id, CollectionSearch.ReadVector(value, state.options)); }
+            if (value.IsNull()) { state.vector!.Remove(id); }
+            else { state.vector!.Add(id, CollectionSearch.ReadVector(value, state.options)); }
         }
     }
 
@@ -448,21 +448,21 @@ public class CollectionSearch {
         Mutex.Lock(this.smtx);
         try {
         CollectionSearch.CheckField(field);
-        string defBody = this.kv.Get(DefinitionKey(kind, field));
+        string defBody = this.kv!.Get(DefinitionKey(kind, field));
         if (defBody.Length == 0) { throw new InvalidOperationException("search index does not exist: " + field); }
         JsonValue def = CollectionSearch.ParseMetaJson(defBody, "invalid search index definition");
         CollectionSearch.CheckDefinition(def);
         JsonValue config = def.Get("options");
         string generation = def.Str("generation", "");
         string cacheKey = kind + ":" + field;
-        CollectionSearchState state = null;
-        this.states.TryGetValue(cacheKey, out state);
+        CollectionSearchState state;
+        bool hasState = this.states.TryGetValue(cacheKey, out state);
         string ip = IndexPrefix(kind, field);
-        string snapshotBody = this.kv.Get(ip + "snapshot");
-        if (state != null && (state.definition != defBody || state.checkpoint != snapshotBody)) { state = null; }
-        long revision = Collection.ParseI64(this.kv.Get(ip + "last"));
-        if (revision < 0 || revision > this.kv.GetRevision()) { throw new IOException("invalid search revision"); }
-        if (state == null) {
+        string snapshotBody = this.kv!.Get(ip + "snapshot");
+        bool needRebuild = !hasState || state == null || (state.definition != defBody || state.checkpoint != snapshotBody);
+        long revision = Collection.ParseI64(this.kv!.Get(ip + "last"));
+        if (revision < 0 || revision > this.kv!.GetRevision()) { throw new IOException("invalid search revision"); }
+        if (needRebuild) {
             this.states.Remove(cacheKey);
             if (snapshotBody.Length == 0) { throw new IOException("missing search checkpoint; rebuild required"); }
             state = new CollectionSearchState(field, kind, defBody, generation);
@@ -493,20 +493,20 @@ public class CollectionSearch {
                 if (!rootOpts.Equals(state.options)) {
                     throw new IOException("checkpoint vector options differ from index definition");
                 }
-                state.vector = new VectorIndex(state.options);
+                state.vector = new VectorIndex(state.options!);
                 for (int i = 0; i < (int)batchCount; i = i + 1) {
-                    string payload = this.kv.Get(ip + "snap:" + snapshotGeneration + ":" + Collection.PadId(i));
+                    string payload = this.kv!.Get(ip + "snap:" + snapshotGeneration + ":" + Collection.PadId(i));
                     if (payload.Length == 0) { throw new IOException("incomplete search checkpoint"); }
-                    state.vector.ImportBatch(payload);
+                    state.vector!.ImportBatch(payload);
                 }
-                state.vector.ImportFinish((int)CollectionSearch.Number(root, "entry"),
+                state.vector!.ImportFinish((int)CollectionSearch.Number(root, "entry"),
                 (int)CollectionSearch.Number(root, "maxLevel"),
                 (int)CollectionSearch.Number(root, "rng"), rowCount);
             } else {
                 // v1：行内 JSON 状态，文本与向量共用（旧库兼容读）。
                 JsonValue rows = JsonValue.NewArray();
                 for (int i = 0; i < (int)rowCount; i = i + 1) {
-                    string row = this.kv.Get(ip + "snap:" + snapshotGeneration + ":" + Collection.PadId(i));
+                    string row = this.kv!.Get(ip + "snap:" + snapshotGeneration + ":" + Collection.PadId(i));
                     if (row.Length == 0) { throw new IOException("incomplete search checkpoint"); }
                     rows.Append(CollectionSearch.ParseMetaJson(row, "invalid search checkpoint row"));
                 }
@@ -520,7 +520,7 @@ public class CollectionSearch {
                 } else {
                     state.options = VectorIndexOptions.FromJson(config);
                     VectorIndexOptions rootOpts = VectorIndexOptions.FromJson(root.Get("options"));
-                    if (!rootOpts.Equals(state.options)) {
+                    if (!rootOpts.Equals(state.options!)) {
                         throw new IOException("checkpoint vector options differ from index definition");
                     }
                     state.vector = VectorIndex.ImportState(root);
@@ -532,7 +532,7 @@ public class CollectionSearch {
             string start = journal + CollectionSearch.RevisionKey(state.applied + 1);
             CollectionSearchState loading = state;
             try {
-                this.kv.Scan(start, (string key, string body) => {
+                this.kv!.Scan(start, (string key, string body) => {
                     if (!key.StartsWith(journal)) { return false; }
                     JsonValue change = JsonValue.Parse(body);
                     JsonValue val = change.Get("value");
@@ -552,51 +552,51 @@ public class CollectionSearch {
     }
 
     public void RequireCommitted() {
-        if (this.kv.InTransaction()) { throw new InvalidOperationException("search maintenance and queries require committed state"); }
+        if (this.kv!.InTransaction()) { throw new InvalidOperationException("search maintenance and queries require committed state"); }
     }
-    public List<Bm25Hit> Text(string field, string query, int k, Bm25Filter filter) {
+    public List<Bm25Hit> Text(string field, string query, int k, Bm25Filter? filter) {
         RequireCommitted();
-        return Load("text", field).text.SearchFiltered(query, k, filter);
+        return Load("text", field).text!.SearchFiltered(query, k, filter);
     }
-    public List<VectorHit> Vector(string field, float[] query, int k, int efSearch, bool exact, VectorFilter filter) {
+    public List<VectorHit> Vector(string field, float[]? query, int k, int efSearch, bool exact, VectorFilter? filter) {
         RequireCommitted();
-        VectorIndex index = Load("vector", field).vector;
-        if (exact && index.IsQuantized()) {
+        VectorIndex? index = Load("vector", field).vector;
+        if (exact && index!.IsQuantized()) {
             throw new ArgumentException("quantized vector index has no exact scan; rebuild with quantize disabled");
         }
-        if (exact) { return index.SearchExactFiltered(query, k, filter); }
-        return index.SearchFiltered(query, k, efSearch, filter);
+        if (exact) { return index!.SearchExactFiltered(query, k, filter); }
+        return index!.SearchFiltered(query, k, efSearch, filter);
     }
 
     // 两段式重打分（刀3b）：量化索引近似召回后从文档行取原向量
     // 精排。精排 source 与检查点导出同模式——文档行点查
     // （tag 11 float32 数组经指针/字符串解码）→ ReadVector。
     // 非量化索引转发普通搜索（其距离本就精确）。
-    public List<VectorHit> VectorRescore(Collection collection, string field, float[] query, int k, int efSearch, VectorFilter filter) {
+    public List<VectorHit> VectorRescore(Collection collection, string field, float[] query, int k, int efSearch, VectorFilter? filter) {
         RequireCommitted();
         CollectionSearchState state = Load("vector", field);
-        VectorIndex index = state.vector;
-        if (!index.IsQuantized()) { return index.SearchFiltered(query, k, efSearch, filter); }
+        VectorIndex? index = state.vector;
+        if (!index!.IsQuantized()) { return index!.SearchFiltered(query, k, efSearch, filter); }
         int kid = collection.KeyIdOf(field);
         if (kid == 0) {
             throw new ArgumentException("vector field is not part of the collection schema");
         }
-        ZanStore store = this.kv;
-        int dims = state.options.dimensions;
+        ZanStore? store = this.kv;
+        int dims = state.options!.dimensions;
         VectorSource source = (int id) => {
-            string body = store.Get(collection.DocKey(id));
+            string body = store!.Get(collection.DocKey(id));
             if (body == null || body.Length == 0) { return null; }
             // 刀10：tag 11 行直读优先，其余形态回退权威通道，语义不变。
             float[] fast;
             if (collection.FieldF32(body, kid, dims, out fast) == 1) { return fast; }
-            JsonValue value = collection.FieldOf(body, kid);
+            JsonValue? value = collection.FieldOf(body, kid);
             if (value == null || value.IsNull()) { return null; }
-            return CollectionSearch.ReadVector(value, state.options);
+            return CollectionSearch.ReadVector(value, state.options!);
         };
-        return index.SearchRescoreFiltered(query, k, efSearch, filter, source);
+        return index!.SearchRescoreFiltered(query, k, efSearch, filter, source);
     }
     public List<HybridHit> Hybrid(string textField, string query, string vectorField, float[] vector, int k,
-    int efSearch, Bm25Filter textFilter, VectorFilter vectorFilter) {
+    int efSearch, Bm25Filter? textFilter, VectorFilter? vectorFilter) {
         RequireCommitted();
         List<HybridHit> result = new List<HybridHit>();
         if (k <= 0) { return result; }
@@ -642,7 +642,7 @@ public class CollectionSearch {
         if (state.kind == "vector") { return StageVectorCheckpoint(collection, state, generation); }
         // —— 文本代 v1：原有 JSON 行通道不变 ——
         string ip = IndexPrefix(state.kind, state.field);
-        JsonValue root = state.text.ExportState();
+        JsonValue root = state.text!.ExportState();
         JsonValue rows = root.Get("docs");
         if (rows == null) { rows = JsonValue.NewNull(); }
         List<KvEntry> batch = new List<KvEntry>();
@@ -677,30 +677,30 @@ public class CollectionSearch {
     public JsonValue StageVectorCheckpoint(Collection collection, CollectionSearchState state, string generation) {
         string ip = IndexPrefix(state.kind, state.field);
         JsonValue root = JsonValue.NewObject();
-        root.Put("options", state.vector.Options().ToJson());
-        root.PutInt("entry", state.vector.entry);
-        root.PutInt("maxLevel", state.vector.maxLevel);
-        root.PutInt("rng", (int)state.vector.randomState);
+        root.Put("options", state.vector!.Options().ToJson());
+        root.PutInt("entry", state.vector!.entry);
+        root.PutInt("maxLevel", state.vector!.maxLevel);
+        root.PutInt("rng", (int)state.vector!.randomState);
         List<KvEntry> rows = new List<KvEntry>();
         // 量化模式 float 块不驻留：原向量经 source 现场从文档行取
         // 回（active 槽逐个点查），墓碑槽由导出层写全零记录。
         int kid = collection.KeyIdOf(state.field);
-        ZanStore store = this.kv;
-        state.vector.ExportBatches((string payload) => {
+        ZanStore? store = this.kv;
+        state.vector!.ExportBatches((string payload) => {
             rows.Add(new KvEntry(ip + "snap:" + generation + ":" + Collection.PadId(rows.Count), payload));
         }, 1048576, (int id) => {
-            string body = store.Get(collection.DocKey(id));
+            string body = store!.Get(collection.DocKey(id));
             if (body == null || body.Length == 0) {
                 throw new IOException("checkpoint vector source missing document " + Convert.ToString(id));
             }
             // 刀10：tag 11 行直读优先，其余形态回退权威通道，语义不变。
             float[] fast;
-            if (collection.FieldF32(body, kid, state.options.dimensions, out fast) == 1) { return fast; }
-            JsonValue value = collection.FieldOf(body, kid);
+            if (collection.FieldF32(body, kid, state.options!.dimensions, out fast) == 1) { return fast; }
+            JsonValue? value = collection.FieldOf(body, kid);
             if (value == null || value.IsNull()) {
                 throw new IOException("checkpoint vector source missing field " + Convert.ToString(id));
             }
-            return CollectionSearch.ReadVector(value, state.options);
+            return CollectionSearch.ReadVector(value, state.options!);
         });
         WriteRows(rows);
         JsonValue snapshot = JsonValue.NewObject();
@@ -708,7 +708,7 @@ public class CollectionSearch {
         snapshot.PutStr("definition", state.definition);
         snapshot.PutInt("revision", state.applied < 0 ? 0 : state.applied);
         snapshot.PutStr("generation", generation);
-        snapshot.PutInt("count", state.vector.nodes.Count);
+        snapshot.PutInt("count", state.vector!.nodes.Count);
         snapshot.PutInt("batches", rows.Count);
         snapshot.Put("root", root);
         return snapshot;
@@ -719,16 +719,16 @@ public class CollectionSearch {
         for (int i = 0; i < defs.Count; i = i + 1) {
             CollectionSearchState state = Load(defs[i].Str("type", ""),
             defs[i].Str("field", ""));
-            string generation = CollectionSearch.RevisionKey(this.kv.GetRevision() + 1);
+            string generation = CollectionSearch.RevisionKey(this.kv!.GetRevision() + 1);
             try {
                 JsonValue snapshot = StageCheckpoint(collection, state, generation);
                 string checkpoint = snapshot.ToJson();
-                this.kv.Begin();
-                this.kv.Put(IndexPrefix(state.kind, state.field) + "snapshot", checkpoint);
+                this.kv!.Begin();
+                this.kv!.Put(IndexPrefix(state.kind, state.field) + "snapshot", checkpoint);
                 Finish();
                 state.checkpoint = checkpoint;
             } catch (Exception _ex) {
-                this.kv.Rollback();
+                this.kv!.Rollback();
                 DiscardGeneration(state, generation, false);
                 throw;
             }
@@ -742,14 +742,14 @@ public class CollectionSearch {
             string kind = defs[i].Str("type", "");
             string field = defs[i].Str("field", "");
             JsonValue config = defs[i].Get("options");
-            string generation = CollectionSearch.RevisionKey(this.kv.GetRevision() + 1);
+            string generation = CollectionSearch.RevisionKey(this.kv!.GetRevision() + 1);
             JsonValue def = defs[i].Clone();
             def.Set("generation", JsonValue.NewStr(generation));
             CollectionSearchState state = Create(field, kind, def.ToJson(), generation, config);
             try {
                 BuildInputs(collection, state);
                 JsonValue snapshot = StageCheckpoint(collection, state, generation);
-                state.applied = this.kv.GetRevision() + 1;
+                state.applied = this.kv!.GetRevision() + 1;
                 snapshot.Set("revision", JsonValue.NewInt(state.applied));
                 JsonValue catalog = JsonValue.NewArray();
                 List<JsonValue> current = Definitions();
@@ -760,14 +760,14 @@ public class CollectionSearch {
                 }
                 string ip = IndexPrefix(kind, field);
                 state.checkpoint = snapshot.ToJson();
-                this.kv.Begin();
-                this.kv.Put(this.prefix + "catalog", catalog.ToJson());
-                this.kv.Put(DefinitionKey(kind, field), state.definition);
-                this.kv.Put(ip + "last", Convert.ToString(state.applied));
-                this.kv.Put(ip + "snapshot", state.checkpoint);
+                this.kv!.Begin();
+                this.kv!.Put(this.prefix + "catalog", catalog.ToJson());
+                this.kv!.Put(DefinitionKey(kind, field), state.definition);
+                this.kv!.Put(ip + "last", Convert.ToString(state.applied));
+                this.kv!.Put(ip + "snapshot", state.checkpoint);
                 Finish();
             } catch (Exception _ex) {
-                this.kv.Rollback();
+                this.kv!.Rollback();
                 DiscardGeneration(state, generation, true);
                 throw;
             }

@@ -20,13 +20,15 @@ public class RecordColumn {
     public string name;
     public int dataType;
     public int fixedLen; // 字节长度
-    public int offset;   // 行内字节偏移（行首 4 字节为标志区：1B flags + 3B padding）
+    public int offset;   // 行内字节偏移（行首 4 字节为标志区：1B flags + 3B NULL 位图）
+    public int colIndex; // 列序号（用于行首 24-bit NULL 位图 O(1) 读写）
 
     public RecordColumn(string name, int dataType, int fixedLen, int offset) {
         this.name = name != null ? name : "";
         this.dataType = dataType;
         this.fixedLen = fixedLen;
         this.offset = offset;
+        this.colIndex = -1;
     }
 }
 
@@ -48,10 +50,10 @@ public class RecordFieldBinding {
     public string colName;
     public int fieldIndex;
     public int dataType;
-    public RecordColumn column;
+    public RecordColumn? column;
     public bool isPk;
 
-    public RecordFieldBinding(string fieldName, string colName, int fieldIndex, int dataType, RecordColumn column, bool isPk) {
+    public RecordFieldBinding(string fieldName, string colName, int fieldIndex, int dataType, RecordColumn? column, bool isPk) {
         this.fieldName = fieldName;
         this.colName = colName;
         this.fieldIndex = fieldIndex;
@@ -65,9 +67,9 @@ public class RecordFieldBinding {
 // 支持 InnerJoin（左右均非空）与 LeftJoin（右表未匹配时为 null）
 public class RecordJoinResult {
     public RecordRow left;
-    public RecordRow right;
+    public RecordRow? right;
 
-    public RecordJoinResult(RecordRow left, RecordRow right) {
+    public RecordJoinResult(RecordRow left, RecordRow? right) {
         this.left = left;
         this.right = right;
     }
@@ -91,9 +93,9 @@ public class RecordTableEntry {
 public class RecordTxOp {
     public int opType; // 1=Add, 2=Update, 3=Delete
     public int id;
-    public RecordRow row;
+    public RecordRow? row;
 
-    public RecordTxOp(int opType, int id, RecordRow row) {
+    public RecordTxOp(int opType, int id, RecordRow? row) {
         this.opType = opType;
         this.id = id;
         this.row = row;

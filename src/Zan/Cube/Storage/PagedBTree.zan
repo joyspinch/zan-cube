@@ -29,11 +29,11 @@ public class PagedBTree {
     public static int INTERNAL_CHILDREN_OFF = 3016; // 16 + 250 * 12 = 3016; 3016 + 251 * 4 = 4020 <= 4096
 
     public string path;
-    private PageFile file;
-    private BlockCache cache;
+    private PageFile? file;
+    private BlockCache? cache;
     private bool ownsCache;
     private long cacheNs;
-    private RwLock rwlock;
+    private RwLock? rwlock;
     private bool readOnly;
 
     private int rootPageId;
@@ -59,8 +59,8 @@ public class PagedBTree {
         this.syncDirty = false;
     }
 
-    public static PagedBTree Open(string path, BlockCache sharedCache = null, long cacheNamespace = 1L,
-        long cacheBudgetBytes = 4194304L, bool readOnly = false, DbCipher cipher = null) {
+    public static PagedBTree Open(string path, BlockCache? sharedCache = null, long cacheNamespace = 1L,
+        long cacheBudgetBytes = 4194304L, bool readOnly = false, DbCipher? cipher = null) {
         if (path == null || path.Length == 0) {
             throw new ArgumentException("PagedBTree path cannot be empty");
         }
@@ -90,13 +90,13 @@ public class PagedBTree {
             bt.file = PageFile.Open(path).Protect(cipher, path, true);
         }
 
-        if (bt.file == null || !bt.file.IsOpen()) {
-            string err = bt.file == null ? "open failed" : bt.file.GetError();
+        if (bt.file == null || !bt.file!.IsOpen()) {
+            string err = bt.file == null ? "open failed" : bt.file!.GetError();
             bt.Close();
             throw new IOException("cannot open PagedBTree " + path + ": " + err);
         }
 
-        long fsize = bt.file.Size();
+        long fsize = bt.file!.Size();
         if (exists && fsize >= (long)PAGE_SIZE) {
             if (!bt.LoadMetaLocked()) {
                 bt.Close();
@@ -116,24 +116,24 @@ public class PagedBTree {
         return bt;
     }
 
-    public bool IsOpen() { return this.file != null && this.file.IsOpen(); }
+    public bool IsOpen() { return this.file != null && this.file!.IsOpen(); }
     public long Count() {
-        this.rwlock.EnterRead();
+        this.rwlock!.EnterRead();
         try { return this.entryCount; }
-        finally { this.rwlock.ExitRead(); }
+        finally { this.rwlock!.ExitRead(); }
     }
     public int Height() {
-        this.rwlock.EnterRead();
+        this.rwlock!.EnterRead();
         try { return this.height; }
-        finally { this.rwlock.ExitRead(); }
+        finally { this.rwlock!.ExitRead(); }
     }
     public int PageCount() {
-        this.rwlock.EnterRead();
+        this.rwlock!.EnterRead();
         try { return this.pageCount; }
-        finally { this.rwlock.ExitRead(); }
+        finally { this.rwlock!.ExitRead(); }
     }
-    public long CacheHits() { return this.cache != null ? this.cache.TotalHits() : 0L; }
-    public long CacheMisses() { return this.cache != null ? this.cache.TotalMisses() : 0L; }
+    public long CacheHits() { return this.cache != null ? this.cache!.TotalHits() : 0L; }
+    public long CacheMisses() { return this.cache != null ? this.cache!.TotalMisses() : 0L; }
 
     private long CacheKey(int pageId) {
         return (this.cacheNs << 32) | ((long)pageId & 4294967295L);
@@ -196,7 +196,7 @@ public class PagedBTree {
 
     private bool LoadMetaLocked() {
         byte[] meta = new byte[PAGE_SIZE];
-        int got = this.file.ReadRaw(0L, (nint)meta, PAGE_SIZE);
+        int got = this.file!.ReadRaw(0L, (nint)meta, PAGE_SIZE);
         if (got != PAGE_SIZE) { return false; }
         if (meta[0] != (byte)'Z' || meta[1] != (byte)'B' || meta[2] != (byte)'P' || meta[3] != (byte)'T') {
             return false;
@@ -226,9 +226,9 @@ public class PagedBTree {
         WriteI32(meta, 12, this.pageCount);
         WriteI64(meta, 16, this.entryCount);
         WriteI32(meta, 24, this.height);
-        int wrote = this.file.WriteAt(0L, (nint)meta, PAGE_SIZE);
+        int wrote = this.file!.WriteAt(0L, (nint)meta, PAGE_SIZE);
         if (wrote != PAGE_SIZE) {
-            throw new IOException("failed to write PagedBTree meta page: " + this.file.GetError());
+            throw new IOException("failed to write PagedBTree meta page: " + this.file!.GetError());
         }
         this.metaDirty = false;
         this.syncDirty = true;
@@ -236,11 +236,11 @@ public class PagedBTree {
 
     private void ReadPageLocked(int pageId, byte[] dst) {
         long ckey = this.CacheKey(pageId);
-        if (this.cache != null && this.cache.TryCopySlice(ckey, 0, (nint)dst, PAGE_SIZE)) {
+        if (this.cache != null && this.cache!.TryCopySlice(ckey, 0, (nint)dst, PAGE_SIZE)) {
             return;
         }
         long off = (long)pageId * (long)PAGE_SIZE;
-        int got = this.file.ReadRaw(off, (nint)dst, PAGE_SIZE);
+        int got = this.file!.ReadRaw(off, (nint)dst, PAGE_SIZE);
         if (got != PAGE_SIZE) {
             throw new IOException("failed to read PagedBTree page " + Convert.ToString(pageId));
         }
@@ -248,26 +248,26 @@ public class PagedBTree {
             ByteBuffer bb = ByteBuffer.Alloc(PAGE_SIZE);
             NativeMemory.Copy(bb.Raw(), (nint)dst, PAGE_SIZE);
             bb.SetLength(PAGE_SIZE);
-            CachePin pin = this.cache.Insert(ckey, bb);
-            if (pin != null) { this.cache.Release(pin); }
+            CachePin? pin = this.cache!.Insert(ckey, bb);
+            if (pin != null) { this.cache!.Release(pin); }
         }
     }
 
     private void WritePageLocked(int pageId, byte[] src) {
         long off = (long)pageId * (long)PAGE_SIZE;
-        int wrote = this.file.WriteAt(off, (nint)src, PAGE_SIZE);
+        int wrote = this.file!.WriteAt(off, (nint)src, PAGE_SIZE);
         if (wrote != PAGE_SIZE) {
             throw new IOException("failed to write PagedBTree page " + Convert.ToString(pageId));
         }
         this.syncDirty = true;
         if (this.cache != null) {
             long ckey = this.CacheKey(pageId);
-            this.cache.Invalidate(ckey);
+            this.cache!.Invalidate(ckey);
             ByteBuffer bb = ByteBuffer.Alloc(PAGE_SIZE);
             NativeMemory.Copy(bb.Raw(), (nint)src, PAGE_SIZE);
             bb.SetLength(PAGE_SIZE);
-            CachePin pin = this.cache.Insert(ckey, bb);
-            if (pin != null) { this.cache.Release(pin); }
+            CachePin? pin = this.cache!.Insert(ckey, bb);
+            if (pin != null) { this.cache!.Release(pin); }
         }
     }
 
@@ -579,11 +579,11 @@ public class PagedBTree {
 
     public void Insert(long key, int rowId) {
         if (this.readOnly) { throw new InvalidOperationException("PagedBTree is read-only"); }
-        this.rwlock.EnterWrite();
+        this.rwlock!.EnterWrite();
         try {
             this.InsertLocked(key, rowId);
         } finally {
-            this.rwlock.ExitWrite();
+            this.rwlock!.ExitWrite();
         }
     }
 
@@ -831,7 +831,7 @@ public class PagedBTree {
 
     public bool Delete(long key, int rowId) {
         if (this.readOnly) { throw new InvalidOperationException("PagedBTree is read-only"); }
-        this.rwlock.EnterWrite();
+        this.rwlock!.EnterWrite();
         try {
             if (this.rootPageId == 0) { return false; }
             int curId = this.rootPageId;
@@ -879,7 +879,7 @@ public class PagedBTree {
             this.metaDirty = true;
             return true;
         } finally {
-            this.rwlock.ExitWrite();
+            this.rwlock!.ExitWrite();
         }
     }
 
@@ -888,7 +888,7 @@ public class PagedBTree {
         if (this.readOnly) { throw new InvalidOperationException("PagedBTree is read-only"); }
         if (keys == null || ids == null || count <= 0) { return 0; }
         SortPairs(keys, ids, count);
-        this.rwlock.EnterWrite();
+        this.rwlock!.EnterWrite();
         try {
             if (this.rootPageId == 0) { return 0; }
             int removedTotal = 0;
@@ -967,7 +967,7 @@ public class PagedBTree {
             }
             return removedTotal;
         } finally {
-            this.rwlock.ExitWrite();
+            this.rwlock!.ExitWrite();
         }
     }
 
@@ -975,7 +975,7 @@ public class PagedBTree {
 
     public long CountRange(long lo, long hi) {
         if (lo > hi) { return 0L; }
-        this.rwlock.EnterRead();
+        this.rwlock!.EnterRead();
         try {
             if (this.rootPageId == 0) { return 0L; }
             int curId = this.rootPageId;
@@ -1010,7 +1010,7 @@ public class PagedBTree {
             }
             return total;
         } finally {
-            this.rwlock.ExitRead();
+            this.rwlock!.ExitRead();
         }
     }
 
@@ -1025,7 +1025,7 @@ public class PagedBTree {
     public List<int> RangeLimit(long lo, long hi, int maxCount) {
         List<int> res = maxCount > 0 ? new List<int>(maxCount) : new List<int>();
         if (lo > hi) { return res; }
-        this.rwlock.EnterRead();
+        this.rwlock!.EnterRead();
         try {
             if (this.rootPageId == 0) { return res; }
             int curId = this.rootPageId;
@@ -1063,7 +1063,7 @@ public class PagedBTree {
             }
             return res;
         } finally {
-            this.rwlock.ExitRead();
+            this.rwlock!.ExitRead();
         }
     }
 
@@ -1134,12 +1134,12 @@ public class PagedBTree {
 
     public void BulkLoad(long[] keys, int[] ids, int count) {
         if (this.readOnly) { throw new InvalidOperationException("PagedBTree is read-only"); }
-        this.rwlock.EnterWrite();
+        this.rwlock!.EnterWrite();
         try {
             int oldPages = this.pageCount;
             if (this.cache != null) {
                 for (int p = 1; p < oldPages; p = p + 1) {
-                    this.cache.Invalidate(this.CacheKey(p));
+                    this.cache!.Invalidate(this.CacheKey(p));
                 }
             }
             if (keys == null || ids == null || count <= 0) {
@@ -1190,7 +1190,7 @@ public class PagedBTree {
                 bufCount = bufCount + 1;
                 if (bufCount == flushChunkPages) {
                     int bytes = bufCount * PAGE_SIZE;
-                    if (this.file.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
+                    if (this.file!.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
                         throw new IOException("failed to bulk-write PagedBTree leaves");
                     }
                     bufStartPage = nextPageId;
@@ -1246,7 +1246,7 @@ public class PagedBTree {
                     bufCount = bufCount + 1;
                     if (bufCount == flushChunkPages) {
                         int bytes = bufCount * PAGE_SIZE;
-                        if (this.file.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
+                        if (this.file!.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
                             throw new IOException("failed to bulk-write PagedBTree internal pages");
                         }
                         bufStartPage = nextPageId;
@@ -1262,15 +1262,15 @@ public class PagedBTree {
 
             if (bufCount > 0) {
                 int bytes = bufCount * PAGE_SIZE;
-                if (this.file.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
+                if (this.file!.WriteAt((long)bufStartPage * (long)PAGE_SIZE, (nint)writeBuf, bytes) != bytes) {
                     throw new IOException("failed to bulk-write PagedBTree tail pages");
                 }
             }
 
             // 截断多余旧页，确保重建索引后磁盘文件体积立即收缩
             long finalBytes = (long)nextPageId * (long)PAGE_SIZE;
-            if (this.file.Size() > finalBytes) {
-                this.file.Truncate(finalBytes);
+            if (this.file!.Size() > finalBytes) {
+                this.file!.Truncate(finalBytes);
             }
 
             this.rootPageId = curLevelPages[0];
@@ -1279,46 +1279,46 @@ public class PagedBTree {
             this.height = curHeight;
             this.WriteMetaLocked();
         } finally {
-            this.rwlock.ExitWrite();
+            this.rwlock!.ExitWrite();
         }
     }
 
     public void Flush() {
         if (this.readOnly) { return; }
-        this.rwlock.EnterWrite();
+        this.rwlock!.EnterWrite();
         try {
-            if (this.file != null && this.file.IsOpen()) {
+            if (this.file != null && this.file!.IsOpen()) {
                 if (!this.metaDirty && !this.syncDirty) { return; }
                 if (this.metaDirty) { this.WriteMetaLocked(); }
-                this.file.Sync();
+                this.file!.Sync();
                 this.syncDirty = false;
             }
         } finally {
-            this.rwlock.ExitWrite();
+            this.rwlock!.ExitWrite();
         }
     }
 
     public void Close() {
         if (this.rwlock != null) {
-            this.rwlock.EnterWrite();
+            this.rwlock!.EnterWrite();
             try {
-                if (this.file != null && this.file.IsOpen()) {
+                if (this.file != null && this.file!.IsOpen()) {
                     if (!this.readOnly && this.metaDirty) { this.WriteMetaLocked(); }
-                    this.file.Close();
+                    this.file!.Close();
                 }
                 this.file = null;
                 if (this.ownsCache && this.cache != null) {
-                    this.cache.Close();
+                    this.cache!.Close();
                     this.cache = null;
                 }
             } finally {
-                this.rwlock.ExitWrite();
+                this.rwlock!.ExitWrite();
             }
-            this.rwlock.Close();
+            this.rwlock!.Close();
             this.rwlock = null;
         } else {
-            if (this.file != null) { this.file.Close(); this.file = null; }
-            if (this.ownsCache && this.cache != null) { this.cache.Close(); this.cache = null; }
+            if (this.file != null) { this.file!.Close(); this.file = null; }
+            if (this.ownsCache && this.cache != null) { this.cache!.Close(); this.cache = null; }
         }
     }
 }

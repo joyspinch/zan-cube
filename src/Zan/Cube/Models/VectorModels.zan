@@ -91,7 +91,7 @@ public class VectorIndexOptions {
         return copy;
     }
 
-    public bool Equals(VectorIndexOptions other) {
+    public bool Equals(VectorIndexOptions? other) {
         if (other == null) { return false; }
         return this.dimensions == other.dimensions
         && this.metric == other.metric
@@ -242,7 +242,7 @@ public class VectorTableEntry {
 }
 
 public class VectorWorkspace {
-    public float[] query;
+    public float[]? query;
     public int offset;
     public double inverseNorm;
     public int[] visited;
@@ -253,7 +253,7 @@ public class VectorWorkspace {
     // 非量化模式恒 0 不读。
     public double sumQuery;
 
-    public VectorWorkspace(float[] query, int offset, double inverseNorm, int count) {
+    public VectorWorkspace(float[]? query, int offset, double inverseNorm, int count) {
         this.query = query;
         this.offset = offset;
         this.inverseNorm = inverseNorm;

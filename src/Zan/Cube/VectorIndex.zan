@@ -34,14 +34,14 @@ public class VectorIndex {
     public AtomicInt lastDistanceCount;
     public float[] scratch;
     // 导入期间复用的向量暂存（量化路径逐槽解码用，避免批量堆垃圾）。
-    private float[] importScratch;
+    private float[] importScratch = new float[0];
     // 写入路径复用的工作区与堆（避免 Add() / Link() 频繁分配 O(N²) visited[] 与临时堆）。
-    private VectorWorkspace addWork;
-    private VectorHeap addCandHeap;
-    private VectorHeap addNearHeap;
-    private VectorHeap addOrderHeap;
-    private VectorHeap addLinkHeap;
-    private int[] addRejected;
+    private VectorWorkspace? addWork;
+    private VectorHeap? addCandHeap;
+    private VectorHeap? addNearHeap;
+    private VectorHeap? addOrderHeap;
+    private VectorHeap? addLinkHeap;
+    private int[]? addRejected;
     // 读路径可复用搜索工作区池（多线程安全，消除每查询 O(N) visited[] 与 6 个堆数组分配）。
     private object searchPoolLock;
     private List<VectorSearchScratch> searchPool;
@@ -49,10 +49,10 @@ public class VectorIndex {
     // 「数量, 槽位…」逐层打包，pendingEdgeBase 记每个槽位的起始
     // 下标。边可指向任意槽位（含后位），故全部记录就位后由
     // ImportFinish 统一接线。
-    private List<int> pendingEdges;
-    private List<int> pendingEdgeBase;
+    private List<int>? pendingEdges;
+    private List<int>? pendingEdgeBase;
 
-    public VectorIndex(VectorIndexOptions options) {
+    public VectorIndex(VectorIndexOptions? options) {
         if (options == null) { throw new ArgumentException("Missing vector options"); }
         options.Validate();
         this.options = options.Clone();
@@ -108,12 +108,12 @@ public class VectorIndex {
         return level;
     }
 
-    public void ValidateDimensions(float[] vector) {
+    public void ValidateDimensions(float[]? vector) {
         if (vector == null) { throw new ArgumentException("Missing vector"); }
         if (vector.Length != this.options.dimensions) { throw new ArgumentException("Vector dimension mismatch"); }
     }
 
-    public double ValidateCoordinates(float[] vector, int offset) {
+    public double ValidateCoordinates(float[]? vector, int offset) {
         int dims = this.options.dimensions;
         nint ptr = (nint)vector + (nint)(offset * 4);
         double norm = 0.0;
@@ -539,26 +539,26 @@ public class VectorIndex {
     }
 
     private void SearchLayerInto(VectorWorkspace work, int start, int layer, int ef,
-    bool activeOnly, VectorFilter filter, VectorHeap candidates, VectorHeap nearest) {
-        candidates.count = 0;
-        nearest.count = 0;
+    bool activeOnly, VectorFilter? filter, VectorHeap? candidates, VectorHeap? nearest) {
+        candidates!.count = 0;
+        nearest!.count = 0;
         if (start < 0 || start >= this.nodes.Count || ef <= 0) { return; }
         int epoch = work.epoch + 1;
         work.epoch = epoch;
         work.visited[start] = epoch;
         double firstDistance = this.DistanceTo(work, start);
         int startId = this.nodeIds[start];
-        candidates.Push(start, startId, firstDistance);
+        candidates!.Push(start, startId, firstDistance);
         if (!activeOnly || (this.nodeActive[start] != 0 && (filter == null || filter(startId)))) {
-            nearest.Push(start, startId, firstDistance);
+            nearest!.Push(start, startId, firstDistance);
         }
         if (layer == 0) {
             int stride = this.l0Cap;
-            while (candidates.count > 0) {
-                int current = candidates.slots[0];
-                double currentDistance = candidates.distances[0];
-                if (nearest.count >= ef && currentDistance > nearest.distances[0]) { break; }
-                candidates.Pop();
+            while (candidates!.count > 0) {
+                int current = candidates!.slots[0];
+                double currentDistance = candidates!.distances[0];
+                if (nearest!.count >= ef && currentDistance > nearest!.distances[0]) { break; }
+                candidates!.Pop();
                 int nCount = this.l0Counts[current];
                 int baseIdx = current * stride;
                 for (int i = 0; i < nCount; i = i + 1) {
@@ -566,23 +566,23 @@ public class VectorIndex {
                     if (work.visited[neighbor] == epoch) { continue; }
                     work.visited[neighbor] = epoch;
                     double distance = this.DistanceTo(work, neighbor);
-                    if (nearest.count < ef || distance <= nearest.distances[0]) {
+                    if (nearest!.count < ef || distance <= nearest!.distances[0]) {
                         int id = this.nodeIds[neighbor];
-                        candidates.Push(neighbor, id, distance);
+                        candidates!.Push(neighbor, id, distance);
                         if (!activeOnly || (this.nodeActive[neighbor] != 0 && (filter == null || filter(id)))) {
-                            nearest.Push(neighbor, id, distance);
-                            if (nearest.count > ef) { nearest.Pop(); }
+                            nearest!.Push(neighbor, id, distance);
+                            if (nearest!.count > ef) { nearest!.Pop(); }
                         }
                     }
                 }
             }
             return;
         }
-        while (candidates.count > 0) {
-            int current = candidates.slots[0];
-            double currentDistance = candidates.distances[0];
-            if (nearest.count >= ef && currentDistance > nearest.distances[0]) { break; }
-            candidates.Pop();
+        while (candidates!.count > 0) {
+            int current = candidates!.slots[0];
+            double currentDistance = candidates!.distances[0];
+            if (nearest!.count >= ef && currentDistance > nearest!.distances[0]) { break; }
+            candidates!.Pop();
             VectorNeighbors neighbors = this.nodes[current].layers[layer];
             int nCount = neighbors.count;
             for (int i = 0; i < nCount; i = i + 1) {
@@ -590,43 +590,43 @@ public class VectorIndex {
                 if (work.visited[neighbor] == epoch) { continue; }
                 work.visited[neighbor] = epoch;
                 double distance = this.DistanceTo(work, neighbor);
-                if (nearest.count < ef || distance <= nearest.distances[0]) {
+                if (nearest!.count < ef || distance <= nearest!.distances[0]) {
                     int id = this.nodeIds[neighbor];
-                    candidates.Push(neighbor, id, distance);
+                    candidates!.Push(neighbor, id, distance);
                     if (!activeOnly || (this.nodeActive[neighbor] != 0 && (filter == null || filter(id)))) {
-                        nearest.Push(neighbor, id, distance);
-                        if (nearest.count > ef) { nearest.Pop(); }
+                        nearest!.Push(neighbor, id, distance);
+                        if (nearest!.count > ef) { nearest!.Pop(); }
                     }
                 }
             }
         }
     }
 
-    public VectorNeighbors SelectNeighbors(int center, VectorHeap candidates, int limit) {
-        int cCount = candidates.count;
+    public VectorNeighbors SelectNeighbors(int center, VectorHeap? candidates, int limit) {
+        int cCount = candidates!.count;
         if (this.addOrderHeap == null) {
             this.addOrderHeap = new VectorHeap(cCount + 1, false);
         }
-        if (this.addRejected == null || this.addRejected.Length < cCount) {
+        if (this.addRejected == null || this.addRejected!.Length < cCount) {
             int cap = cCount < 64 ? 64 : cCount * 2;
             this.addRejected = new int[cap];
         }
         return this.SelectNeighborsInto(center, candidates, limit, new VectorNeighbors(limit), this.addOrderHeap, this.addRejected);
     }
 
-    private VectorNeighbors SelectNeighborsInto(int center, VectorHeap candidates, int limit,
-    VectorNeighbors selected, VectorHeap ordered, int[] rejected) {
-        int cCount = candidates.count;
-        ordered.count = 0;
+    private VectorNeighbors SelectNeighborsInto(int center, VectorHeap? candidates, int limit,
+    VectorNeighbors selected, VectorHeap? ordered, int[]? rejected) {
+        int cCount = candidates!.count;
+        ordered!.count = 0;
         for (int i = 0; i < cCount; i = i + 1) {
-            ordered.Push(candidates.slots[i], candidates.ids[i], candidates.distances[i]);
+            ordered!.Push(candidates!.slots[i], candidates!.ids[i], candidates!.distances[i]);
         }
         selected.count = 0;
         int rejCount = 0;
-        while (ordered.count > 0 && selected.count < limit) {
-            int candidate = ordered.slots[0];
-            double distance = ordered.distances[0];
-            ordered.Pop();
+        while (ordered!.count > 0 && selected.count < limit) {
+            int candidate = ordered!.slots[0];
+            double distance = ordered!.distances[0];
+            ordered!.Pop();
             if (candidate == center || selected.Contains(candidate)) { continue; }
             bool diverse = true;
             int sc = selected.count;
@@ -668,21 +668,21 @@ public class VectorIndex {
         if (this.addLinkHeap == null) {
             this.addLinkHeap = new VectorHeap(cap + 2, false);
         }
-        this.addLinkHeap.count = 0;
+        this.addLinkHeap!.count = 0;
         int nCount = neighbors.count;
         for (int i = 0; i < nCount; i = i + 1) {
             int slot = neighbors.slots[i];
-            this.addLinkHeap.Push(slot, this.nodeIds[slot], this.DistanceBetween(from, slot));
+            this.addLinkHeap!.Push(slot, this.nodeIds[slot], this.DistanceBetween(from, slot));
         }
-        this.addLinkHeap.Push(to, this.nodeIds[to], this.DistanceBetween(from, to));
+        this.addLinkHeap!.Push(to, this.nodeIds[to], this.DistanceBetween(from, to));
         if (this.addOrderHeap == null) {
-            this.addOrderHeap = new VectorHeap(this.addLinkHeap.count + 1, false);
+            this.addOrderHeap = new VectorHeap(this.addLinkHeap!.count + 1, false);
         }
-        if (this.addRejected == null || this.addRejected.Length < this.addLinkHeap.count) {
-            int rcap = this.addLinkHeap.count < 64 ? 64 : this.addLinkHeap.count * 2;
+        if (this.addRejected == null || this.addRejected!.Length < this.addLinkHeap!.count) {
+            int rcap = this.addLinkHeap!.count < 64 ? 64 : this.addLinkHeap!.count * 2;
             this.addRejected = new int[rcap];
         }
-        this.SelectNeighborsInto(from, this.addLinkHeap, cap, neighbors, this.addOrderHeap, this.addRejected);
+        this.SelectNeighborsInto(from, this.addLinkHeap, cap, neighbors, this.addOrderHeap!, this.addRejected!);
         if (layer == 0) {
             int nc = neighbors.count;
             this.l0Counts[from] = nc;
@@ -695,7 +695,7 @@ public class VectorIndex {
 
     private VectorWorkspace PrepareAddWorkspace(float[] query, int offset, double inverseNorm, double sumQuery) {
         int needed = this.nodes.Count;
-        VectorWorkspace work = this.addWork;
+        VectorWorkspace? work = this.addWork;
         if (work == null) {
             int cap = needed < 64 ? 64 : needed;
             work = new VectorWorkspace(query, offset, inverseNorm, cap);
@@ -776,7 +776,7 @@ public class VectorIndex {
         }
         for (int layer = top; layer >= 0; layer = layer - 1) {
             this.SearchLayerInto(work, current, layer, constructionEf, false, null, this.addCandHeap, this.addNearHeap);
-            int next = this.addNearHeap.NearestSlot();
+            int next = this.addNearHeap!.NearestSlot();
             VectorNeighbors selected = this.SelectNeighbors(slot, this.addNearHeap, this.options.m);
             for (int i = 0; i < selected.count; i = i + 1) {
                 int neighbor = selected.slots[i];
@@ -833,7 +833,7 @@ public class VectorIndex {
     }
 
     private VectorSearchScratch RentSearchScratch(int nodeCount, int ef) {
-        VectorSearchScratch s = null;
+        VectorSearchScratch? s = null;
         lock (this.searchPoolLock) {
             int n = this.searchPool.Count;
             if (n > 0) {
@@ -871,7 +871,7 @@ public class VectorIndex {
         }
     }
 
-    public List<VectorHit> SearchFiltered(float[] query, int k, int efSearch, VectorFilter filter) {
+    public List<VectorHit> SearchFiltered(float[]? query, int k, int efSearch, VectorFilter? filter) {
         int limit = this.QueryLimit(k);
         if (efSearch < 0 || efSearch > 1000000) { throw new ArgumentException("Vector efSearch must be in [0,1000000]"); }
         int nodeCount = this.nodes.Count;
@@ -904,7 +904,7 @@ public class VectorIndex {
             for (int layer = this.maxLevel; layer > 0; layer = layer - 1) {
                 current = this.Greedy(work, current, layer);
             }
-            this.SearchLayerInto(work, current, 0, efSearch, true, filter, s.candidates, s.nearest);
+            this.SearchLayerInto(work, current, 0, efSearch, true, filter!, s.candidates, s.nearest);
             List<VectorHit> hits = this.Hits(s.nearest, limit);
             this.lastDistanceCount.Store(work.distanceCount);
             return hits;
@@ -966,7 +966,7 @@ public class VectorIndex {
     // top-k。候选数放大是召回上限，非量化索引直接走普通近似
     // 搜索（其距离本就精确，重打分无意义）。source 缺失或返回
     // 维度不符抛 IOException——精排段拿不到原向量就是错误配置。
-    public List<VectorHit> SearchRescoreFiltered(float[] query, int k, int efSearch, VectorFilter filter, VectorSource source) {
+    public List<VectorHit> SearchRescoreFiltered(float[] query, int k, int efSearch, VectorFilter? filter, VectorSource source) {
         if (!this.options.quantize) { return this.SearchFiltered(query, k, efSearch, filter); }
         if (source == null) { throw new IOException("rescore requires a vector source"); }
         int limit = this.QueryLimit(k);
@@ -994,10 +994,10 @@ public class VectorIndex {
         return this.SearchExactFiltered(query, k, null);
     }
 
-    public List<VectorHit> SearchExactFiltered(float[] query, int k, VectorFilter filter) {
+    public List<VectorHit> SearchExactFiltered(float[]? query, int k, VectorFilter? filter) {
         int limit = this.QueryLimit(k);
-        this.ValidateDimensions(query);
-        double inverseNorm = this.ValidateCoordinates(query, 0);
+        this.ValidateDimensions(query!);
+        double inverseNorm = this.ValidateCoordinates(query!, 0);
         VectorWorkspace work = new VectorWorkspace(query, 0, inverseNorm, 0);
         if (this.options.quantize) {
             double sumQuery = 0.0;
@@ -1362,7 +1362,7 @@ public class VectorIndex {
                     }
                     this.idSlots.Add(node.id, slot);
                 }
-                this.pendingEdgeBase.Add(this.pendingEdges.Count);
+                this.pendingEdgeBase!.Add(this.pendingEdges!.Count);
                 for (int layer = 0; layer <= level; layer = layer + 1) {
                     if (!b.CanRead(1)) {
                         throw new ArgumentException("Truncated checkpoint edge count");
@@ -1373,7 +1373,7 @@ public class VectorIndex {
                     if (count < 0 || count > 256) {
                         throw new ArgumentException("Invalid checkpoint edge count");
                     }
-                    this.pendingEdges.Add((int)count);
+                    this.pendingEdges!.Add((int)count);
                     for (int i = 0; i < (int)count; i = i + 1) {
                         if (!b.CanRead(1)) {
                             throw new ArgumentException("Truncated checkpoint edge target");
@@ -1382,7 +1382,7 @@ public class VectorIndex {
                         if (target < 0L || target > 2147483646L) {
                             throw new ArgumentException("Invalid checkpoint edge target");
                         }
-                        this.pendingEdges.Add((int)target);
+                        this.pendingEdges!.Add((int)target);
                     }
                 }
             }
@@ -1401,7 +1401,7 @@ public class VectorIndex {
         if ((long)this.nodes.Count != expectedCount) {
             throw new ArgumentException("Vector checkpoint slot count mismatch");
         }
-        if (this.pendingEdgeBase.Count != this.nodes.Count) {
+        if (this.pendingEdgeBase!.Count != this.nodes.Count) {
             throw new ArgumentException("Vector checkpoint edge table mismatch");
         }
         int highest = -1;
@@ -1412,13 +1412,13 @@ public class VectorIndex {
             VectorNode node = this.nodes[slot];
             int cursor = this.pendingEdgeBase[slot];
             for (int layer = 0; layer <= node.level; layer = layer + 1) {
-                if (cursor < 0 || cursor >= this.pendingEdges.Count) {
+                if (cursor < 0 || cursor >= this.pendingEdges!.Count) {
                     throw new ArgumentException("Truncated checkpoint edge table");
                 }
                 int count = this.pendingEdges[cursor];
                 cursor = cursor + 1;
                 VectorNeighbors neighbors = node.layers[layer];
-                if (count < 0 || count > neighbors.slots.Length || cursor + count > this.pendingEdges.Count) {
+                if (count < 0 || count > neighbors.slots.Length || cursor + count > this.pendingEdges!.Count) {
                     throw new ArgumentException("Checkpoint neighbor bound exceeded");
                 }
                 for (int i = 0; i < count; i = i + 1) {

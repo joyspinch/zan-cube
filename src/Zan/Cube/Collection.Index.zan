@@ -13,7 +13,7 @@ public partial class Collection {
             string f = this.indexedFields[i];
             JsonValue v = doc.Get(f);
             if (v != null) {
-                this.kv.Put(IdxKey(f, v.AsString(""), id), "");
+                this.kv!.Put(IdxKey(f, v.AsString(""), id), "");
             }
         }
     }
@@ -25,7 +25,7 @@ public partial class Collection {
             string f = this.indexedFields[i];
             JsonValue v = doc.Get(f);
             if (v != null) {
-                this.kv.Delete(IdxKey(f, v.AsString(""), id));
+                this.kv!.Delete(IdxKey(f, v.AsString(""), id));
             }
         }
     }
@@ -39,7 +39,7 @@ public partial class Collection {
             if (i > 0) { meta.Append(","); }
             meta.Append(this.indexedFields[i]);
         }
-        this.kv.Put(IdxMetaKey(), meta.ToString());
+        this.kv!.Put(IdxMetaKey(), meta.ToString());
     }
 
     // 为字段创建（或重建）二级索引，按有界批次
@@ -47,19 +47,19 @@ public partial class Collection {
     // 中断的构建会继续执行，而不是
     // 重新开始。
     public void EnsureIndex(string field) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
         EnsureIndexLocked(field, Collection.INDEX_BATCH);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 带显式批次大小的 EnsureIndex（每
     // 个事务处理的文档数）。
     public void EnsureIndex(string field, int batchSize) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
         EnsureIndexLocked(field, batchSize);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 刀12：EnsureIndex 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
@@ -75,42 +75,42 @@ public partial class Collection {
     // 索引列表，持库服务中的后续写入也会维护条目。构建完成前
     // IndexReady 为 false，FindByIndex 回退为扫描。
     public bool BuildIndexStep(string field, int batchSize) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
         return BuildIndexStepLocked(field, batchSize);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 刀12：BuildIndexStep 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
     public bool BuildIndexStepLocked(string field, int batchSize) {
         if (batchSize <= 0) { batchSize = Collection.INDEX_BATCH; }
         SyncMeta();
-        this.kv.Begin();
+        this.kv!.Begin();
         try {
             if (!HasIndexLocked(field)) {
                 this.indexedFields.Add(field);
                 PersistIndexMeta();
             }
             int from = 0;
-            string cursor = this.kv.Get(IdxPosKey(field));
+            string cursor = this.kv!.Get(IdxPosKey(field));
             if (cursor.Length > 0) { from = (int)(Collection.ParseI64(cursor) + 1); }
             List<KvEntry> entries = new List<KvEntry>();
-            this.kv.ScanRange(DocKey(from), "c:" + this.name + ";", batchSize, entries);
+            this.kv!.ScanRange(DocKey(from), "c:" + this.name + ";", batchSize, entries);
             int kid = KeyIdOf(field);
             int last = from;
             for (int i = 0; i < entries.Count; i = i + 1) {
                 int id = Collection.IdOfKey(entries[i].key);
-                JsonValue f = FieldOf(entries[i].val, kid);
-                if (f != null) { this.kv.Put(IdxKey(field, f.AsString(""), id), ""); }
+                JsonValue? f = FieldOf(entries[i].val, kid);
+                if (f != null) { this.kv!.Put(IdxKey(field, f.AsString(""), id), ""); }
                 if (id > last) { last = id; }
             }
             bool done = entries.Count < batchSize;
-            if (done) { this.kv.Delete(IdxPosKey(field)); }
-            else { this.kv.Put(IdxPosKey(field), Convert.ToString(last)); }
+            if (done) { this.kv!.Delete(IdxPosKey(field)); }
+            else { this.kv!.Put(IdxPosKey(field), Convert.ToString(last)); }
             CommitWrite();
             return done;
         } catch (Exception _ex) {
-            this.kv.Rollback();
+            this.kv!.Rollback();
             SyncMeta();
             throw;
         }
@@ -118,10 +118,10 @@ public partial class Collection {
 
     // 字段是否已在索引列表中（含批量构建尚未完成的）。
     public bool HasIndex(string field) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
         return HasIndexLocked(field);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 刀12：HasIndex 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
@@ -135,29 +135,29 @@ public partial class Collection {
     // 当字段已被索引且其批次构建
     // 完成（即索引覆盖所有文档）时为 true。
     public bool IndexReady(string field) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
         return IndexReadyLocked(field);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 刀12：IndexReady 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
     public bool IndexReadyLocked(string field) {
         SyncMeta();
-        return HasIndexLocked(field) && !this.kv.Contains(IdxPosKey(field));
+        return HasIndexLocked(field) && !this.kv!.Contains(IdxPosKey(field));
     }
 
     // 索引查找：字段等于 val（字符串形式）的文档，
     // 通过二级索引实现——无需全表扫描。索引仍在构建时
     // 回退为扫描，因此结果总是完整的。
     public List<JsonValue> FindByIndex(string field, string val) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
         SyncMeta();
         List<JsonValue> docs = new List<JsonValue>();
-        if (HasIndexLocked(field) && !this.kv.Contains(IdxPosKey(field))) {
+        if (HasIndexLocked(field) && !this.kv!.Contains(IdxPosKey(field))) {
             List<KvEntry> entries = new List<KvEntry>();
-            this.kv.ScanPrefix(IdxPrefix(field, val), 0, entries);
+            this.kv!.ScanPrefix(IdxPrefix(field, val), 0, entries);
             for (int i = 0; i < entries.Count; i = i + 1) {
                 JsonValue d = FindByIdLocked(Collection.IdOfKey(entries[i].key));
                 if (d != null) { docs.Add(d); }
@@ -165,7 +165,7 @@ public partial class Collection {
             return docs;
         }
         return FindByFieldScanLocked(field, val);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 通过扫描找出字段等于 val 的文档：每条
@@ -173,10 +173,10 @@ public partial class Collection {
     // 只有匹配项会被完整解码，全程流式。用于字段没有
     // 可用索引的情况。
     public List<JsonValue> FindByFieldScan(string field, string val) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
         return FindByFieldScanLocked(field, val);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 刀12：FindByFieldScan 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
@@ -189,7 +189,7 @@ public partial class Collection {
         }
         bool fastReject = EqFastReject(val);
         string hi = "c:" + this.name + ";";
-        this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+        this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
             if (FieldEqualsRow(row, kid, val, fastReject)) {
                 JsonValue doc = DecodeDoc(row.Val());
                 doc.Set("_id", JsonValue.NewNum(Collection.IdFromKey(row.Key())));
@@ -205,14 +205,14 @@ public partial class Collection {
     // 否则流式扫描、每条记录只解码这一个字段（零拷贝），
     // 匹配才物化键收 id——全程不构建文档树。
     public List<int> FindIdsByField(string field, string val) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
         SyncMeta();
         List<int> ids = new List<int>();
         if (field == null || val == null) { return ids; }
-        if (HasIndexLocked(field) && !this.kv.Contains(IdxPosKey(field))) {
+        if (HasIndexLocked(field) && !this.kv!.Contains(IdxPosKey(field))) {
             List<KvEntry> entries = new List<KvEntry>();
-            this.kv.ScanPrefix(IdxPrefix(field, val), 0, entries);
+            this.kv!.ScanPrefix(IdxPrefix(field, val), 0, entries);
             for (int i = 0; i < entries.Count; i = i + 1) {
                 ids.Add(Collection.IdOfKey(entries[i].key));
             }
@@ -230,7 +230,7 @@ public partial class Collection {
         bool[] walk = new bool[1];
         int[] needleState = new int[1];
         needleState[0] = fastReject ? 1 : 0;  // 1 = 需要先试针线否证
-        int kernelN = this.kv.TryScanKernel(lo, hi,
+        int kernelN = this.kv!.TryScanKernel(lo, hi,
         delegate(nint basePtr, int keyOff, int keyLen, int valOff, int valLen) {
             int id = Collection.IdOfPtr(basePtr + keyOff, keyLen);
             if (id <= fallbackId[0]) { return true; }
@@ -267,7 +267,7 @@ public partial class Collection {
             // 内核已收集 fallbackId 之前（不含）的命中；剩余行走
             // 权威路径。
             string fromKey = DocKey(fallbackId[0]);
-            this.kv.ScanRows(fromKey, hi, delegate(ScanRow row) {
+            this.kv!.ScanRows(fromKey, hi, delegate(ScanRow row) {
                 if (FieldEqualsRow(row, kid, val, fastReject)) {
                     ids.Add(Collection.IdOfKey(row.Key()));
                 }
@@ -275,14 +275,14 @@ public partial class Collection {
             });
             return ids;
         }
-        this.kv.ScanRows(lo, hi, delegate(ScanRow row) {
+        this.kv!.ScanRows(lo, hi, delegate(ScanRow row) {
             if (FieldEqualsRow(row, kid, val, fastReject)) {
                 ids.Add(Collection.IdOfKey(row.Key()));
             }
             return true;
         });
         return ids;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 字段值落在 [lo, hi]（双端含）的所有文档 id。
@@ -293,10 +293,10 @@ public partial class Collection {
     // 值不应含 &lt; \t 的控制字符。lo 为空串 = 无下界，hi 为空串 =
     // 无上界。
     public List<int> FindIdsByFieldRange(string field, string lo, string hi) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
         return FindIdsByFieldRangeLocked(field, lo, hi);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 刀12：FindIdsByFieldRange 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
@@ -308,7 +308,7 @@ public partial class Collection {
         if (hi == null) { hi = ""; }
         int kid = KeyIdOf(field);
         if (kid == 0) { return ids; }
-        if (HasIndexLocked(field) && !this.kv.Contains(IdxPosKey(field))) {
+        if (HasIndexLocked(field) && !this.kv!.Contains(IdxPosKey(field))) {
             string head = "i:" + this.name + ":" + Collection.PadId(kid) + ":";
             string startKey = head + lo + "\t";
             string endKey;
@@ -322,15 +322,15 @@ public partial class Collection {
                 endKey = "i:" + this.name + ":" + Collection.PadId(kid) + ";";
             }
             List<KvEntry> entries = new List<KvEntry>();
-            this.kv.ScanRange(startKey, endKey, 0, entries);
+            this.kv!.ScanRange(startKey, endKey, 0, entries);
             for (int i = 0; i < entries.Count; i = i + 1) {
                 ids.Add(Collection.IdOfKey(entries[i].key));
             }
             return ids;
         }
         string docHi = "c:" + this.name + ";";
-        this.kv.ScanRows("c:" + this.name + ":", docHi, delegate(ScanRow row) {
-            JsonValue f = FieldOfRow(row, kid);
+        this.kv!.ScanRows("c:" + this.name + ":", docHi, delegate(ScanRow row) {
+            JsonValue? f = FieldOfRow(row, kid);
             if (f != null) {
                 string s = f.AsString("");
                 if ((lo.Length == 0 || String.CompareOrdinal(s, lo) >= 0)

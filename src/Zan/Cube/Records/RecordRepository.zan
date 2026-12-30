@@ -7,7 +7,7 @@ namespace Zan.Cube;
 // ZanDB 强类型单机高速仓储
 // 对齐工业级 ORM（BaseRepository）开发范式，彻底消除反射税与 SQL 字符串序列化开销
 public class RecordRepository<T> : IDisposable {
-    public RecordTable Table;
+    public RecordTable? Table;
     public RecordBinding<T> Binding;
     public string dbPath;
     public string tableName;
@@ -35,24 +35,24 @@ public class RecordRepository<T> : IDisposable {
         this.tableName = (tableName != null && tableName.Length > 0) ? tableName : defaults.tableName;
         // 尝试按已有元数据自适应加载，若为全新库则自动按 Schema 创建
         this.Table = RecordTable.Open(dbPath, this.tableName, defaults.schema);
-        if (autoMigrate && this.Table != null && this.Table.IsOpen()) {
-            RecordRepository<T>.SyncSchema(this.Table, defaults.schema);
+        if (autoMigrate && this.Table != null && this.Table!.IsOpen()) {
+            RecordRepository<T>.SyncSchema(this.Table, defaults.schema!);
         }
         // 独立构建本仓储实例的字段绑定，绝不原地修改共享全局 RecordBindingCache<T> 单例
-        if (this.Table != null && this.Table.schema != null) {
-            this.Binding = new RecordBinding<T>(this.Table.schema);
+        if (this.Table != null && this.Table!.schema != null) {
+            this.Binding = new RecordBinding<T>(this.Table!!.schema);
         } else {
             this.Binding = new RecordBinding<T>();
         }
     }
 
     // 增量结构同步：仅补齐实体中新增且磁盘表尚未包含的列（零 ID 漂移、不删旧列）
-    public static int SyncSchema(RecordTable table, RecordSchema expected) {
+    public static int SyncSchema(RecordTable? table, RecordSchema? expected) {
         if (table == null || !table.IsOpen() || expected == null || table.schema == null) { return 0; }
         int added = 0;
         for (int i = 0; i < expected.columns.Count; i = i + 1) {
             RecordColumn col = expected.columns[i];
-            if (table.schema.FindColumn(col.name) == null) {
+            if (table.schema!.FindColumn(col.name) == null) {
                 table.AddColumn(col.name, col.dataType, col.fixedLen);
                 added = added + 1;
             }
@@ -63,7 +63,7 @@ public class RecordRepository<T> : IDisposable {
     // 确保二级索引存在（如 EnsureIndex("dept") 或 EnsureIndex((ExprNode x) => x.Dept)）
     public void EnsureIndex(string col) {
         if (this.Table != null && this.Binding != null) {
-            this.Table.EnsureIndex(this.Binding.FindColName(col));
+            this.Table!.EnsureIndex(this.Binding.FindColName(col));
         }
     }
 
@@ -76,7 +76,7 @@ public class RecordRepository<T> : IDisposable {
 
     public void EnsureUniqueIndex(string col) {
         if (this.Table != null && this.Binding != null) {
-            this.Table.EnsureUniqueIndex(this.Binding.FindColName(col));
+            this.Table!.EnsureUniqueIndex(this.Binding.FindColName(col));
         }
     }
 
@@ -93,7 +93,7 @@ public class RecordRepository<T> : IDisposable {
         for (int i = 0; i < cols.Length; i = i + 1) {
             resolved[i] = this.Binding.FindColName(cols[i]);
         }
-        this.Table.EnsureCompositeIndex(resolved);
+        this.Table!.EnsureCompositeIndex(resolved);
     }
 
     public void EnsureUniqueCompositeIndex(string[] cols) {
@@ -102,10 +102,10 @@ public class RecordRepository<T> : IDisposable {
         for (int i = 0; i < cols.Length; i = i + 1) {
             resolved[i] = this.Binding.FindColName(cols[i]);
         }
-        this.Table.EnsureUniqueCompositeIndex(resolved);
+        this.Table!.EnsureUniqueCompositeIndex(resolved);
     }
 
-    public string ExtractCol(ExprNode expr) {
+    public string ExtractCol(ExprNode? expr) {
         if (expr == null || this.Binding == null) { return ""; }
         if (expr.Kind == 0) {
             return this.Binding.FindColName(expr.Name);
@@ -123,11 +123,11 @@ public class RecordRepository<T> : IDisposable {
     // 插入单条实体，返回自增主键 ID，并自动回写到实体的 Id 字段
     public int Insert(T entity) {
         if (entity == null || this.Table == null || this.Binding == null) { return 0; }
-        RecordRow row = this.Binding.ToRow(entity, this.Table);
+        RecordRow? row = this.Binding.ToRow(entity, this.Table);
         if (row == null) { return 0; }
-        int newId = this.Table.Add(row);
+        int newId = this.Table!.Add(row);
         if (newId > 0 && this.Binding.pkField != null) {
-            ((object)entity).SetFieldInt(this.Binding.pkField.fieldName, newId);
+            ((object)entity).SetFieldInt(this.Binding.pkField!.fieldName, newId);
         }
         return newId;
     }
@@ -140,17 +140,17 @@ public class RecordRepository<T> : IDisposable {
         for (int i = 0; i < entities.Count; i = i + 1) {
             T entity = entities[i];
             if (entity == null) { continue; }
-            RecordRow row = this.Binding.ToRow(entity, this.Table);
+            RecordRow? row = this.Binding.ToRow(entity, this.Table!);
             if (row != null) {
                 rows.Add(row);
                 validEntities.Add(entity);
             }
         }
         if (rows.Count == 0) { return 0; }
-        int firstId = this.Table.AddBulk(rows);
+        int firstId = this.Table!.AddBulk(rows);
         if (firstId > 0 && this.Binding.pkField != null) {
             for (int i = 0; i < validEntities.Count; i = i + 1) {
-                ((object)validEntities[i]).SetFieldInt(this.Binding.pkField.fieldName, firstId + i);
+                ((object)validEntities[i]).SetFieldInt(this.Binding.pkField!.fieldName, firstId + i);
             }
         }
         return rows.Count;
@@ -161,15 +161,15 @@ public class RecordRepository<T> : IDisposable {
         if (entity == null || this.Table == null || this.Binding == null) { return false; }
         int id = 0;
         if (this.Binding.pkField != null) {
-            id = ((object)entity).GetFieldInt(this.Binding.pkField.fieldName);
+            id = ((object)entity).GetFieldInt(this.Binding.pkField!.fieldName);
         }
         if (id <= 0) {
             throw new ArgumentException("Update requires a positive primary key Id");
         }
-        RecordRow row = this.Binding.ToRow(entity, this.Table);
+        RecordRow? row = this.Binding.ToRow(entity, this.Table!);
         if (row == null) { return false; }
         row.id = id;
-        return this.Table.Update(row);
+        return this.Table!.Update(row);
     }
 
     // 存在则更新，否则插入并回写新主键 Id
@@ -177,13 +177,13 @@ public class RecordRepository<T> : IDisposable {
         if (entity == null || this.Table == null || this.Binding == null) { return 0; }
         int id = 0;
         if (this.Binding.pkField != null) {
-            id = ((object)entity).GetFieldInt(this.Binding.pkField.fieldName);
+            id = ((object)entity).GetFieldInt(this.Binding.pkField!.fieldName);
         }
-        if (id > 0 && this.Table.Get(id) != null) {
-            RecordRow row = this.Binding.ToRow(entity, this.Table);
+        if (id > 0 && this.Table!.Get(id) != null) {
+            RecordRow? row = this.Binding.ToRow(entity, this.Table!);
             if (row == null) { return 0; }
             row.id = id;
-            return this.Table.Update(row) ? id : 0;
+            return this.Table!.Update(row) ? id : 0;
         }
         return this.Insert(entity);
     }
@@ -191,13 +191,13 @@ public class RecordRepository<T> : IDisposable {
     // 按整数主键删除记录
     public bool DeleteById(int id) {
         if (this.Table == null) { return false; }
-        return this.Table.Delete(id);
+        return this.Table!.Delete(id);
     }
 
     // 按主键查询单条实体
     public T FindById(int id) {
         if (this.Table == null) { return null; }
-        RecordRow row = this.Table.Get(id);
+        RecordRow? row = this.Table!.Get(id);
         if (row == null) { return null; }
         return this.Binding.ToEntity(row);
     }
@@ -264,7 +264,7 @@ public class RecordRepository<T> : IDisposable {
     }
 
     public bool Any() {
-        return this.Table != null && this.Table.Count() > 0;
+        return this.Table != null && this.Table!.Count() > 0;
     }
 
     public bool Any(ExprNode predicate) {
@@ -276,16 +276,16 @@ public class RecordRepository<T> : IDisposable {
     }
 
     public void Flush() {
-        if (this.Table != null) { this.Table.Flush(); }
+        if (this.Table != null) { this.Table!.Flush(); }
     }
 
     public void Vacuum() {
-        if (this.Table != null) { this.Table.Vacuum(); }
+        if (this.Table != null) { this.Table!.Vacuum(); }
     }
 
     public void Close() {
         if (this.ownsTable && this.Table != null) {
-            this.Table.Close();
+            this.Table!.Close();
             this.Table = null;
         }
     }

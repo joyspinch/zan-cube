@@ -15,14 +15,14 @@ public class Manifest {
     public static int FIXED = 36;
 
     public string basePath;
-    internal DbCipher cipher;
+    internal DbCipher? cipher;
     public int curSlot;
     public long gen;
     public long logStartSeq;
     public long nextSegId;
     public List<long> segIds;
     public bool exists;
-    public string lastError;
+    public string? lastError;
 
     public Manifest() {
         this.basePath = "";
@@ -45,7 +45,7 @@ public class Manifest {
         return Manifest.LoadCore(basePath, null);
     }
 
-    internal static Manifest LoadCore(string basePath, DbCipher cipher) {
+    internal static Manifest LoadCore(string basePath, DbCipher? cipher) {
         Manifest m = new Manifest();
         if (basePath == null || basePath.Length == 0) {
             m.lastError = "manifest path is empty";
@@ -85,7 +85,7 @@ public class Manifest {
         nextId = 0;
         if (path == null || path.Length == 0 || ids == null) { return false; }
         PageFile f = PageFile.OpenExisting(path).Protect(this.cipher, path, false);
-        ByteBuffer b = null;
+        ByteBuffer? b = null;
         try {
             if (!f.IsOpen()) {
                 this.lastError = "manifest open failed: " + f.GetError();
@@ -108,22 +108,22 @@ public class Manifest {
                 this.lastError = "manifest close failed: " + f.GetError();
                 return false;
             }
-            b.SeekRead(0);
-            if (b.Str(0, 4) != Manifest.MAGIC) { return false; }
-            b.SeekRead(4);
-            long ver = b.ReadU32();
+            b!.SeekRead(0);
+            if (b!.Str(0, 4) != Manifest.MAGIC) { return false; }
+            b!.SeekRead(4);
+            long ver = b!.ReadU32();
             if (ver != Manifest.VERSION) { return false; }
-            gen = b.ReadU64();
-            seq = b.ReadU64();
-            nextId = b.ReadU64();
-            long count = b.ReadU32();
+            gen = b!.ReadU64();
+            seq = b!.ReadU64();
+            nextId = b!.ReadU64();
+            long count = b!.ReadU32();
             if (count < 0 || Manifest.FIXED + 8 * count + 4 != size) { return false; }
             ids.Clear();
             for (long i = 0; i < count; i = i + 1) {
-                ids.Add(b.ReadU64());
+                ids.Add(b!.ReadU64());
             }
-            long crc = b.ReadU32();
-            if (b.Crc32((int)size - 4) != crc) { return false; }
+            long crc = b!.ReadU32();
+            if (b!.Crc32((int)size - 4) != crc) { return false; }
             return gen > 0 && Manifest.ValidState(seq, nextId, ids);
         } finally {
             f.Close();
@@ -155,7 +155,7 @@ public class Manifest {
     public List<long> SegIds() { return this.segIds; }
 
     // 最近一次错误描述。
-    public string GetError() { return this.lastError; }
+    public string GetError() { return this.lastError == null ? "" : this.lastError!; }
 
     // 原子发布新代：payload 写到非当前槽、截断对齐、
     // fsync。失败时旧代清单仍然有效。
@@ -174,7 +174,7 @@ public class Manifest {
         }
         int total = Manifest.FIXED + 8 * n + 4;
         ByteBuffer b = ByteBuffer.Alloc(total);
-        PageFile f = null;
+        PageFile? f = null;
         bool ok = false;
         try {
             b.WriteRaw(Manifest.MAGIC, 4);
@@ -188,18 +188,18 @@ public class Manifest {
             string dest = Manifest.SlotPath(this.basePath, slot);
             bool fresh = !File.Exists(dest);
             f = PageFile.Open(dest).Protect(this.cipher, dest, fresh);
-            if (!f.IsOpen()) {
-                this.lastError = f.GetError();
+            if (!f!.IsOpen()) {
+                this.lastError = f!.GetError();
                 return false;
             }
-            int w = f.WriteAt(0, b.Raw(), total);
-            ok = w == total && f.Truncate(total) && f.Sync();
+            int w = f!.WriteAt(0, b.Raw(), total);
+            ok = w == total && f!.Truncate(total) && f!.Sync();
         } finally {
             if (f != null) { f.Close(); }
             b.Free();
         }
-        if (!ok || f.GetError() != "") {
-            this.lastError = "manifest save failed: " + f.GetError();
+        if (!ok || f!.GetError() != "") {
+            this.lastError = "manifest save failed: " + f!.GetError();
             return false;
         }
         this.curSlot = slot;

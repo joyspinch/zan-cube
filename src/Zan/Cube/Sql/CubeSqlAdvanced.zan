@@ -857,7 +857,7 @@ public partial class CubeSqlConnection {
         Dict<string, string>? tvm = this.tempViews;
         if (tvm != null && tvm.Count > 0) { return true; }
         ZanDatabase? d = this.db;
-        if (d != null && d.kv != null && d.kv.Get("__sql_has_views") == "1") { return true; }
+        if (d != null && d.kv != null && d.kv!.Get("__sql_has_views") == "1") { return true; }
         return false;
     }
 
@@ -870,7 +870,7 @@ public partial class CubeSqlConnection {
         }
         ZanDatabase? d = this.db;
         if (d != null && d.kv != null) {
-            string v = d.kv.Get("__sql_view:" + low);
+            string v = d.kv!.Get("__sql_view:" + low);
             if (v != null && v.Length > 0) { return v; }
         }
         return null;
@@ -911,8 +911,8 @@ public partial class CubeSqlConnection {
                 if (this.tempViews == null) { this.tempViews = new Dict<string, string>(); }
                 this.tempViews[vname] = selectSql;
             } else {
-                this.db!.kv.Put("__sql_view:" + vname, selectSql);
-                this.db!.kv.Put("__sql_has_views", "1");
+                this.db!.kv!.Put("__sql_view:" + vname, selectSql);
+                this.db!.kv!.Put("__sql_has_views", "1");
             }
             this.planCache.Clear();
             return true;
@@ -934,8 +934,8 @@ public partial class CubeSqlConnection {
                 existed = true;
             }
             ZanDatabase? d = this.db;
-            if (d != null && d.kv != null && d.kv.Get("__sql_view:" + vname).Length > 0) {
-                d.kv.Delete("__sql_view:" + vname);
+            if (d != null && d.kv != null && d.kv!.Get("__sql_view:" + vname).Length > 0) {
+                d.kv!.Delete("__sql_view:" + vname);
                 existed = true;
             }
             if (!existed && !ifExists) {

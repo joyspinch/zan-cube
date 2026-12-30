@@ -156,8 +156,8 @@ public partial class CubeSqlConnection {
                         if (svals[k] == sv) { dup = true; break; }
                     }
                     if (dup) { continue; }
-                    List<int> part = rt.FindIdsByIndex(indexCol, sv);
-                    for (int j = 0; j < part.Count; j = j + 1) {
+                    List<int>? part = rt.FindIdsByIndex(indexCol, sv);
+                    for (int j = 0; j < part!.Count; j = j + 1) {
                         outIds.Add(part[j]);
                         if (earlyLimit > 0 && outIds.Count >= earlyLimit) { return outIds; }
                     }
@@ -170,19 +170,19 @@ public partial class CubeSqlConnection {
     }
 
     // 根据优化器生成的 CubeExecPlan 提取候选行 ID 列表（支持双索引交集，全表扫描返回 null）
-    private List<int>? MaterializeCandidateIdsLocked(RecordTable rt, CubeExecPlan ep) {
-        if (ep.accessKind == CubeExecPlan.ACCESS_SCAN) { return null; }
-        if (ep.emptyResult) { return new List<int>(0); }
-        int earlyLimit = (!ep.hasSecondIndex && ep.residualPreds.Count == 0 && ep.limit > 0 && !(ep.orderEliminated && ep.orderDesc) && !ep.useTopKHeap && !ep.coveringCount) ? (ep.offset + ep.limit) : 0;
+    private List<int>? MaterializeCandidateIdsLocked(RecordTable rt, CubeExecPlan? ep) {
+        if (ep!.accessKind == CubeExecPlan.ACCESS_SCAN) { return null; }
+        if (ep!.emptyResult) { return new List<int>(0); }
+        int earlyLimit = (!ep!.hasSecondIndex && ep!.residualPreds.Count == 0 && ep!.limit > 0 && !(ep!.orderEliminated && ep!.orderDesc) && !ep!.useTopKHeap && !ep!.coveringCount) ? (ep!.offset + ep!.limit) : 0;
         List<int>? primary = this.MaterializeSingleIndexIdsLocked(
-            rt, ep.accessKind, ep.indexCol, ep.isPagedIndex, ep.isIntIndex, ep.isPkIn,
-            ep.eqInt, ep.eqStr, ep.loInt, ep.hiInt, ep.hasLo, ep.hasHi, ep.inInts, ep.inStrs, earlyLimit);
-        if (primary == null || primary.Count == 0 || !ep.hasSecondIndex) {
+            rt, ep!.accessKind, ep!.indexCol, ep!.isPagedIndex, ep!.isIntIndex, ep!.isPkIn,
+            ep!.eqInt, ep!.eqStr, ep!.loInt, ep!.hiInt, ep!.hasLo, ep!.hasHi, ep!.inInts, ep!.inStrs, earlyLimit);
+        if (primary == null || primary.Count == 0 || !ep!.hasSecondIndex) {
             return primary;
         }
         List<int>? secondary = this.MaterializeSingleIndexIdsLocked(
-            rt, ep.secondAccessKind, ep.secondIndexCol, ep.secondIsPagedIndex, ep.secondIsIntIndex, ep.secondIsPkIn,
-            ep.secondEqInt, ep.secondEqStr, ep.secondLoInt, ep.secondHiInt, ep.secondHasLo, ep.secondHasHi, ep.secondInInts, ep.secondInStrs, 0);
+            rt, ep!.secondAccessKind, ep!.secondIndexCol, ep!.secondIsPagedIndex, ep!.secondIsIntIndex, ep!.secondIsPkIn,
+            ep!.secondEqInt, ep!.secondEqStr, ep!.secondLoInt, ep!.secondHiInt, ep!.secondHasLo, ep!.secondHasHi, ep!.secondInInts, ep!.secondInStrs, 0);
         if (secondary == null) { return primary; }
         return CubeSqlConnection.IntersectIdLists(primary, secondary);
     }
@@ -947,8 +947,8 @@ public partial class CubeSqlConnection {
             for (int i = 0; i < outCols.Count; i = i + 1) { result.AddColumnName(outCols[i]); }
         }
 
-        int limit = plan.hasLimit && plan.limitVal != null ? (int)CubeSqlConnection.EvalInt(plan.limitVal, prms) : -1;
-        int offset = plan.hasOffset && plan.offsetVal != null ? (int)CubeSqlConnection.EvalInt(plan.offsetVal, prms) : 0;
+        int limit = plan.hasLimit && plan.limitVal != null ? (int)CubeSqlConnection.EvalInt(plan.limitVal!, prms) : -1;
+        int offset = plan.hasOffset && plan.offsetVal != null ? (int)CubeSqlConnection.EvalInt(plan.offsetVal!, prms) : 0;
         bool isLeft = plan.joinType == CubeSqlPlan.JOIN_LEFT;
 
         long[] aggSum = new long[sel.Count];

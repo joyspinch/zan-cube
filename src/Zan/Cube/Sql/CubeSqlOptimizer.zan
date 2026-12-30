@@ -134,42 +134,48 @@ public class CubeSqlOptimizer {
         return low == "id" || low == "rowid";
     }
 
+    private static bool IsDenseRowId(string name, RecordSchema schema, bool denseIdPk) {
+        if (!CubeSqlOptimizer.IsRowId(name)) { return false; }
+        if (schema.FindColumn(name) == null) { return true; }
+        return denseIdPk && CubeSqlParser.AsciiLower(name) == "id";
+    }
+
     private static bool SameCol(string a, string b) {
         if (a == b) { return true; }
         return CubeSqlParser.AsciiLower(a) == CubeSqlParser.AsciiLower(b);
     }
 
-    private static long EvalIntVal(CubeSqlVal v, DbParams prms) {
-        if (v.kind == CubeSqlVal.KIND_INT) { return v.ival; }
-        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return (long)v.dval; }
-        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval.Length > 0 ? Convert.ToInt64(v.sval) : 0L; }
-        if (v.kind == CubeSqlVal.KIND_PARAM) {
-            int k = prms.KindAt(v.paramIdx);
-            if (k == DbParams.KindInt) { return prms.IntAt(v.paramIdx); }
-            if (k == DbParams.KindDouble) { return (long)prms.DoubleAt(v.paramIdx); }
+    private static long EvalIntVal(CubeSqlVal? v, DbParams prms) {
+        if (v!.kind == CubeSqlVal.KIND_INT) { return v!.ival; }
+        if (v!.kind == CubeSqlVal.KIND_DOUBLE) { return (long)v!.dval; }
+        if (v!.kind == CubeSqlVal.KIND_TEXT) { return v!.sval.Length > 0 ? Convert.ToInt64(v!.sval) : 0L; }
+        if (v!.kind == CubeSqlVal.KIND_PARAM) {
+            int k = prms.KindAt(v!.paramIdx);
+            if (k == DbParams.KindInt) { return prms.IntAt(v!.paramIdx); }
+            if (k == DbParams.KindDouble) { return (long)prms.DoubleAt(v!.paramIdx); }
             if (k == DbParams.KindText) {
-                string t = prms.TextAt(v.paramIdx);
+                string t = prms.TextAt(v!.paramIdx);
                 return t.Length > 0 ? Convert.ToInt64(t) : 0L;
             }
         }
         return 0L;
     }
 
-    private static string EvalTextVal(CubeSqlVal v, DbParams prms) {
-        if (v.kind == CubeSqlVal.KIND_TEXT) { return v.sval; }
-        if (v.kind == CubeSqlVal.KIND_INT) { return Convert.ToString(v.ival); }
-        if (v.kind == CubeSqlVal.KIND_DOUBLE) { return Convert.ToString(v.dval); }
-        if (v.kind == CubeSqlVal.KIND_PARAM) { return prms.AsText(v.paramIdx); }
+    private static string EvalTextVal(CubeSqlVal? v, DbParams prms) {
+        if (v!.kind == CubeSqlVal.KIND_TEXT) { return v!.sval; }
+        if (v!.kind == CubeSqlVal.KIND_INT) { return Convert.ToString(v!.ival); }
+        if (v!.kind == CubeSqlVal.KIND_DOUBLE) { return Convert.ToString(v!.dval); }
+        if (v!.kind == CubeSqlVal.KIND_PARAM) { return prms.AsText(v!.paramIdx); }
         return "";
     }
 
     // 为单表 SELECT / UPDATE / DELETE 生成最优物理执行计划
-    public static CubeExecPlan Optimize(CubeSqlPlan sql, RecordTable rt, DbParams prms, bool hasActiveTx) {
+    public static CubeExecPlan Optimize(CubeSqlPlan sql, RecordTable rt, DbParams prms, bool hasActiveTx, bool denseIdPk = false) {
         CubeExecPlan ep = new CubeExecPlan(sql.tableName);
         RecordSchema schema = rt.Schema();
 
         ep.limit = sql.hasLimit && sql.limitVal != null ? (int)CubeSqlOptimizer.EvalIntVal(sql.limitVal, prms) : -1;
-        ep.offset = sql.hasOffset && sql.offsetVal != null ? (int)CubeSqlOptimizer.EvalIntVal(sql.offsetVal, prms) : 0;
+        ep.offset = sql.hasOffset && sql.offsetVal != null ? (int)CubeSqlOptimizer.EvalIntVal(sql.offsetVal!, prms) : 0;
         if (ep.offset < 0) { ep.offset = 0; }
 
         List<CubeSqlPred> conjuncts = new List<CubeSqlPred>();
@@ -177,17 +183,17 @@ public class CubeSqlOptimizer {
 
         // 活跃事务内写集未刷盘，除主键等值外保守走全表扫描以保障读己之写一致性
         if (!hasActiveTx && conjuncts.Count > 0) {
-            CubeSqlOptimizer.ChooseBestAccessPath(ep, conjuncts, rt, schema, prms);
+            CubeSqlOptimizer.ChooseBestAccessPath(ep, conjuncts, rt, schema, prms, denseIdPk);
         } else {
             // 活跃事务内仍允许主键等值点查（tx.Get 读己之写）
             bool pickedTxPk = false;
             for (int i = 0; i < conjuncts.Count; i = i + 1) {
                 CubeSqlPred p = conjuncts[i];
-                if (!pickedTxPk && p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ && p.val != null && CubeSqlOptimizer.IsRowId(p.col) && schema.FindColumn(p.col) == null) {
+                if (!pickedTxPk && p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ && p.val != null && CubeSqlOptimizer.IsDenseRowId(p.col, schema, denseIdPk)) {
                     ep.accessKind = CubeExecPlan.ACCESS_PK_EQ;
                     ep.indexCol = "id";
                     ep.isIntIndex = true;
-                    ep.eqInt = CubeSqlOptimizer.EvalIntVal(p.val, prms);
+                    ep.eqInt = CubeSqlOptimizer.EvalIntVal(p.val!, prms);
                     pickedTxPk = true;
                 } else {
                     ep.residualPreds.Add(p);
@@ -197,7 +203,7 @@ public class CubeSqlOptimizer {
 
         // SELECT 专属优化：覆盖索引检测、ORDER BY 序消除、Top-K 有界堆
         if (sql.stmtKind == CubeSqlPlan.STMT_SELECT && sql.joinType == CubeSqlPlan.JOIN_NONE) {
-            CubeSqlOptimizer.AnalyzeSelectOptimizations(ep, sql, rt, schema, hasActiveTx);
+            CubeSqlOptimizer.AnalyzeSelectOptimizations(ep, sql, rt, schema, hasActiveTx, denseIdPk);
         }
 
         if (sql.isExplain) {
@@ -251,7 +257,7 @@ public class CubeSqlOptimizer {
         return false;
     }
 
-    private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms) {
+    private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms, bool denseIdPk) {
         int bestScore = 0;
         int bestKind = CubeExecPlan.ACCESS_SCAN;
         string bestCol = "";
@@ -305,7 +311,7 @@ public class CubeSqlOptimizer {
         for (int ci = 0; ci < candCols.Count; ci = ci + 1) {
             string colName = candCols[ci];
             RecordColumn? rc = schema.FindColumn(colName);
-            bool isPk = rc == null && CubeSqlOptimizer.IsRowId(colName);
+            bool isPk = CubeSqlOptimizer.IsDenseRowId(colName, schema, denseIdPk);
             bool isPaged = false;
             bool isNativeInt = false;
             bool isNativeStr = false;
@@ -358,7 +364,7 @@ public class CubeSqlOptimizer {
                 if (!CubeSqlOptimizer.SameCol(p.col, colName)) { continue; }
                 if (p.kind == CubeSqlPred.PRED_CMP && p.val != null) {
                     if (isPk || isNativeInt) {
-                        long v = CubeSqlOptimizer.EvalIntVal(p.val, prms);
+                        long v = CubeSqlOptimizer.EvalIntVal(p.val!, prms);
                         if (p.op == CubeSqlPred.OP_EQ) {
                             if (hasEq && eqI != v) { conflict = true; }
                             hasEq = true; eqI = v;
@@ -379,8 +385,8 @@ public class CubeSqlOptimizer {
                         hasEq = true; eqS = sv;
                     }
                 } else if (p.kind == CubeSqlPred.PRED_BETWEEN && p.val != null && p.val2 != null && (isPk || isNativeInt)) {
-                    long bLo = CubeSqlOptimizer.EvalIntVal(p.val, prms);
-                    long bHi = CubeSqlOptimizer.EvalIntVal(p.val2, prms);
+                    long bLo = CubeSqlOptimizer.EvalIntVal(p.val!, prms);
+                    long bHi = CubeSqlOptimizer.EvalIntVal(p.val2!, prms);
                     if (!hasLo || bLo > lo) { lo = bLo; hasLo = true; }
                     if (!hasHi || bHi < hi) { hi = bHi; hasHi = true; }
                 } else if (p.kind == CubeSqlPred.PRED_IN && p.inVals != null) {
@@ -517,7 +523,7 @@ public class CubeSqlOptimizer {
         }
     }
 
-    private static void AnalyzeSelectOptimizations(CubeExecPlan ep, CubeSqlPlan sql, RecordTable rt, RecordSchema schema, bool hasActiveTx) {
+    private static void AnalyzeSelectOptimizations(CubeExecPlan ep, CubeSqlPlan sql, RecordTable rt, RecordSchema schema, bool hasActiveTx, bool denseIdPk) {
         List<CubeSqlSelectItem>? sel = sql.selectItems;
         if (sel == null || sel.Count == 0) { return; }
 
@@ -534,7 +540,7 @@ public class CubeSqlOptimizer {
                     CubeSqlSelectItem it = sel[i];
                     if (it.kind == CubeSqlSelectItem.SEL_CONST_INT || it.kind == CubeSqlSelectItem.SEL_CONST_TEXT) { continue; }
                     if (it.kind == CubeSqlSelectItem.SEL_COL) {
-                        if (CubeSqlOptimizer.IsRowId(it.colName) && schema.FindColumn(it.colName) == null) { continue; }
+                        if (CubeSqlOptimizer.IsDenseRowId(it.colName, schema, denseIdPk)) { continue; }
                         if ((ep.accessKind == CubeExecPlan.ACCESS_IDX_EQ) && CubeSqlOptimizer.SameCol(it.colName, ep.indexCol)) { continue; }
                         if (ep.hasSecondIndex && ep.secondAccessKind == CubeExecPlan.ACCESS_IDX_EQ && CubeSqlOptimizer.SameCol(it.colName, ep.secondIndexCol)) { continue; }
                     }
@@ -550,7 +556,7 @@ public class CubeSqlOptimizer {
         if (orders != null && orders.Count > 0 && !sql.hasAggregate && sql.groupByCol.Length == 0 && !sql.distinct) {
             if (orders.Count == 1 && !ep.hasSecondIndex) {
                 CubeSqlOrderItem ord = orders[0];
-                bool ordIsPk = CubeSqlOptimizer.IsRowId(ord.colName) && schema.FindColumn(ord.colName) == null;
+                bool ordIsPk = CubeSqlOptimizer.IsDenseRowId(ord.colName, schema, denseIdPk);
                 // 2a. ORDER BY id [ASC|DESC]：Scan 或 PK Range 天然按 id 有序
                 if (ordIsPk && !hasActiveTx && (ep.accessKind == CubeExecPlan.ACCESS_SCAN || ep.accessKind == CubeExecPlan.ACCESS_PK_RANGE || ep.accessKind == CubeExecPlan.ACCESS_PK_EQ)) {
                     ep.orderEliminated = true;
@@ -631,7 +637,7 @@ public class CubeSqlOptimizer {
     }
 
     // 生成 SQLite 兼容的 4 列 EXPLAIN QUERY PLAN 结果集 (id, parent, notused, detail)
-    public static DbResult FormatExplain(CubeExecPlan ep, CubeSqlPlan sql, RecordTable? joinRt) {
+    public static DbResult FormatExplain(CubeExecPlan ep, CubeSqlPlan sql, RecordTable? joinRt, bool joinRightDenseIdPk = false) {
         DbResult res = new DbResult();
         res.SetColumnCount(4);
         res.AddColumnName("id");
@@ -645,8 +651,8 @@ public class CubeSqlOptimizer {
             string strategy = "USING HASH JOIN";
             if (joinRt != null) {
                 RecordSchema jSchema = joinRt.Schema();
-                bool rightIsPk = CubeSqlOptimizer.IsRowId(sql.joinRightCol) && jSchema.FindColumn(sql.joinRightCol) == null;
-                bool leftIsPk = CubeSqlOptimizer.IsRowId(sql.joinLeftCol) && jSchema.FindColumn(sql.joinLeftCol) == null;
+                bool rightIsPk = CubeSqlOptimizer.IsDenseRowId(sql.joinRightCol, jSchema, joinRightDenseIdPk);
+                bool leftIsPk = CubeSqlOptimizer.IsDenseRowId(sql.joinLeftCol, jSchema, joinRightDenseIdPk);
                 string rAlias = sql.joinTableAlias.Length > 0 ? sql.joinTableAlias : sql.joinTableName;
                 bool rOnRight = sql.joinRightQual.Length == 0 || CubeSqlOptimizer.SameCol(sql.joinRightQual, rAlias) || CubeSqlOptimizer.SameCol(sql.joinRightQual, sql.joinTableName);
                 if ((rOnRight && rightIsPk) || (!rOnRight && leftIsPk)) {

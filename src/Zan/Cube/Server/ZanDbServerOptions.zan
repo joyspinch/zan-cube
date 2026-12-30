@@ -13,7 +13,7 @@ public class ZanDbServerOptions {
 
     public string path;
     // 本地数据库加密口令，独立于客户端访问令牌。
-    public string databasePassword;
+    public string databasePassword = "";
     public string host;
     public int port;
     public string token;

@@ -270,11 +270,11 @@ public class ZanDbProtocol {
         return true;
     }
 
-    public static async JsonValue ReadAsync(TcpClient client, int timeoutMs, CancellationToken cancellation) {
+    public static async JsonValue ReadAsync(TcpClient client, int timeoutMs, CancellationToken? cancellation) {
         if (client == null) { throw new ArgumentException("Active client required."); }
         if (timeoutMs <= 0) { throw new ArgumentException("timeoutMs must be positive."); }
         ZanDbIoLease lease = new ZanDbIoLease(client, timeoutMs, cancellation);
-        JsonValue result = null;
+        JsonValue? result = null;
         try {
             byte[] header = new byte[4];
             bool present = await ZanDbProtocol.ReadExact(client, header, 4, true);
@@ -299,7 +299,7 @@ public class ZanDbProtocol {
             await lease.FinishAsync();
             lease.ThrowIfAborted();
         }
-        return result;
+        return result!;
     }
 
     public static async void WriteExact(TcpClient client, byte[] bytes, int length) {
@@ -313,7 +313,7 @@ public class ZanDbProtocol {
         }
     }
 
-    public static async void WriteAsync(TcpClient client, JsonValue value, int timeoutMs, CancellationToken cancellation) {
+    public static async void WriteAsync(TcpClient client, JsonValue value, int timeoutMs, CancellationToken? cancellation) {
         if (client == null) { throw new ArgumentException("Active client required."); }
         if (value == null) { throw new ArgumentException("Response value must not be null."); }
         if (timeoutMs <= 0) { throw new ArgumentException("timeoutMs must be positive."); }
@@ -329,7 +329,7 @@ public class ZanDbProtocol {
         frame[2] = (byte)((length >> 8) & 255);
         frame[3] = (byte)(length & 255);
         Buffer.CopyString(text, 0, frame, 4, length);
-        ZanDbIoLease lease = new ZanDbIoLease(client, timeoutMs, cancellation);
+        ZanDbIoLease lease = new ZanDbIoLease(client, timeoutMs, cancellation!);
         try {
             await ZanDbProtocol.WriteExact(client, frame, total);
         } finally {

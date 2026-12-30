@@ -9,24 +9,24 @@ namespace Zan.Cube;
 public partial class Collection {
     private void WriteDocRecord(int id, JsonValue doc) {
         doc.Set("_id", JsonValue.NewNum(Convert.ToString(id)));
-        this.kv.Put(DocKey(id), EncodeDoc(doc));
+        this.kv!.Put(DocKey(id), EncodeDoc(doc));
         AddIndexEntries(id, doc);
-        this.search.Stage(id, doc);
+        this.search!.Stage(id, doc);
     }
 
     // 存储新文档，分配并返回其 _id（同时写入文档中）。
     public int Insert(JsonValue doc) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             return this.InsertLocked(doc);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 持写锁内部实现（供公共锁壳及批/原子操作复用）。
     public int InsertLocked(JsonValue doc) {
         SyncMeta();
         PrepareDoc(doc);
-        this.kv.Begin();
+        this.kv!.Begin();
         try {
             int id = NextIdLocked();
             WriteDocRecord(id, doc);
@@ -34,7 +34,7 @@ public partial class Collection {
             CachePut(id, doc);
             return id;
         } catch (Exception _ex) {
-            this.kv.Rollback();
+            this.kv!.Rollback();
             SyncMeta();
             throw;
         }
@@ -43,12 +43,12 @@ public partial class Collection {
     // 在单个原子提交中批量插入（整批只做一次 WAL 刷新），返回第一个分配的 id。
     public int InsertBulk(List<JsonValue> docs) {
         if (docs == null) { throw new ArgumentNullException("docs"); }
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             if (docs.Count == 0) { return 0; }
             SyncMeta();
             for (int i = 0; i < docs.Count; i = i + 1) { PrepareDoc(docs[i]); }
-            this.kv.Begin();
+            this.kv!.Begin();
             try {
                 int first = 0;
                 for (int i = 0; i < docs.Count; i = i + 1) {
@@ -60,17 +60,17 @@ public partial class Collection {
                 for (int i = 0; i < docs.Count; i = i + 1) { CachePut(first + i, docs[i]); }
                 return first;
             } catch (Exception _ex) {
-                this.kv.Rollback();
+                this.kv!.Rollback();
                 SyncMeta();
                 throw;
             }
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 类型化向量批量直插：「名 + float32 向量」两字段行直接编码为记录 tape（免 JsonValue 装箱），
     // 并喂两字段轻量文档走索引与搜索 staging；整批单事务提交，返回第一个分配的 id。
     public int InsertVectorBulk(List<string> names, List<float[]> vectors, string nameField, string vecField) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             if (names == null || vectors == null || names.Count != vectors.Count) {
                 throw new ArgumentException("InsertVectorBulk: names and vectors must be same non-null length");
@@ -97,7 +97,7 @@ public partial class Collection {
             }
             if (names.Count == 0) { return 0; }
             SyncMeta();
-            this.kv.Begin();
+            this.kv!.Begin();
             List<JsonValue> cacheDocs = new List<JsonValue>();
             try {
                 int first = 0;
@@ -123,7 +123,7 @@ public partial class Collection {
                         for (int j = 0; j < dims; j = j + 1) { b.WriteF32(vectors[i][j]); }
                         string encoded = Collection.EscapeRecord(b);
                         freed = true;
-                        this.kv.Put(DocKey(id), encoded);
+                        this.kv!.Put(DocKey(id), encoded);
                     } finally {
                         if (!freed) { b.Free(); }
                     }
@@ -134,9 +134,9 @@ public partial class Collection {
                     for (int j = 0; j < dims; j = j + 1) { dv[j] = vectors[i][j]; }
                     doc.Set(vecField, JsonValue.NewDoubleArray(dv));
                     doc.Set("_id", JsonValue.NewNum(Convert.ToString(id)));
-                    this.search.Validate(doc);
+                    this.search!.Validate(doc);
                     AddIndexEntries(id, doc);
-                    this.search.Stage(id, doc);
+                    this.search!.Stage(id, doc);
                     cacheDocs.Add(doc);
                 }
                 PersistKeyDict();
@@ -144,19 +144,19 @@ public partial class Collection {
                 for (int i = 0; i < cacheDocs.Count; i = i + 1) { CachePut(first + i, cacheDocs[i]); }
                 return first;
             } catch (Exception _ex) {
-                this.kv.Rollback();
+                this.kv!.Rollback();
                 SyncMeta();
                 throw;
             }
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 返回文档；优先走内存 LRU Buffer Pool，未命中则反序列化；不存在则返回 null。
     public JsonValue FindById(int id) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             return this.FindByIdLocked(id);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public JsonValue FindByIdLocked(int id) {
@@ -165,38 +165,38 @@ public partial class Collection {
         if (cached != null) {
             return cached.Clone();
         }
-        string body = this.kv.Get(DocKey(id));
-        JsonValue doc = null;
+        string body = this.kv!.Get(DocKey(id));
+        JsonValue? doc = null;
         if (body.Length > 0) {
             doc = DecodeDoc(body);
-            doc.Set("_id", JsonValue.NewNum(Convert.ToString(id)));
+            doc!.Set("_id", JsonValue.NewNum(Convert.ToString(id)));
             CachePut(id, doc);
-            return doc.Clone();
+            return doc!.Clone();
         }
-        return doc;
+        return doc!;
     }
 
     // 文档 id 是否存在。
     public bool Exists(int id) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
-            return this.kv.Contains(DocKey(id));
-        } finally { this.tlock.ExitRead(); }
+            return this.kv!.Contains(DocKey(id));
+        } finally { this.tlock!.ExitRead(); }
     }
 
     // 替换现有文档；id 不存在时返回 false。
     public bool Update(int id, JsonValue doc) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             return this.UpdateLocked(id, doc);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     public bool UpdateLocked(int id, JsonValue doc) {
-        if (!this.kv.Contains(DocKey(id))) { return false; }
+        if (!this.kv!.Contains(DocKey(id))) { return false; }
         SyncMeta();
         PrepareDoc(doc);
-        this.kv.Begin();
+        this.kv!.Begin();
         try {
             if (this.indexedFields.Count > 0) { RemoveIndexEntries(id, FindByIdLocked(id)); }
             WriteDocRecord(id, doc);
@@ -204,7 +204,7 @@ public partial class Collection {
             CachePut(id, doc);
             return true;
         } catch (Exception _ex) {
-            this.kv.Rollback();
+            this.kv!.Rollback();
             SyncMeta();
             throw;
         }
@@ -212,32 +212,32 @@ public partial class Collection {
 
     // 在显式 id 下插入或替换，并推进自增 id 序列越过该 id。
     public void Upsert(int id, JsonValue doc) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             UpsertLocked(id, doc);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     public void UpsertLocked(int id, JsonValue doc) {
         if (id < 1) { throw new ArgumentException("document id must be positive"); }
         SyncMeta();
         PrepareDoc(doc);
-        this.kv.Begin();
+        this.kv!.Begin();
         try {
-            string cur = this.kv.Get(SeqKey());
+            string cur = this.kv!.Get(SeqKey());
             int seq = cur.Length > 0 ? Convert.ToInt(cur) : 0;
             if (id > seq) {
-                this.kv.Put(SeqKey(), Convert.ToString(id));
+                this.kv!.Put(SeqKey(), Convert.ToString(id));
                 if (this.nextIdCache < id) { this.nextIdCache = id; }
             }
-            if (this.indexedFields.Count > 0 && this.kv.Contains(DocKey(id))) {
+            if (this.indexedFields.Count > 0 && this.kv!.Contains(DocKey(id))) {
                 RemoveIndexEntries(id, FindByIdLocked(id));
             }
             WriteDocRecord(id, doc);
             CommitWrite();
             CachePut(id, doc);
         } catch (Exception _ex) {
-            this.kv.Rollback();
+            this.kv!.Rollback();
             SyncMeta();
             throw;
         }
@@ -245,24 +245,24 @@ public partial class Collection {
 
     // 删除文档及其索引条目；返回该 id 是否原本存在。
     public bool DeleteById(int id) {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             return this.DeleteByIdLocked(id);
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     public bool DeleteByIdLocked(int id) {
         SyncMeta();
-        this.kv.Begin();
+        this.kv!.Begin();
         try {
             if (this.indexedFields.Count > 0) { RemoveIndexEntries(id, FindByIdLocked(id)); }
-            bool existed = this.kv.Delete(DocKey(id));
-            if (existed) { this.search.Stage(id, null); }
+            bool existed = this.kv!.Delete(DocKey(id));
+            if (existed) { this.search!.Stage(id, null); }
             CommitWrite();
             if (existed) { CacheEvict(id); }
             return existed;
         } catch (Exception _ex) {
-            this.kv.Rollback();
+            this.kv!.Rollback();
             SyncMeta();
             throw;
         }
@@ -272,48 +272,48 @@ public partial class Collection {
 
     // FindById 的协程版本：读操作会维护缓存，因此独占写锁。
     public async JsonValue FindByIdAsync(int id) {
-        await this.rw.EnterWrite();
-        this.tlock.EnterWrite();
+        await this.rw!.EnterWrite();
+        this.tlock!.EnterWrite();
         try { return FindByIdLocked(id); }
-        finally { this.tlock.ExitWrite(); this.rw.ExitWrite(); }
+        finally { this.tlock!.ExitWrite(); this.rw!.ExitWrite(); }
     }
 
     // Insert 的协程版本：在共享读写锁的写侧执行。
     public async int InsertAsync(JsonValue doc) {
-        await this.rw.EnterWrite();
-        this.tlock.EnterWrite();
+        await this.rw!.EnterWrite();
+        this.tlock!.EnterWrite();
         try { return InsertLocked(doc); }
-        finally { this.tlock.ExitWrite(); this.rw.ExitWrite(); }
+        finally { this.tlock!.ExitWrite(); this.rw!.ExitWrite(); }
     }
 
     // Update 的协程版本：在共享读写锁的写侧执行。
     public async bool UpdateAsync(int id, JsonValue doc) {
-        await this.rw.EnterWrite();
-        this.tlock.EnterWrite();
+        await this.rw!.EnterWrite();
+        this.tlock!.EnterWrite();
         try { return UpdateLocked(id, doc); }
-        finally { this.tlock.ExitWrite(); this.rw.ExitWrite(); }
+        finally { this.tlock!.ExitWrite(); this.rw!.ExitWrite(); }
     }
 
     // DeleteById 的协程版本：在共享读写锁的写侧执行。
     public async bool DeleteByIdAsync(int id) {
-        await this.rw.EnterWrite();
-        this.tlock.EnterWrite();
+        await this.rw!.EnterWrite();
+        this.tlock!.EnterWrite();
         try { return DeleteByIdLocked(id); }
-        finally { this.tlock.ExitWrite(); this.rw.ExitWrite(); }
+        finally { this.tlock!.ExitWrite(); this.rw!.ExitWrite(); }
     }
 
     // 对单篇文档的原子读改写：fn 在写临界区内基于最新已提交版本运行，
     // 返回非 null 替换值并更新成功时返回 true。
     public async bool UpdateAtomic(int id, DocUpdater fn) {
         if (fn == null) { return false; }
-        await this.rw.EnterWrite();
-        this.tlock.EnterWrite();
+        await this.rw!.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
             JsonValue cur = FindByIdLocked(id);
             if (cur == null) { return false; }
             JsonValue next = fn(cur);
             if (next == null) { return false; }
             return UpdateLocked(id, next);
-        } finally { this.tlock.ExitWrite(); this.rw.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); this.rw!.ExitWrite(); }
     }
 }

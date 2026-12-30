@@ -9,14 +9,14 @@ namespace Zan.Cube;
 public partial class Collection {
     public int ScanNumField(string field, NumVisit visit) {
         if (visit == null) { throw new ArgumentNullException("visit"); }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             SyncMeta();
             int kid = KeyIdOf(field);
             if (kid == 0) { return 0; }
             string hi = "c:" + this.name + ";";
             int n = 0;
-            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+            this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
                 long v;
                 if (FieldNumRow(row, kid, out v)) {
                     n = n + 1;
@@ -25,20 +25,20 @@ public partial class Collection {
                 return true;
             });
             return n;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public int ScanStrField(string field, StrVisit visit) {
         if (visit == null) { throw new ArgumentNullException("visit"); }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             SyncMeta();
             int kid = KeyIdOf(field);
             if (kid == 0) { return 0; }
             string hi = "c:" + this.name + ";";
             int n = 0;
-            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
-                string s = FieldTextRow(row, kid);
+            this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                string? s = FieldTextRow(row, kid);
                 if (s != null) {
                     n = n + 1;
                     if (!visit(Collection.IdOfKey(row.Key()), s)) { return false; }
@@ -46,11 +46,11 @@ public partial class Collection {
                 return true;
             });
             return n;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public long SumField(string field) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             SyncMeta();
             int kid = KeyIdOf(field);
@@ -62,13 +62,13 @@ public partial class Collection {
             }
             long sum = 0;
             string hi = "c:" + this.name + ";";
-            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+            this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
                 long v;
                 if (FieldNumRow(row, kid, out v)) { sum = sum + v; }
                 return true;
             });
             return sum;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     static void IncGroup(Dictionary<string, int> groups, string key) {
@@ -82,10 +82,10 @@ public partial class Collection {
     }
 
     public Dictionary<string, int> CountGroups(string field) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             return CountGroupsLocked(field);
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public Dictionary<string, int> CountGroupsLocked(string field) {
@@ -100,7 +100,7 @@ public partial class Collection {
             int baseLen = head.Length;
             string[] lastVal = new string[1];
             int[] lastCount = new int[1];
-            int kernelN = this.kv.TryScanKeyKernel(head, endKey,
+            int kernelN = this.kv!.TryScanKeyKernel(head, endKey,
             delegate(nint basePtr, int keyOff, int keyLen) {
                 int vStart = keyOff + baseLen;
                 int vLen = 0;
@@ -129,7 +129,7 @@ public partial class Collection {
                 return groups;
             }
             List<KvEntry> entries = new List<KvEntry>();
-            this.kv.ScanRange(head, endKey, 0, entries);
+            this.kv!.ScanRange(head, endKey, 0, entries);
             for (int i = 0; i < entries.Count; i = i + 1) {
                 string k = entries[i].key;
                 int tab = k.IndexOf("\t", baseLen);
@@ -139,8 +139,8 @@ public partial class Collection {
             return groups;
         }
         string docHi = "c:" + this.name + ";";
-        this.kv.ScanRows("c:" + this.name + ":", docHi, delegate(ScanRow row) {
-            string s = FieldTextRow(row, kid);
+        this.kv!.ScanRows("c:" + this.name + ":", docHi, delegate(ScanRow row) {
+            string? s = FieldTextRow(row, kid);
             if (s != null) { Collection.IncGroup(groups, s); }
             return true;
         });
@@ -148,41 +148,41 @@ public partial class Collection {
     }
 
     public int CountByField(string field, string val) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             SyncMeta();
             int n = 0;
-            if (HasIndexLocked(field) && !this.kv.Contains(IdxPosKey(field))) {
+            if (HasIndexLocked(field) && !this.kv!.Contains(IdxPosKey(field))) {
                 List<KvEntry> entries = new List<KvEntry>();
-                return this.kv.ScanPrefix(IdxPrefix(field, val), 0, entries);
+                return this.kv!.ScanPrefix(IdxPrefix(field, val), 0, entries);
             }
             int kid = KeyIdOf(field);
             if (kid == 0) { return 0; }
             bool fastReject = EqFastReject(val);
             string hi = "c:" + this.name + ";";
-            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+            this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
                 if (FieldEqualsRow(row, kid, val, fastReject)) { n = n + 1; }
                 return true;
             });
             return n;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public int Count() {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
-            return this.kv.CountRange("c:" + this.name + ":", "c:" + this.name + ";");
-        } finally { this.tlock.ExitRead(); }
+            return this.kv!.CountRange("c:" + this.name + ":", "c:" + this.name + ";");
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public List<JsonValue> FindAll() {
-        this.tlock.EnterRead();
-        try { return FindRangeLocked(0, 0, 0); } finally { this.tlock.ExitRead(); }
+        this.tlock!.EnterRead();
+        try { return FindRangeLocked(0, 0, 0); } finally { this.tlock!.ExitRead(); }
     }
 
     public List<JsonValue> FindRange(int fromId, int toId, int limit) {
-        this.tlock.EnterRead();
-        try { return FindRangeLocked(fromId, toId, limit); } finally { this.tlock.ExitRead(); }
+        this.tlock!.EnterRead();
+        try { return FindRangeLocked(fromId, toId, limit); } finally { this.tlock!.ExitRead(); }
     }
 
     public List<JsonValue> FindRangeLocked(int fromId, int toId, int limit) {
@@ -190,7 +190,7 @@ public partial class Collection {
         string lo = DocKey(fromId);
         string hi = toId > 0 ? DocKey(toId) : ("c:" + this.name + ";");
         List<JsonValue> docs = new List<JsonValue>();
-        this.kv.ScanBetween(lo, hi, delegate(string k, string v) {
+        this.kv!.ScanBetween(lo, hi, delegate(string k, string v) {
             JsonValue doc = DecodeDoc(v);
             doc.Set("_id", JsonValue.NewNum(Convert.ToString(Collection.IdOfKey(k))));
             docs.Add(doc);
@@ -201,15 +201,15 @@ public partial class Collection {
 
     public int ScanField(string field, FieldVisit visit) {
         if (visit == null) { throw new ArgumentNullException("visit"); }
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             SyncMeta();
             int kid = KeyIdOf(field);
             if (kid == 0) { return 0; }
             string hi = "c:" + this.name + ";";
             int n = 0;
-            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
-                JsonValue f = FieldOfRow(row, kid);
+            this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+                JsonValue? f = FieldOfRow(row, kid);
                 if (f != null) {
                     n = n + 1;
                     if (!visit(Collection.IdOfKey(row.Key()), f)) { return false; }
@@ -217,12 +217,12 @@ public partial class Collection {
                 return true;
             });
             return n;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public bool NumAggregate(string field, NumAcc acc, out int fromId) {
-        this.tlock.EnterRead();
-        try { return NumAggregateLocked(field, acc, out fromId); } finally { this.tlock.ExitRead(); }
+        this.tlock!.EnterRead();
+        try { return NumAggregateLocked(field, acc, out fromId); } finally { this.tlock!.ExitRead(); }
     }
 
     // 单段稳态走块级内核；遇转义/文本数值时在该行起回退权威字符串走读，避免重复计入。
@@ -235,7 +235,7 @@ public partial class Collection {
         int[] fallbackId = new int[1];
         fallbackId[0] = -1;
         bool[] walk = new bool[1];
-        int kernelN = this.kv.TryScanKernel(lo, hi,
+        int kernelN = this.kv!.TryScanKernel(lo, hi,
         delegate(nint basePtr, int keyOff, int keyLen, int valOff, int valLen) {
             int id = Collection.IdOfPtr(basePtr + keyOff, keyLen);
             if (id <= fallbackId[0]) { return true; }
@@ -249,7 +249,7 @@ public partial class Collection {
         if (kernelN < 0) { return false; }
         fromId = walk[0] ? fallbackId[0] : 0;
         if (!walk[0]) { return true; }
-        this.kv.ScanRows(DocKey(fromId), hi, delegate(ScanRow row) {
+        this.kv!.ScanRows(DocKey(fromId), hi, delegate(ScanRow row) {
             long x;
             if (FieldNumRow(row, kid, out x)) { acc.Add(x); }
             return true;
@@ -258,7 +258,7 @@ public partial class Collection {
     }
 
     bool ExtremumField(string field, bool wantMin, out long v) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             v = 0;
             SyncMeta();
@@ -275,7 +275,7 @@ public partial class Collection {
             bool has = false;
             long acc = 0;
             string hi = "c:" + this.name + ";";
-            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+            this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
                 long x;
                 if (FieldNumRow(row, kid, out x)) {
                     if (!has || (wantMin ? x < acc : x > acc)) { acc = x; has = true; }
@@ -284,14 +284,14 @@ public partial class Collection {
             });
             if (has) { v = acc; }
             return has;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public bool MinField(string field, out long v) { return ExtremumField(field, true, out v); }
     public bool MaxField(string field, out long v) { return ExtremumField(field, false, out v); }
 
     public double AvgField(string field) {
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             SyncMeta();
             int kid = KeyIdOf(field);
@@ -304,7 +304,7 @@ public partial class Collection {
             long sum = 0;
             long cnt = 0;
             string hi = "c:" + this.name + ";";
-            this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+            this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
                 long x;
                 if (FieldNumRow(row, kid, out x)) {
                     sum = sum + x;
@@ -313,12 +313,12 @@ public partial class Collection {
                 return true;
             });
             return cnt == 0 ? 0.0 : (double)sum / (double)cnt;
-        } finally { this.tlock.ExitRead(); }
+        } finally { this.tlock!.ExitRead(); }
     }
 
     public List<int> FindTopIds(string field, int n) {
-        this.tlock.EnterRead();
-        try { return FindTopIdsLocked(field, n); } finally { this.tlock.ExitRead(); }
+        this.tlock!.EnterRead();
+        try { return FindTopIdsLocked(field, n); } finally { this.tlock!.ExitRead(); }
     }
 
     public List<int> FindTopIdsLocked(string field, int n) {
@@ -330,7 +330,7 @@ public partial class Collection {
         List<long> heapVal = new List<long>();
         List<int> heapId = new List<int>();
         string hi = "c:" + this.name + ";";
-        this.kv.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
+        this.kv!.ScanRows("c:" + this.name + ":", hi, delegate(ScanRow row) {
             long v;
             if (FieldNumRow(row, kid, out v)) {
                 int id = Collection.IdOfKey(row.Key());

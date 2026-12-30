@@ -20,9 +20,9 @@ private bool IsKeyShadowedByNewerSegs(string key, int fromSegIdx) {
     for (int j = this.segs.Count - 1; j >= fromSegIdx; j = j - 1) {
         SegRef r = this.segs[j];
         string unused = "";
-        int hit = r.seg.Lookup(key, out unused, this.cache, r.id);
-        if (r.seg.GetError() != "") {
-            this.Fail(r.seg.GetError());
+        int hit = r.seg!.Lookup(key, out unused, this.cache, r.id);
+        if (r.seg!.GetError() != "") {
+            this.Fail(r.seg!.GetError());
             return true;
         }
         if (hit == 1 || hit == 2) { return true; }
@@ -37,21 +37,21 @@ private bool IsKeyShadowedByNewerSegs(string key, int fromSegIdx) {
 // 全量归并（k == segs.Count）零额外查询、内存峰值仅 O(归并段游标 + Bloom 哈希)。
 public int MergeSomeSegments(int maxMerge) {
     if (!this.WriteReady() || maxMerge < 2 || this.segs.Count < 2 || this.txDepth > 0) { return 0; }
-    if (!this.log.Sync()) { this.Fail(this.log.GetError()); return 0; }
+    if (!this.log!.Sync()) { this.Fail(this.log!.GetError()); return 0; }
     int k = maxMerge < this.segs.Count ? maxMerge : this.segs.Count;
     long newId = this.nextSegId;
     if (newId == 9223372036854775807) { this.Fail("store segment id exhausted"); return 0; }
     string segPath = ZanStore.SegPath(this.basePath, newId);
     File.Delete(segPath);
     bool hasNewerSegs = k < this.segs.Count;
-    SegmentWriter wtr = null;
-    SegmentFile seg = null;
+    SegmentWriter? wtr = null;
+    SegmentFile? seg = null;
     List<SegCursor> cursors = new List<SegCursor>();
     bool published = false;
     bool adopted = false;
     try {
         wtr = SegmentWriter.CreateCore(segPath, this.cipher);
-        if (wtr.Failed()) { this.Fail(wtr.GetError()); return 0; }
+        if (wtr!.Failed()) { this.Fail(wtr!.GetError()); return 0; }
         for (int i = k - 1; i >= 0; i = i - 1) {
             cursors.Add(SegCursor.Open(this.segs[i].seg, ""));
         }
@@ -75,7 +75,7 @@ public int MergeSomeSegments(int maxMerge) {
                     decided = true;
                     if (c.Op() == 1 && !this.tombstones.ContainsKey(minKey)) {
                         if (!hasNewerSegs || !this.IsKeyShadowedByNewerSegs(minKey, k)) {
-                            wtr.Add(minKey, c.Val(), 1);
+                            wtr!.Add(minKey, c.Val(), 1);
                         } else if (!this.IsOpen()) {
                             return 0;
                         }
@@ -83,17 +83,17 @@ public int MergeSomeSegments(int maxMerge) {
                 }
                 c.Next();
             }
-            if (wtr.Failed()) { this.Fail(wtr.GetError()); return 0; }
+            if (wtr!.Failed()) { this.Fail(wtr!.GetError()); return 0; }
         }
         for (int i = 0; i < k; i = i + 1) {
-            if (this.segs[i].seg.GetError() != "") {
-                this.Fail(this.segs[i].seg.GetError());
+            if (this.segs[i].seg!.GetError() != "") {
+                this.Fail(this.segs[i].seg!.GetError!());
                 return 0;
             }
         }
-        if (!wtr.Finish()) { this.Fail(wtr.GetError()); return 0; }
+        if (!wtr!.Finish()) { this.Fail(wtr!.GetError()); return 0; }
         seg = SegmentFile.OpenCore(segPath, this.cipher);
-        if (seg.GetError() != "") { this.Fail(seg.GetError()); return 0; }
+        if (seg!.GetError() != "") { this.Fail(seg!.GetError!()); return 0; }
         // 段目录项持久化后再发布清单：断电最坏留下孤儿段
         // （同号覆盖），旧槽 + 完整日志仍可恢复。
         if (!PageFile.DirSync(ZanStore.DirOf(this.basePath))) {
@@ -112,7 +112,7 @@ public int MergeSomeSegments(int maxMerge) {
         published = true;
         if (ZanStore.CrashHook != null) { ZanStore.CrashHook("merge_mid_seg"); }
         // 归并不固化 memtable，恢复水位必须保持原值。
-        if (!this.PublishBoth(this.man.LogStartSeq(), newId + 1, ids)) { return 0; }
+        if (!this.PublishBoth(this.man!.LogStartSeq(), newId + 1, ids)) { return 0; }
         List<SegRef> old = this.segs;
         this.segs = remaining;
         this.nextSegId = newId + 1;
@@ -120,7 +120,7 @@ public int MergeSomeSegments(int maxMerge) {
         adopted = true;
         // 两个有效 fallback 槽都不再引用旧段后才允许删除。
         for (int i = 0; i < k; i = i + 1) {
-            old[i].seg.Close();
+            old[i].seg!.Close();
             File.Delete(ZanStore.SegPath(this.basePath, old[i].id));
         }
         this.commitsSinceSync = 0;
@@ -142,7 +142,7 @@ public bool WriteReady() {
     if (this.readOnly) { return false; }
     if (this.IsOpen()) { return true; }
     this.Fail(this.lastError != "" ? this.lastError
-    : (this.log != null && this.log.GetError() != "" ? this.log.GetError() : "store is closed"));
+    : (this.log != null && this.log!.GetError() != "" ? this.log!.GetError() : "store is closed"));
     return false;
 }
 
@@ -168,7 +168,7 @@ public int ScanBetween(string startKey, string endKey, StoreVisit visit) {
     List<SegCursor> cursors = new List<SegCursor>();
     try {
     for (int i = this.segs.Count - 1; i >= 0; i = i - 1) {
-        cursors.Add(SegCursor.Open(this.segs[i].seg, startKey));
+        cursors.Add(SegCursor.Open(this.segs[i].seg!, startKey));
     }
     // memtable 中键 ≥ startKey 的部分（每键至多一条，即最新版本），
     // 先过滤再排序：固化+归并后的常态是 memtable 为空，排序整段跳过。
@@ -278,7 +278,7 @@ public int ScanRows(string startKey, string endKey, ScanRowVisit visit) {
     if (endKey == null) { endKey = ""; }
     if (!this.IsOpen()) { return 0; }
     if (this.segs.Count == 1 && this.memtable.Count == 0) {
-        SegCursor c = SegCursor.Open(this.segs[0].seg, startKey);
+        SegCursor c = SegCursor.Open(this.segs[0].seg!, startKey);
         try {
             ScanRow row = new ScanRow();
             row.Bind(c);
@@ -329,7 +329,7 @@ public int CountRange(string startKey, string endKey) {
 // 字符串路径）。endKey 为空串 = 无上界。
 public int TryScanKernel(string startKey, string endKey, KernelVisit visit) {
     if (this.segs.Count != 1 || this.memtable.Count != 0) { return -1; }
-    return ScanKernel(this.segs[0].seg, startKey, endKey, visit);
+    return ScanKernel(this.segs[0].seg!, startKey, endKey, visit);
 }
 
 // 块级聚合内核（单段快速路径）：把块跨度一次读入（每
@@ -342,7 +342,7 @@ public int TryScanKernel(string startKey, string endKey, KernelVisit visit) {
 // 常态扫描（固化+归并后单段、memtable 空）的聚合与计数走
 // 这里——每行成本 = varint 解码 + 一次回调，无对象分配；每
 // 跨度成本 = 一次 ReadAt + 逐块 CRC（同会话首遍）。
-public int ScanKernel(SegmentFile seg, string startKey, string endKey, KernelVisit visit) {
+public int ScanKernel(SegmentFile? seg, string startKey, string endKey, KernelVisit visit) {
     if (seg == null || visit == null) { return 0; }
     if (startKey == null) { startKey = ""; }
     if (endKey == null) { endKey = ""; }
@@ -351,7 +351,7 @@ public int ScanKernel(SegmentFile seg, string startKey, string endKey, KernelVis
     int accepted = 0;
     bool bounded = endKey.Length > 0;
     bool hasTombs = this.tombstones.Count > 0;
-    ByteBuffer buf = null;
+    ByteBuffer? buf = null;
     bool stop = false;
     try {
     while (blockIdx < blockTotal && !stop) {
@@ -364,24 +364,24 @@ public int ScanKernel(SegmentFile seg, string startKey, string endKey, KernelVis
             spanLen = spanLen + seg.BlockLen(endBlock);
             endBlock = endBlock + 1;
         }
-        ByteBuffer nb = seg.LoadBlockSpan(blockIdx, endBlock, buf);
+        ByteBuffer? nb = seg.LoadBlockSpan(blockIdx, endBlock, buf);
         if (nb == null) { break; }
         buf = nb;
         int pos = 0;
-        int len = buf.Length();
+        int len = buf!.Length();
         while (pos < len) {
-            int op = buf.PeekU8(pos);
+            int op = buf!.PeekU8(pos);
             if (op != 1 && op != 2) { break; }
             int p = pos + 1;
-            long klen = buf.ReadVarIntAt(p, out p);
+            long klen = buf!.ReadVarIntAt(p, out p);
             if (klen < 0L || klen > (long)(len - p)) { break; }
             int keyOff = p;
             p = p + (int)klen;
             // 下界：定位块里可能有 < startKey 的前缀键（稀疏索
             // 引只保证块首 <= startKey），跳过。
-            if (buf.CmpRangeRaw(keyOff, (int)klen, startKey) < 0) {
+            if (buf!.CmpRangeRaw(keyOff, (int)klen, startKey) < 0) {
                 if (op == 2) { pos = p; continue; }
-                long skip = buf.ReadVarIntAt(p, out p);
+                long skip = buf!.ReadVarIntAt(p, out p);
                 if (skip < 0L || skip > (long)(len - p)) { break; }
                 pos = p + (int)skip;
                 continue;
@@ -392,21 +392,21 @@ public int ScanKernel(SegmentFile seg, string startKey, string endKey, KernelVis
                 pos = p;
                 continue;
             }
-            long vlen = buf.ReadVarIntAt(p, out p);
+            long vlen = buf!.ReadVarIntAt(p, out p);
             if (vlen < 0L || vlen > (long)(len - p)) { break; }
             int valOff = p;
             p = p + (int)vlen;
             // 起始定位之后段内按键序——首条越过上界即整段止步。
-            if (bounded && buf.CmpRangeRaw(keyOff, (int)klen, endKey) > 0) {
+            if (bounded && buf!.CmpRangeRaw(keyOff, (int)klen, endKey) > 0) {
                 stop = true;
                 break;
             }
-            if (hasTombs && this.tombstones.ContainsKey(buf.Str(keyOff, (int)klen))) {
+            if (hasTombs && this.tombstones.ContainsKey(buf!.Str(keyOff, (int)klen))) {
                 pos = p;
                 continue;
             }
             accepted = accepted + 1;
-            if (!visit(buf.Raw(), keyOff, (int)klen, valOff, (int)vlen)) {
+            if (!visit(buf!.Raw(), keyOff, (int)klen, valOff, (int)vlen)) {
                 stop = true;
                 break;
             }
@@ -422,9 +422,9 @@ public int ScanKernel(SegmentFile seg, string startKey, string endKey, KernelVis
 
 // 共享锁下的 <see cref="Scan"/>；可与并发写入共存。
 public async int ScanAsync(string fromKey, StoreVisit visit) {
-    await this.rw.EnterRead();
+    await this.rw!.EnterRead();
     try { return Scan(fromKey, visit); }
-    finally { this.rw.ExitRead(); }
+    finally { this.rw!.ExitRead(); }
 }
 
 // 物化式范围扫描：startKey（含）到 endKey（含，与
@@ -470,7 +470,7 @@ public int TryScanKeyKernel(string startKey, string endKey, KernelKeyVisit visit
 
 // <see cref="ScanKernel"/> 的键只读内档：与行版同
 // 跨度整读与上界/墓碑逻辑，只是不读值、交付键区间。
-public int ScanKeyKernel(SegmentFile seg, string startKey, string endKey, KernelKeyVisit visit) {
+public int ScanKeyKernel(SegmentFile? seg, string startKey, string endKey, KernelKeyVisit visit) {
     if (seg == null || visit == null) { return 0; }
     if (startKey == null) { startKey = ""; }
     if (endKey == null) { endKey = ""; }
@@ -479,7 +479,7 @@ public int ScanKeyKernel(SegmentFile seg, string startKey, string endKey, Kernel
     int accepted = 0;
     bool bounded = endKey.Length > 0;
     bool hasTombs = this.tombstones.Count > 0;
-    ByteBuffer buf = null;
+    ByteBuffer? buf = null;
     bool stop = false;
     try {
     while (blockIdx < blockTotal && !stop) {
@@ -490,49 +490,49 @@ public int ScanKeyKernel(SegmentFile seg, string startKey, string endKey, Kernel
             spanLen = spanLen + seg.BlockLen(endBlock);
             endBlock = endBlock + 1;
         }
-        ByteBuffer nb = seg.LoadBlockSpan(blockIdx, endBlock, buf);
+        ByteBuffer? nb = seg.LoadBlockSpan(blockIdx, endBlock, buf!);
         if (nb == null) { break; }
         buf = nb;
         int pos = 0;
-        int len = buf.Length();
+        int len = buf!.Length();
         while (pos < len) {
-            int op = buf.PeekU8(pos);
+            int op = buf!.PeekU8(pos);
             if (op != 1 && op != 2) { break; }
             int p = pos + 1;
-            long klen = buf.ReadVarIntAt(p, out p);
+            long klen = buf!.ReadVarIntAt(p, out p);
             if (klen < 0L || klen > (long)(len - p)) { break; }
             int keyOff = p;
             p = p + (int)klen;
             // 下界：定位块里可能有 < startKey 的前缀键（稀疏索
             // 引只保证块首 <= startKey），跳过。
-            if (buf.CmpRangeRaw(keyOff, (int)klen, startKey) < 0) {
+            if (buf!.CmpRangeRaw(keyOff, (int)klen, startKey) < 0) {
                 if (op == 2) { pos = p; continue; }
-                long skip = buf.ReadVarIntAt(p, out p);
+                long skip = buf!.ReadVarIntAt(p, out p);
                 if (skip < 0L || skip > (long)(len - p)) { break; }
                 pos = p + (int)skip;
                 continue;
             }
             if (op == 2) {
-                if (bounded && buf.CmpRangeRaw(keyOff, (int)klen, endKey) > 0) {
+                if (bounded && buf!.CmpRangeRaw(keyOff, (int)klen, endKey) > 0) {
                     stop = true;
                     break;
                 }
                 pos = p;
                 continue;
             }
-            long vlen = buf.ReadVarIntAt(p, out p);
+            long vlen = buf!.ReadVarIntAt(p, out p);
             if (vlen < 0L || vlen > (long)(len - p)) { break; }
             p = p + (int)vlen;
-            if (bounded && buf.CmpRangeRaw(keyOff, (int)klen, endKey) > 0) {
+            if (bounded && buf!.CmpRangeRaw(keyOff, (int)klen, endKey) > 0) {
                 stop = true;
                 break;
             }
-            if (hasTombs && this.tombstones.ContainsKey(buf.Str(keyOff, (int)klen))) {
+            if (hasTombs && this.tombstones.ContainsKey(buf!.Str(keyOff, (int)klen))) {
                 pos = p;
                 continue;
             }
             accepted = accepted + 1;
-            if (!visit(buf.Raw(), keyOff, (int)klen)) {
+            if (!visit(buf!.Raw(), keyOff, (int)klen)) {
                 stop = true;
                 break;
             }
@@ -549,7 +549,7 @@ public int ScanKeyKernel(SegmentFile seg, string startKey, string endKey, Kernel
 // 将缓冲与 OS 缓存全部强制落盘。
 public void Checkpoint() {
     if (!this.WriteReady()) { return; }
-    if (!this.log.Sync()) { this.Fail(this.log.GetError()); return; }
+    if (!this.log!.Sync()) { this.Fail(this.log!.GetError()); return; }
     this.commitsSinceSync = 0;
     this.bytesSinceSync = 0;
 }
@@ -596,14 +596,14 @@ public List<string> IntegrityCheck() {
     }
     // 日志帧（撕裂尾不算损坏）；Verify 只读不碰句柄错误态；无 WAL 的只读句柄跳过。
     if (this.log != null) {
-        string logError = this.log.Verify();
+        string logError = this.log!.Verify();
         if (logError != "") {
             problems.Add("log: " + logError);
         }
     }
     // 清单：当前槽开库已验证必好；另一槽不可读且文件在
     // = 冗余降级。
-    int other = this.man.curSlot == 0 ? 1 : 0;
+    int other = this.man!.curSlot == 0 ? 1 : 0;
     string otherPath = Manifest.SlotPath(this.basePath, other);
     if (File.Exists(otherPath)) {
         Manifest probe = new Manifest();
@@ -678,14 +678,14 @@ internal void BackupWithPersistence(string targetPath, BackupPersistence persist
     if (!this.IsOpen()) {
         throw new IOException("flush before backup failed: " + this.GetError());
     }
-    if (this.log.Size() != 0L || this.log.PendingBytes() != 0) {
+    if (this.log!.Size() != 0L || this.log!.PendingBytes() != 0) {
         throw new IOException("backup checkpoint left a nonempty WAL");
     }
 
     // 2. 截取不可变快照状态：段清单、日志水位、段游标。
     List<long> snapIds = this.SegIdList();
-    long snapStartSeq = this.man.LogStartSeq();
-    long snapNextId = this.man.NextSegId();
+    long snapStartSeq = this.man!.LogStartSeq();
+    long snapNextId = this.man!.NextSegId();
 
     // 加密导出只接受新路径，保留原库与已有备份。
     persistence.Prepare(this, target);
@@ -729,15 +729,15 @@ internal void BackupWithPersistence(string targetPath, BackupPersistence persist
             probe.Close();
             throw new IOException("backup verification open failed: " + openErr);
         }
-        List<string> problems = null;
+        List<string>? problems = null;
         try { problems = probe.IntegrityCheck(); }
         finally { probe.Close(); }
         if (probe.GetError() != "") {
             throw new IOException("backup verification close failed: " + probe.GetError());
         }
-        if (problems.Count > 0) {
+        if (problems!.Count > 0) {
             StringBuilder msg = new StringBuilder();
-            for (int i = 0; i < problems.Count; i = i + 1) {
+            for (int i = 0; i < problems!.Count; i = i + 1) {
                 if (i > 0) { msg.Append("; "); }
                 msg.Append(problems[i]);
             }
@@ -757,16 +757,16 @@ internal void BackupWithPersistence(string targetPath, BackupPersistence persist
 
 // 协程异步热备份（排他写锁保护）。
 public async void BackupAsync(string targetPath) {
-    await this.rw.EnterWrite();
+    await this.rw!.EnterWrite();
     try {
         this.Backup(targetPath);
     } finally {
-        this.rw.ExitWrite();
+        this.rw!.ExitWrite();
     }
 }
 
 // 按段号找段句柄。
-public SegRef FindSeg(long id) {
+public SegRef? FindSeg(long id) {
     for (int i = 0; i < this.segs.Count; i = i + 1) {
         if (this.segs[i].id == id) { return this.segs[i]; }
     }
@@ -774,8 +774,8 @@ public SegRef FindSeg(long id) {
 }
 
 // 失败关闭：保留首个诊断，丢弃事务，绝不重刷失败 pending 帧。
-public void Fail(string error) {
-    if (this.lastError == "") { this.lastError = error != "" ? error : "store I/O failed"; }
+public void Fail(string? error) {
+    if (this.lastError == "") { this.lastError = (error != null && error != "") ? error! : "store I/O failed"; }
     if (this.txDepth > 0 || this.txPut.Count > 0 || this.txDel.Count > 0) {
         this.txDepth = 0;
         this.txPut.Clear();
@@ -788,11 +788,11 @@ public void Fail(string error) {
 public void CloseResources() {
     if (this.closed) { return; }
     this.closed = true;
-    if (this.log != null) { this.log.Close(false); }
-    for (int i = 0; i < this.segs.Count; i = i + 1) { this.segs[i].seg.Close(); }
-    if (this.cipher != null) { this.cipher.Clear(); this.cipher = null; }
-    this.cache.Close();
-    this.rw.Close();
+    if (this.log != null) { this.log!.Close(false); }
+    for (int i = 0; i < this.segs.Count; i = i + 1) { this.segs[i].seg!.Close(); }
+    if (this.cipher != null) { this.cipher!.Clear(); this.cipher = null; }
+    this.cache!.Close();
+    this.rw!.Close();
     if (this.lockHandle != 0) {
         long handle = this.lockHandle;
         this.lockHandle = 0;
@@ -804,10 +804,10 @@ public void CloseResources() {
 public void Close() {
     if (this.closed) { return; }
     this.Rollback();
-    if (!this.readOnly && this.IsOpen() && this.log != null && !this.log.Sync()) { this.lastError = this.log.GetError(); }
+    if (!this.readOnly && this.IsOpen() && this.log != null && !this.log!.Sync()) { this.lastError = this.log!.GetError(); }
     this.CloseResources();
-    if (this.lastError == "" && this.log != null && this.log.GetError() != "") {
-        this.lastError = this.log.GetError();
+    if (this.lastError == "" && this.log != null && this.log!.GetError() != "") {
+        this.lastError = this.log!.GetError();
     }
 }
 
@@ -867,30 +867,30 @@ public static void Swap(List<string> a, int i, int j) {
 
 // 共享锁读取；可安全地与并发写入共存。
 public async string GetAsync(string key) {
-    await this.rw.EnterRead();
+    await this.rw!.EnterRead();
     try { return Get(key); }
-    finally { this.rw.ExitRead(); }
+    finally { this.rw!.ExitRead(); }
 }
 
 // 独占锁写入并按当前持久化档落盘。
 public async void PutAsync(string key, string val) {
-    await this.rw.EnterWrite();
+    await this.rw!.EnterWrite();
     try { Put(key, val); }
-    finally { this.rw.ExitWrite(); }
+    finally { this.rw!.ExitWrite(); }
 }
 
 // 独占锁删除一个键；返回键此前是否存在。
 public async bool DeleteAsync(string key) {
-    await this.rw.EnterWrite();
+    await this.rw!.EnterWrite();
     try { return Delete(key); }
-    finally { this.rw.ExitWrite(); }
+    finally { this.rw!.ExitWrite(); }
 }
 
 // 独占锁下把 memtable 固化为新段。
 public async void FlushAsync() {
-    await this.rw.EnterWrite();
+    await this.rw!.EnterWrite();
     try { FlushToSegment(); }
-    finally { this.rw.ExitWrite(); }
+    finally { this.rw!.ExitWrite(); }
 }
 
 // 原子读改写：fn 在写临界区内看到最新已提交值
@@ -898,7 +898,7 @@ public async void FlushAsync() {
 // 不会丢失更新。返回最终存储的结果。
 public async string UpdateAtomic(string key, StoreUpdater fn) {
     if (fn == null) { throw new ArgumentNullException("fn"); }
-    await this.rw.EnterWrite();
+    await this.rw!.EnterWrite();
     try {
         Begin();
         string next = fn(Get(key));
@@ -910,7 +910,7 @@ public async string UpdateAtomic(string key, StoreUpdater fn) {
         this.Rollback();
         throw;
     } finally {
-        this.rw.ExitWrite();
+        this.rw!.ExitWrite();
     }
 }
 

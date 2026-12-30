@@ -43,7 +43,7 @@ public partial class RecordTable {
         Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
         if (db != null) {
             foreach (int k in db) {
-                ByteBuffer buf = db[k];
+                ByteBuffer? buf = db[k];
                 if (buf != null) { buf.Free(); }
             }
             db.Clear();
@@ -75,15 +75,15 @@ public partial class RecordTable {
     }
 
     internal bool LoadBlockCompactLocked(long footerOff) {
-        if (this.schema == null || this.file == null || !this.file.IsOpen()) { return false; }
-        int rbytes = this.schema.rowBytes;
+        if (this.schema == null || this.file == null || !this.file!.IsOpen()) { return false; }
+        int rbytes = this.schema!.rowBytes;
         if (rbytes <= 0 || footerOff < this.dataOffset) { return false; }
-        long fsize = this.file.Size();
+        long fsize = this.file!.Size();
         if (footerOff + 8L > fsize) { return false; }
 
         ByteBuffer fh = ByteBuffer.Alloc(8);
         try {
-            if (this.file.ReadRaw(footerOff, fh.Raw(), 8) != 8) { return false; }
+            if (this.file!.ReadRaw(footerOff, fh.Raw(), 8) != 8) { return false; }
             fh.SetLength(8);
             int br = (int)fh.ReadU32();
             int bcnt = (int)fh.ReadU32();
@@ -97,7 +97,7 @@ public partial class RecordTable {
             if (bcnt > 0) {
                 ByteBuffer db = ByteBuffer.Alloc((int)dirBytes);
                 try {
-                    if (this.file.ReadRaw(footerOff + 8L, db.Raw(), (int)dirBytes) != (int)dirBytes) {
+                    if (this.file!.ReadRaw(footerOff + 8L, db.Raw(), (int)dirBytes) != (int)dirBytes) {
                         return false;
                     }
                     db.SetLength((int)dirBytes);
@@ -155,7 +155,7 @@ public partial class RecordTable {
     internal bool ReadBlockDecompressedLocked(int blockIdx, nint dstPtr, int expectedRawBytes) {
         Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
         if (db != null) {
-            ByteBuffer dirtyBuf = null;
+            ByteBuffer dirtyBuf;
             if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null) {
                 int dlen = dirtyBuf.Length();
                 int cpy = expectedRawBytes < dlen ? expectedRawBytes : dlen;
@@ -177,11 +177,11 @@ public partial class RecordTable {
         if (diskLen <= 0) { return false; }
         if (isRaw) {
             if (diskLen != expectedRawBytes) { return false; }
-            return this.file.ReadRaw(off, dstPtr, diskLen) == diskLen;
+            return this.file!.ReadRaw(off, dstPtr, diskLen) == diskLen;
         }
         ByteBuffer cbuf = ByteBuffer.Alloc(diskLen);
         try {
-            if (this.file.ReadRaw(off, cbuf.Raw(), diskLen) != diskLen) { return false; }
+            if (this.file!.ReadRaw(off, cbuf.Raw(), diskLen) != diskLen) { return false; }
             return RecordTable.ZBitDecode(cbuf.Raw(), diskLen, dstPtr, expectedRawBytes);
         } finally {
             cbuf.Free();
@@ -189,20 +189,20 @@ public partial class RecordTable {
     }
 
     internal bool ReadBlockRowCachedLocked(int id, byte[] dst) {
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int br = this.blockRows;
         if (br <= 0 || id <= 0 || id > this.totalRows) { return false; }
         int blockIdx = (id - 1) / br;
         int inBlock = ((id - 1) - blockIdx * br) * rbytes;
         Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
         if (db != null) {
-            ByteBuffer dirtyBuf = null;
+            ByteBuffer dirtyBuf;
             if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null && inBlock + rbytes <= dirtyBuf.Length()) {
                 NativeMemory.Copy((nint)dst, dirtyBuf.Raw() + (nint)inBlock, rbytes);
                 return true;
             }
         }
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         if (c != null) {
             if (c.TryCopySlice((long)blockIdx, inBlock, (nint)dst, rbytes)) {
                 return true;
@@ -216,11 +216,11 @@ public partial class RecordTable {
                 return false;
             }
             pbuf.SetLength(rawLen);
-            CachePin inserted = c.Insert((long)blockIdx, pbuf);
+            CachePin? inserted = c.Insert((long)blockIdx, pbuf);
             if (inserted != null) {
                 try {
                     if (inBlock + rbytes <= inserted.size) {
-                        NativeMemory.Copy((nint)dst, inserted.buf.Raw() + (nint)inBlock, rbytes);
+                        NativeMemory.Copy((nint)dst, inserted.buf!.Raw() + (nint)inBlock, rbytes);
                         return true;
                     }
                 } finally {
@@ -244,14 +244,14 @@ public partial class RecordTable {
 
     internal bool TryReadBlockInt32Locked(int id, int colOffset, out int value) {
         value = 0;
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int br = this.blockRows;
         if (br <= 0 || id <= 0 || id > this.totalRows) { return false; }
         int blockIdx = (id - 1) / br;
         int inBlock = ((id - 1) - blockIdx * br) * rbytes;
         Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
         if (db != null) {
-            ByteBuffer dirtyBuf = null;
+            ByteBuffer dirtyBuf;
             if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null && inBlock + rbytes <= dirtyBuf.Length()) {
                 Span<byte> rowSp = new Span<byte>(dirtyBuf.Raw() + (nint)inBlock, rbytes);
                 if (rowSp[0] == 0) { return false; }
@@ -262,7 +262,7 @@ public partial class RecordTable {
                 return true;
             }
         }
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         if (c != null) {
             if (c.TryReadRowInt32((long)blockIdx, inBlock, colOffset, rbytes, out value)) {
                 return true;
@@ -276,10 +276,10 @@ public partial class RecordTable {
                 return false;
             }
             pbuf.SetLength(rawLen);
-            CachePin inserted = c.Insert((long)blockIdx, pbuf);
+            CachePin? inserted = c.Insert((long)blockIdx, pbuf);
             if (inserted != null) {
                 try {
-                    Span<byte> rowSp = new Span<byte>(inserted.buf.Raw() + (nint)inBlock, rbytes);
+                    Span<byte> rowSp = new Span<byte>(inserted.buf!.Raw() + (nint)inBlock, rbytes);
                     if (rowSp[0] == 0) { return false; }
                     value = ((int)rowSp[colOffset] & 255)
                           | (((int)rowSp[colOffset + 1] & 255) << 8)
@@ -296,14 +296,14 @@ public partial class RecordTable {
 
     internal bool TryReadBlockInt64Locked(int id, int colOffset, out long value) {
         value = 0L;
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int br = this.blockRows;
         if (br <= 0 || id <= 0 || id > this.totalRows) { return false; }
         int blockIdx = (id - 1) / br;
         int inBlock = ((id - 1) - blockIdx * br) * rbytes;
         Dictionary<int, ByteBuffer>? db = this.dirtyBlocks;
         if (db != null) {
-            ByteBuffer dirtyBuf = null;
+            ByteBuffer dirtyBuf;
             if (db.TryGetValue(blockIdx, out dirtyBuf) && dirtyBuf != null && inBlock + rbytes <= dirtyBuf.Length()) {
                 Span<byte> rowSp = new Span<byte>(dirtyBuf.Raw() + (nint)inBlock, rbytes);
                 if (rowSp[0] == 0) { return false; }
@@ -318,7 +318,7 @@ public partial class RecordTable {
                 return true;
             }
         }
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         if (c != null) {
             if (c.TryReadRowInt64((long)blockIdx, inBlock, colOffset, rbytes, out value)) {
                 return true;
@@ -332,10 +332,10 @@ public partial class RecordTable {
                 return false;
             }
             pbuf.SetLength(rawLen);
-            CachePin inserted = c.Insert((long)blockIdx, pbuf);
+            CachePin? inserted = c.Insert((long)blockIdx, pbuf);
             if (inserted != null) {
                 try {
-                    Span<byte> rowSp = new Span<byte>(inserted.buf.Raw() + (nint)inBlock, rbytes);
+                    Span<byte> rowSp = new Span<byte>(inserted.buf!.Raw() + (nint)inBlock, rbytes);
                     if (rowSp[0] == 0) { return false; }
                     value = ((long)rowSp[colOffset] & 255L)
                           | (((long)rowSp[colOffset + 1] & 255L) << 8)
@@ -358,7 +358,7 @@ public partial class RecordTable {
     internal bool WriteBlockCompactBulkFreshLocked(List<RecordRow> rows) {
         if (this.beforePersistenceIo != null || this.cipher != null || this.schema == null) { return false; }
         int n = rows.Count;
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         if (n <= 0 || rbytes <= 0) { return false; }
 
         int br = this.ComputeBlockRows(rbytes);
@@ -398,7 +398,7 @@ public partial class RecordTable {
                         if (stageLen > 0) {
                             Mutex.Lock(this.ioMtx);
                             try {
-                                this.RequireIo(this.file.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 stage", this.file);
+                                this.RequireIo(this.file!.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 stage", this.file);
                             } finally {
                                 Mutex.Unlock(this.ioMtx);
                             }
@@ -409,7 +409,7 @@ public partial class RecordTable {
                     if (payloadLen > 262144) {
                         Mutex.Lock(this.ioMtx);
                         try {
-                            this.RequireIo(this.file.WriteAt(curOff, payloadPtr, payloadLen) == payloadLen, "write v3 big block", this.file);
+                            this.RequireIo(this.file!.WriteAt(curOff, payloadPtr, payloadLen) == payloadLen, "write v3 big block", this.file);
                         } finally {
                             Mutex.Unlock(this.ioMtx);
                         }
@@ -427,7 +427,7 @@ public partial class RecordTable {
             if (stageLen > 0) {
                 Mutex.Lock(this.ioMtx);
                 try {
-                    this.RequireIo(this.file.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 final stage", this.file);
+                    this.RequireIo(this.file!.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 final stage", this.file);
                 } finally {
                     Mutex.Unlock(this.ioMtx);
                 }
@@ -495,7 +495,7 @@ public partial class RecordTable {
                     if (curOff >= this.dataOffset && curCap >= payloadLen) {
                         Mutex.Lock(this.ioMtx);
                         try {
-                            this.RequireIo(this.file.WriteAt(curOff, payloadPtr, payloadLen) == payloadLen, "overwrite v3 block in-place", this.file);
+                            this.RequireIo(this.file!.WriteAt(curOff, payloadPtr, payloadLen) == payloadLen, "overwrite v3 block in-place", this.file);
                         } finally {
                             Mutex.Unlock(this.ioMtx);
                         }
@@ -504,7 +504,7 @@ public partial class RecordTable {
                         long writeOff = this.blockFooterOffset;
                         Mutex.Lock(this.ioMtx);
                         try {
-                            this.RequireIo(this.file.WriteAt(writeOff, payloadPtr, payloadLen) == payloadLen, "append v3 updated block", this.file);
+                            this.RequireIo(this.file!.WriteAt(writeOff, payloadPtr, payloadLen) == payloadLen, "append v3 updated block", this.file);
                         } finally {
                             Mutex.Unlock(this.ioMtx);
                         }
@@ -526,7 +526,7 @@ public partial class RecordTable {
     }
 
     internal void FlushBlockCompactFooterLocked(bool syncNow) {
-        if (!this.isBlockCompact || this.schema == null || this.file == null || !this.file.IsOpen()) { return; }
+        if (!this.isBlockCompact || this.schema == null || this.file == null || !this.file!.IsOpen()) { return; }
         this.FlushDirtyBlocksLocked();
         List<long>? offs = this.blockOffsets;
         List<int>? lens = this.blockCompLens;
@@ -544,13 +544,13 @@ public partial class RecordTable {
             }
             Mutex.Lock(this.ioMtx);
             try {
-                this.RequireIo(this.file.WriteAt(this.blockFooterOffset, fb.Raw(), footerSize) == footerSize, "write v3 footer", this.file);
+                this.RequireIo(this.file!.WriteAt(this.blockFooterOffset, fb.Raw(), footerSize) == footerSize, "write v3 footer", this.file);
                 long targetSize = this.blockFooterOffset + (long)footerSize;
-                if (this.file.Size() > targetSize) {
-                    this.RequireIo(this.file.Truncate(targetSize), "truncate v3 table", this.file);
+                if (this.file!.Size() > targetSize) {
+                    this.RequireIo(this.file!.Truncate(targetSize), "truncate v3 table", this.file);
                 }
                 if (syncNow) {
-                    this.RequireIo(this.file.Sync(), "sync v3 data+footer", this.file);
+                    this.RequireIo(this.file!.Sync(), "sync v3 data+footer", this.file);
                 }
             } finally {
                 Mutex.Unlock(this.ioMtx);
@@ -562,7 +562,7 @@ public partial class RecordTable {
         if (syncNow) {
             Mutex.Lock(this.ioMtx);
             try {
-                this.RequireIo(this.file.Sync(), "sync v3 header", this.file);
+                this.RequireIo(this.file!.Sync(), "sync v3 header", this.file);
             } finally {
                 Mutex.Unlock(this.ioMtx);
             }
@@ -573,7 +573,7 @@ public partial class RecordTable {
     // ZTAB v3 单行改写/追加：写入内存脏块写回层（零逐行重压/零 CoW 膨胀），checkpoint/关闭/超阈值时批量原地回写
     internal void WriteBlockCompactSingleRowLocked(int id, byte[] rowData, int count) {
         if (!this.isBlockCompact || this.schema == null || id <= 0) { return; }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int br = this.blockRows;
         int blockIdx = (id - 1) / br;
         int rowInBlock = (id - 1) - blockIdx * br;
@@ -601,7 +601,7 @@ public partial class RecordTable {
             db = new Dictionary<int, ByteBuffer>();
             this.dirtyBlocks = db;
         }
-        ByteBuffer existing = null;
+        ByteBuffer existing;
         if (db.TryGetValue(blockIdx, out existing) && existing != null) {
             if (existing.Length() < rawLen) {
                 ByteBuffer grown = ByteBuffer.Alloc(rawLen);
@@ -613,12 +613,12 @@ public partial class RecordTable {
                 existing.Free();
                 db[blockIdx] = grown;
                 existing = grown;
-                if (this.rowCache != null) { this.rowCache.Invalidate((long)blockIdx); }
+                if (this.rowCache != null) { this.rowCache!.Invalidate((long)blockIdx); }
             }
             NativeMemory.Copy(existing.Raw() + (nint)(rowInBlock * rbytes), (nint)rowData, cpy);
             if (this.rowCache != null) {
-                if (!this.rowCache.TryOverwriteSlice((long)blockIdx, rowInBlock * rbytes, (nint)rowData, cpy)) {
-                    this.rowCache.Invalidate((long)blockIdx);
+                if (!this.rowCache!.TryOverwriteSlice((long)blockIdx, rowInBlock * rbytes, (nint)rowData, cpy)) {
+                    this.rowCache!.Invalidate((long)blockIdx);
                 }
             }
             this.blockFooterDirty = true;
@@ -629,7 +629,7 @@ public partial class RecordTable {
         ByteBuffer rawBuf = ByteBuffer.Alloc(rawLen);
         if (curRowsInB > 0) {
             int oldRawLen = curRowsInB * rbytes;
-            bool loadedFromCache = this.rowCache != null && this.rowCache.TryCopySlice((long)blockIdx, 0, rawBuf.Raw(), oldRawLen);
+            bool loadedFromCache = this.rowCache != null && this.rowCache!.TryCopySlice((long)blockIdx, 0, rawBuf.Raw(), oldRawLen);
             if (!loadedFromCache) {
                 this.ReadBlockDecompressedLocked(blockIdx, rawBuf.Raw(), oldRawLen);
             }
@@ -645,8 +645,8 @@ public partial class RecordTable {
         rawBuf.SetLength(rawLen);
         db[blockIdx] = rawBuf;
         if (this.rowCache != null) {
-            if (!this.rowCache.TryOverwriteSlice((long)blockIdx, rowInBlock * rbytes, (nint)rowData, cpy)) {
-                this.rowCache.Invalidate((long)blockIdx);
+            if (!this.rowCache!.TryOverwriteSlice((long)blockIdx, rowInBlock * rbytes, (nint)rowData, cpy)) {
+                this.rowCache!.Invalidate((long)blockIdx);
             }
         }
         this.blockFooterDirty = true;
@@ -660,7 +660,7 @@ public partial class RecordTable {
     internal void WriteBlockCompactAppendRowsLocked(int firstId, List<RecordRow> rows) {
         if (!this.isBlockCompact || this.schema == null || rows.Count == 0) { return; }
         this.FlushDirtyBlocksLocked();
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int br = this.blockRows;
         List<long>? offs = this.blockOffsets;
         List<int>? lens = this.blockCompLens;
@@ -694,7 +694,7 @@ public partial class RecordTable {
                     long writeOff = this.blockFooterOffset;
                     Mutex.Lock(this.ioMtx);
                     try {
-                        this.RequireIo(this.file.WriteAt(writeOff, payloadPtr, payloadLen) == payloadLen, "write v3 partial append", this.file);
+                        this.RequireIo(this.file!.WriteAt(writeOff, payloadPtr, payloadLen) == payloadLen, "write v3 partial append", this.file);
                     } finally {
                         Mutex.Unlock(this.ioMtx);
                     }
@@ -705,7 +705,7 @@ public partial class RecordTable {
                         caps1[firstBlock] = payloadLen;
                     }
                     this.blockFooterOffset = writeOff + (long)payloadLen;
-                    if (this.rowCache != null) { this.rowCache.Invalidate((long)firstBlock); }
+                    if (this.rowCache != null) { this.rowCache!.Invalidate((long)firstBlock); }
                 } finally {
                     enc.Free();
                 }
@@ -748,7 +748,7 @@ public partial class RecordTable {
                             if (stageLen > 0) {
                                 Mutex.Lock(this.ioMtx);
                                 try {
-                                    this.RequireIo(this.file.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 append stage", this.file);
+                                    this.RequireIo(this.file!.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 append stage", this.file);
                                 } finally {
                                     Mutex.Unlock(this.ioMtx);
                                 }
@@ -759,7 +759,7 @@ public partial class RecordTable {
                         if (payloadLen > 262144) {
                             Mutex.Lock(this.ioMtx);
                             try {
-                                this.RequireIo(this.file.WriteAt(curOff, payloadPtr, payloadLen) == payloadLen, "write v3 append big", this.file);
+                                this.RequireIo(this.file!.WriteAt(curOff, payloadPtr, payloadLen) == payloadLen, "write v3 append big", this.file);
                             } finally {
                                 Mutex.Unlock(this.ioMtx);
                             }
@@ -777,7 +777,7 @@ public partial class RecordTable {
                 if (stageLen > 0) {
                     Mutex.Lock(this.ioMtx);
                     try {
-                        this.RequireIo(this.file.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 append final", this.file);
+                        this.RequireIo(this.file!.WriteAt(stageStartOff, writeStage.Raw(), stageLen) == stageLen, "write v3 append final", this.file);
                     } finally {
                         Mutex.Unlock(this.ioMtx);
                     }
@@ -798,7 +798,7 @@ public partial class RecordTable {
         List<long>? offs = this.blockOffsets;
         List<int>? lens = this.blockCompLens;
         if (offs == null || lens == null || this.schema == null) { return false; }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int br = this.blockRows;
         int bcnt = offs.Count;
         if (bcnt == 0 || this.totalRows == 0) { return true; }
@@ -812,7 +812,7 @@ public partial class RecordTable {
             int b = 0;
             while (b < bcnt) {
                 if (hasDirty) {
-                    ByteBuffer dirtyBuf = null;
+                    ByteBuffer dirtyBuf;
                     if (db!.TryGetValue(b, out dirtyBuf) && dirtyBuf != null) {
                         int rowsInB = this.BlockRowCount(b);
                         int rawLen = rowsInB * rbytes;
@@ -880,7 +880,7 @@ public partial class RecordTable {
                     continue;
                 }
                 int batchBytes = (int)batchBytesL;
-                if (this.file.ReadRaw(batchStartOff, readBuf.Raw(), batchBytes) != batchBytes) { return false; }
+                if (this.file!.ReadRaw(batchStartOff, readBuf.Raw(), batchBytes) != batchBytes) { return false; }
                 int relOff = 0;
                 for (int k = b; k < batchEnd; k = k + 1) {
                     int lf = lens[k];
@@ -935,7 +935,7 @@ public partial class RecordTable {
         List<long>? offs = this.blockOffsets;
         List<int>? lens = this.blockCompLens;
         if (offs == null || lens == null || this.schema == null) { return false; }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int br = this.blockRows;
         int bcnt = offs.Count;
         if (bcnt == 0 || this.totalRows == 0) { return true; }
@@ -952,7 +952,7 @@ public partial class RecordTable {
             int b = 0;
             while (b < bcnt) {
                 if (hasDirty) {
-                    ByteBuffer dirtyBuf = null;
+                    ByteBuffer dirtyBuf;
                     if (db!.TryGetValue(b, out dirtyBuf) && dirtyBuf != null) {
                         int rowsInB = this.BlockRowCount(b);
                         int rawLen = rowsInB * rbytes;
@@ -1026,7 +1026,7 @@ public partial class RecordTable {
                     continue;
                 }
                 int batchBytes = (int)batchBytesL;
-                if (this.file.ReadRaw(batchStartOff, readBuf.Raw(), batchBytes) != batchBytes) { return false; }
+                if (this.file!.ReadRaw(batchStartOff, readBuf.Raw(), batchBytes) != batchBytes) { return false; }
                 int relOff = 0;
                 for (int k = b; k < batchEnd; k = k + 1) {
                     int lf = lens[k];

@@ -10,7 +10,7 @@ namespace Zan.Cube;
 // - 索引体积不再受物理内存上限约束，同时在 Add/AddBulk/Update/Delete/MVCC/WAL重放/Vacuum/Open 间自动同步。
 public partial class RecordTable {
     internal Dictionary<string, PagedBTree> pagedIndexes;
-    internal BlockCache pagedIdxCache;
+    internal BlockCache? pagedIdxCache;
     internal long pagedIdxNextNs;
 
     internal void InitPagedIndexesLocked() {
@@ -32,9 +32,9 @@ public partial class RecordTable {
 
     // 打开已有表时自动挂载磁盘上已存在的 .zbpt 页式索引文件。
     internal void LoadExistingPagedIndexesLocked() {
-        if (this.schema == null || this.schema.columns == null) { return; }
-        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-            RecordColumn col = this.schema.columns[i];
+        if (this.schema == null || this.schema!.columns == null) { return; }
+        for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema!.columns[i];
             if (col.dataType != RecordDataType.Int32 && col.dataType != RecordDataType.Int64) { continue; }
             string p = this.PagedIndexPath(col.name);
             if (!File.Exists(p)) { continue; }
@@ -51,7 +51,7 @@ public partial class RecordTable {
         this.EnterTableWrite();
         try {
             this.RequireWritable();
-            RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+            RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
             if (col == null) {
                 throw new ArgumentException("column not found: " + colName);
             }
@@ -65,7 +65,7 @@ public partial class RecordTable {
             bool existed = File.Exists(p);
             long ns = this.pagedIdxNextNs;
             this.pagedIdxNextNs = this.pagedIdxNextNs + 1L;
-            PagedBTree bt = PagedBTree.Open(p, this.pagedIdxCache, ns, cacheBudgetBytes, false, this.cipher);
+            PagedBTree bt = PagedBTree.Open(p, this.pagedIdxCache!, ns, cacheBudgetBytes, false, this.cipher!);
             if (!existed || (bt.Count() == 0L && this.activeRows > 0)) {
                 this.PopulatePagedIndexLocked(col, bt);
                 if (this.durability == RecordTable.DUR_SYNC) {
@@ -79,7 +79,7 @@ public partial class RecordTable {
     }
 
     private void PopulatePagedIndexLocked(RecordColumn col, PagedBTree bt) {
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int total = this.totalRows;
         if (total <= 0 || rbytes <= 0) { return; }
         int est = this.activeRows > 0 ? this.activeRows : total;
@@ -145,7 +145,7 @@ public partial class RecordTable {
                     int b = 0;
                     while (b < bcnt) {
                         if (hasDirtyB) {
-                            ByteBuffer dirtyBuf = null;
+                            ByteBuffer dirtyBuf;
                             if (dbB!.TryGetValue(b, out dirtyBuf) && dirtyBuf != null) {
                                 int rowsInB = this.BlockRowCount(b);
                                 int rawLen = rowsInB * rbytes;
@@ -228,7 +228,7 @@ public partial class RecordTable {
                             continue;
                         }
                         int batchBytes = (int)batchBytesL;
-                        if (this.file.ReadRaw(batchStartOff, readBufB.Raw(), batchBytes) != batchBytes) { break; }
+                        if (this.file!.ReadRaw(batchStartOff, readBufB.Raw(), batchBytes) != batchBytes) { break; }
                         int relOff = 0;
                         for (int bi = b; bi < batchEnd; bi = bi + 1) {
                             int lf = lensB[bi];
@@ -293,7 +293,7 @@ public partial class RecordTable {
             if (batch > chunkRows) { batch = chunkRows; }
             int want = batch * rbytes;
             long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
-            int got = this.file.ReadRaw(off, (nint)chunk, want);
+            int got = this.file!.ReadRaw(off, (nint)chunk, want);
             int gotRows = got / rbytes;
             if (gotRows <= 0) { break; }
             for (int k = 0; k < gotRows; k = k + 1) {
@@ -335,9 +335,9 @@ public partial class RecordTable {
 
     internal void PagedIndexRowLocked(RecordRow r) {
         if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || r == null) { return; }
-        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-            RecordColumn col = this.schema.columns[i];
-            PagedBTree bt = null;
+        for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema!.columns[i];
+            PagedBTree bt;
             if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
                 long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
                 bt.Insert(kv, r.id);
@@ -347,9 +347,9 @@ public partial class RecordTable {
 
     internal void PagedUnindexRowLocked(RecordRow r) {
         if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || r == null) { return; }
-        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-            RecordColumn col = this.schema.columns[i];
-            PagedBTree bt = null;
+        for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema!.columns[i];
+            PagedBTree bt;
             if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
                 long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
                 bt.Delete(kv, r.id);
@@ -358,11 +358,11 @@ public partial class RecordTable {
     }
 
     // 仅当索引列键值发生变化时才更新 PagedBTree，避免更新非索引列时触发无效 B+Tree 页重写
-    internal void PagedUpdateRowLocked(RecordRow prev, RecordRow next) {
+    internal void PagedUpdateRowLocked(RecordRow? prev, RecordRow next) {
         if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || next == null) { return; }
-        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-            RecordColumn col = this.schema.columns[i];
-            PagedBTree bt = null;
+        for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema!.columns[i];
+            PagedBTree bt;
             if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
                 long newKv = col.dataType == RecordDataType.Int64 ? next.GetInt64Fast(col) : (long)next.GetInt32Fast(col);
                 if (prev != null) {
@@ -378,9 +378,9 @@ public partial class RecordTable {
     internal void PagedUnindexRowsBulkLocked(List<RecordRow> rows) {
         if (this.pagedIndexes == null || this.pagedIndexes.Count == 0 || rows == null || rows.Count == 0) { return; }
         int n = rows.Count;
-        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-            RecordColumn col = this.schema.columns[i];
-            PagedBTree bt = null;
+        for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema!.columns[i];
+            PagedBTree bt;
             if (this.pagedIndexes.TryGetValue(col.name, out bt)) {
                 long[] ks = new long[n];
                 int[] ids = new int[n];
@@ -410,11 +410,11 @@ public partial class RecordTable {
             old.Close();
             string p = this.PagedIndexPath(colName);
             if (File.Exists(p)) { File.Delete(p); }
-            RecordColumn col = this.schema.FindColumn(colName);
+            RecordColumn? col = this.schema!.FindColumn(colName);
             if (col != null) {
                 long ns = this.pagedIdxNextNs;
                 this.pagedIdxNextNs = this.pagedIdxNextNs + 1L;
-                PagedBTree fresh = PagedBTree.Open(p, this.pagedIdxCache, ns, 4194304L, false, this.cipher);
+                PagedBTree fresh = PagedBTree.Open(p, this.pagedIdxCache!, ns, 4194304L, false, this.cipher!);
                 this.PopulatePagedIndexLocked(col, fresh);
                 fresh.Flush();
                 this.pagedIndexes[colName] = fresh;
@@ -437,15 +437,15 @@ public partial class RecordTable {
             this.pagedIndexes.Clear();
         }
         if (this.pagedIdxCache != null) {
-            this.pagedIdxCache.Close();
+            this.pagedIdxCache!.Close();
             this.pagedIdxCache = null;
         }
     }
 
-    public PagedBTree GetPagedIndex(string colName) {
+    public PagedBTree? GetPagedIndex(string colName) {
         this.tlock.EnterRead();
         try {
-            PagedBTree bt = null;
+            PagedBTree bt;
             if (this.pagedIndexes != null && this.pagedIndexes.TryGetValue(colName, out bt)) { return bt; }
             return null;
         } finally {
@@ -460,9 +460,9 @@ public partial class RecordTable {
     public long CountByPagedRange(string colName, long lo, long hi) {
         this.EnterTableRead((int)(lo & 2147483647L));
         try {
-            PagedBTree bt = null;
+            PagedBTree bt;
             if (this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(colName, out bt)) {
-                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
                 if (col == null || this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
                     throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
                 }
@@ -488,9 +488,9 @@ public partial class RecordTable {
     public List<int> FindIdsByPagedRangeLimit(string colName, long lo, long hi, int maxCount) {
         this.EnterTableRead((int)(lo & 2147483647L));
         try {
-            PagedBTree bt = null;
+            PagedBTree bt;
             if (this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(colName, out bt)) {
-                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
                 if (col == null || this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
                     throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
                 }

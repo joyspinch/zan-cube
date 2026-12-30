@@ -164,8 +164,8 @@ public class TenantSearchDoc {
     public string scopeKey;
     public List<string> fieldKeys;
     public List<string> fieldVals;
-    public float[] vector;
-    public JsonValue payload;
+    public float[]? vector;
+    public JsonValue? payload;
 
     public TenantSearchDoc(string docId, string scopeKey = "") {
         this.docId = TenantSearchIdGuard.RequireDocId(docId);
@@ -211,7 +211,7 @@ public class TenantSearchDoc {
 // 租户内检索请求：支持纯全文、纯向量、混合 RRF、次级隔离域 scopeKey、过滤、分面计数与高亮。
 public class TenantSearchQuery {
     public string text;
-    public float[] vector;
+    public float[]? vector;
     public string scopeKey;
     public List<string> filterKeys;
     public List<string> filterVals;
@@ -309,7 +309,7 @@ public class TenantSearchResult {
     }
 
     public int GetFacetCount(string field, string value) {
-        Dict<string, int> bucket = null;
+        Dict<string, int> bucket;
         if (!this.facets.TryGetValue(field, out bucket) || bucket == null) { return 0; }
         int cnt = 0;
         if (bucket.TryGetValue(value, out cnt)) { return cnt; }

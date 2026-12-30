@@ -10,7 +10,7 @@ using Zan.Security.Cryptography;
 namespace Zan.Cube;
 
 public class CachePin {
-    public ByteBuffer buf;
+    public ByteBuffer? buf;
     public int pins;
     public int size;
     internal int shardIdx;
@@ -39,9 +39,9 @@ public class CollectionSearchState {
     public string definition;
     public string generation;
     public string checkpoint;
-    public Bm25Index text;
-    public VectorIndex vector;
-    public VectorIndexOptions options;
+    public Bm25Index? text;
+    public VectorIndex? vector;
+    public VectorIndexOptions? options;
     public long applied;
 
     public CollectionSearchState(string field, string kind, string definition, string generation) {
@@ -58,7 +58,7 @@ internal class ZanDbIoLease {
     public ZanDbIoState state;
     public Timer timer;
 
-    public ZanDbIoLease(TcpClient client, int timeoutMs, CancellationToken cancellation) {
+    public ZanDbIoLease(TcpClient client, int timeoutMs, CancellationToken? cancellation) {
         ZanDbIoState state = new ZanDbIoState(client, timeoutMs, cancellation);
         this.state = state;
         this.timer = new Timer(10, () => { state.Check(); });
@@ -81,13 +81,13 @@ internal class ZanDbIoState {
     public object sync;
     public nint socket;
     public long deadline;
-    public CancellationToken cancellation;
+    public CancellationToken? cancellation;
     public bool active;
     public bool expired;
     public bool canceled;
     public bool shutdownSent;
 
-    public ZanDbIoState(TcpClient client, int timeoutMs, CancellationToken cancellation) {
+    public ZanDbIoState(TcpClient client, int timeoutMs, CancellationToken? cancellation) {
         if (client == null) { throw new ArgumentNullException("client"); }
         this.sync = new object();
         this.socket = client.GetSocket();
@@ -102,7 +102,7 @@ internal class ZanDbIoState {
     public void Check() {
         lock (this.sync) {
             if (!this.active) { return; }
-            if (this.cancellation != null && this.cancellation.IsCancellationRequested) {
+            if (this.cancellation != null && this.cancellation!.IsCancellationRequested) {
                 this.canceled = true;
             }
             if (Stopwatch.GetMilliseconds() >= this.deadline) { this.expired = true; }

@@ -9,14 +9,14 @@ namespace Zan.Cube;
 // 0% JsonValue 装箱，0 运行时 SQL 文本解析，天然防 SQL 注入
 public class RecordQuery {
     private const double EPSILON = 1e-9;
-    public RecordTable table;
-    public ExprNode expr;
+    public RecordTable? table;
+    public ExprNode? expr;
     public int skipN;
     public int takeN;
-    public string orderCol;
+    public string? orderCol;
     public bool orderDesc;
 
-    public RecordQuery(RecordTable table) {
+    public RecordQuery(RecordTable? table) {
         this.table = table;
         this.expr = null;
         this.skipN = 0;
@@ -33,9 +33,9 @@ public class RecordQuery {
         return this;
     }
 
-    internal void AppendPredicate(ExprNode predicate, List<RecordFieldBinding> fields) {
+    internal void AppendPredicate(ExprNode? predicate, List<RecordFieldBinding>? fields) {
         if (predicate == null) { return; }
-        RecordPredicate builder = new RecordPredicate(this.table == null ? null : this.table.Schema(), fields);
+        RecordPredicate builder = new RecordPredicate(this.table == null ? null : this.table!.Schema(), fields);
         ExprNode next = builder.Snapshot(predicate, true, 1);
         int depth = builder.depth;
         int visits = builder.visits;
@@ -89,25 +89,25 @@ public class RecordQuery {
 
     // 单列等值直接在读锁内计数，不复制 ID 桶。其余谓词仅规划一次，Any 首次命中即退出。
     private int CountMatches(bool firstOnly) {
-        if (this.table == null || !this.table.IsOpen()) { return 0; }
-        ExprNode n = this.expr;
-        while (n != null && n.Kind == 4) { n = n.A; }
+        if (this.table == null || !this.table!.IsOpen()) { return 0; }
+        ExprNode? n = this.expr;
+        while (n != null && n.Kind == 4) { n = n!.A; }
         if (n != null && n.Kind == 2 && n.Name == "==") {
-            ExprNode value = null;
-            string op = null;
-            RecordColumn col = this.IndexComparison(n, out value, out op);
+            ExprNode value;
+            string op;
+            RecordColumn? col = this.IndexComparison(n, out value, out op);
             if (col != null && col.dataType != RecordDataType.Float64) {
-                int exact = this.table.CountIndexedKey(col.name, this.EncodeKey(col, value), firstOnly);
+                int exact = this.table!.CountIndexedKey(col.name, this.EncodeKey(col, value), firstOnly);
                 if (exact >= 0) { return exact; }
             }
         }
         bool residual = true;
-        List<int> candidateIds = this.PlanCandidates(out residual);
+        List<int>? candidateIds = this.PlanCandidates(out residual);
         if (candidateIds == null) { return this.ScanCount(firstOnly); }
         if (!residual) { return candidateIds.Count; }
         int count = 0;
         for (int i = 0; i < candidateIds.Count; i++) {
-            RecordRow r = this.table.Get(candidateIds[i]);
+            RecordRow? r = this.table!.Get(candidateIds[i]);
             if (r != null && this.EvalNode(this.expr, r)) {
                 if (firstOnly) { return 1; }
                 count++;
@@ -118,7 +118,7 @@ public class RecordQuery {
 
     private int ScanCount(bool firstOnly) {
         int count = 0;
-        this.table.ScanOrdered(false, 0, 0, (int id, RecordRow r) => {
+        this.table!.ScanOrdered(false, 0, 0, (int id, RecordRow r) => {
             if (this.expr == null || this.EvalNode(this.expr, r)) {
                 count++;
                 return !firstOnly;
@@ -129,9 +129,9 @@ public class RecordQuery {
     }
 
     // 行头主键用 null 表示，普通列先校验再扫描。空结果也不能掩盖错误列名或类型。
-    private RecordColumn AggregateColumn(string name, bool numeric) {
+    private RecordColumn? AggregateColumn(string name, bool numeric) {
         if (name == "Id" || name == "id") { return null; }
-        RecordColumn col = this.table.Schema().FindColumn(name);
+        RecordColumn? col = this.table!.Schema().FindColumn(name);
         if (col == null || col.dataType == RecordDataType.Blob
             || (numeric && (col.dataType == RecordDataType.FixedStr || col.dataType == RecordDataType.VarStr))) {
             throw new NotSupportedException("Unknown or unsupported aggregate column: " + (name == null ? "" : name));
@@ -140,15 +140,15 @@ public class RecordQuery {
     }
 
     public Dictionary<string, int> GroupCount(string groupCol) {
-        if (this.table == null || !this.table.IsOpen()) { return new Dictionary<string, int>(); }
-        RecordColumn col = this.AggregateColumn(groupCol, false);
+        if (this.table == null || !this.table!.IsOpen()) { return new Dictionary<string, int>(); }
+        RecordColumn? col = this.AggregateColumn(groupCol, false);
         if (this.expr == null && col != null) {
-            Dictionary<string, int> indexed = this.table.IndexedGroupCounts(col);
+            Dictionary<string, int>? indexed = this.table!.IndexedGroupCounts(col);
             if (indexed != null) { return indexed; }
         }
         Dictionary<string, int> counts = new Dictionary<string, int>();
         this.VisitMatches((int id, RecordRow row) => {
-            string key = RecordQuery.GetColStrFor(row, col, col == null);
+            string? key = RecordQuery.GetColStrFor(row, col, col == null);
             int cur = 0;
             counts.TryGetValue(key, out cur);
             counts[key] = cur + 1;
@@ -158,9 +158,9 @@ public class RecordQuery {
 
     public Dictionary<string, double> GroupSumDouble(string groupCol, string valCol) {
         Dictionary<string, double> sums = new Dictionary<string, double>();
-        if (this.table == null || !this.table.IsOpen()) { return sums; }
-        RecordColumn group = this.AggregateColumn(groupCol, false);
-        RecordColumn value = this.AggregateColumn(valCol, true);
+        if (this.table == null || !this.table!.IsOpen()) { return sums; }
+        RecordColumn? group = this.AggregateColumn(groupCol, false);
+        RecordColumn? value = this.AggregateColumn(valCol, true);
         // 主键唯一，不需要为每行另外保留补偿项。
         if (group == null) {
             this.VisitMatches((int id, RecordRow row) => {
@@ -170,8 +170,8 @@ public class RecordQuery {
         }
         Dictionary<string, RecordDoubleSum> groups = new Dictionary<string, RecordDoubleSum>();
         this.VisitMatches((int id, RecordRow row) => {
-            string key = RecordQuery.GetColStrFor(row, group, false);
-            RecordDoubleSum total = null;
+            string? key = RecordQuery.GetColStrFor(row, group, false);
+            RecordDoubleSum total;
             if (!groups.TryGetValue(key, out total)) {
                 total = new RecordDoubleSum();
                 groups[key] = total;
@@ -179,7 +179,7 @@ public class RecordQuery {
             total.AddRow(this, row, value);
         }, true);
         foreach (string gk in groups) {
-            RecordDoubleSum acc = null;
+            RecordDoubleSum acc;
             if (groups.TryGetValue(gk, out acc) && acc != null) { sums[gk] = acc.Value(); }
         }
         return sums;
@@ -192,22 +192,22 @@ public class RecordQuery {
 
     private List<RecordRow> Materialize(int limit) {
         List<RecordRow> results = new List<RecordRow>();
-        if (this.table == null || !this.table.IsOpen()) {
+        if (this.table == null || !this.table!.IsOpen()) {
             return results;
         }
 
         bool hasResidual = true;
-        List<int> candidateIds = this.PlanCandidates(out hasResidual);
+        List<int>? candidateIds = this.PlanCandidates(out hasResidual);
 
         // 两段式分页判定：若无需按非主键列自定义重排序（自然自增主键序）
-        bool isDefaultOrder = (this.orderCol == null || this.orderCol.Length == 0 || this.orderCol == "id" || this.orderCol == "Id");
+        bool isDefaultOrder = (this.orderCol == null || this.orderCol!.Length == 0 || this.orderCol == "id" || this.orderCol == "Id");
 
         if (isDefaultOrder) {
             this.ReadPrimaryPage(candidateIds, hasResidual, limit, results);
             return results;
         }
 
-        RecordColumn ordCol = this.table.schema.FindColumn(this.orderCol);
+        RecordColumn? ordCol = this.table!.schema!.FindColumn(this.orderCol);
         if (ordCol != null && ordCol.dataType != RecordDataType.Float32 && ordCol.dataType != RecordDataType.Blob
             && this.ReadIndexPage(ordCol.name, candidateIds, hasResidual, limit, results)) {
             return results;
@@ -216,9 +216,9 @@ public class RecordQuery {
         // 稳定排序的输入统一按主键升序，避免过滤索引的遍历顺序影响同值行。
         if (candidateIds != null) {
             candidateIds = this.SortIdsAsc(candidateIds);
-            for (int i = 0; i < candidateIds.Count; i = i + 1) {
+            for (int i = 0; i < candidateIds!.Count; i = i + 1) {
                 int id = candidateIds[i];
-                RecordRow r = this.table.Get(id);
+                RecordRow? r = this.table!.Get(id);
                 if (r != null) {
                     if (this.expr == null || this.EvalNode(this.expr, r)) {
                         results.Add(r);
@@ -226,7 +226,7 @@ public class RecordQuery {
                 }
             }
         } else {
-            this.table.Scan((int id, RecordRow r) => {
+            this.table!.Scan((int id, RecordRow r) => {
                 if (this.expr == null || this.EvalNode(this.expr, r)) {
                     results.Add(r);
                 }
@@ -258,16 +258,16 @@ public class RecordQuery {
         return results;
     }
 
-    private void ReadPrimaryPage(List<int> candidates, bool residual, int limit, List<RecordRow> rows) {
+    private void ReadPrimaryPage(List<int>? candidates, bool residual, int limit, List<RecordRow> rows) {
         int skip = this.skipN > 0 ? this.skipN : 0;
         if (candidates == null) {
             if (this.expr == null) {
-                this.table.ScanOrdered(this.orderDesc, skip, limit, (int id, RecordRow row) => {
+                this.table!.ScanOrdered(this.orderDesc, skip, limit, (int id, RecordRow row) => {
                     rows.Add(row);
                     return true;
                 });
             } else {
-                this.table.ScanOrdered(this.orderDesc, 0, 0, (int id, RecordRow row) => {
+                this.table!.ScanOrdered(this.orderDesc, 0, 0, (int id, RecordRow row) => {
                     if (!this.EvalNode(this.expr, row)) { return true; }
                     if (skip > 0) { skip--; return true; }
                     rows.Add(row);
@@ -280,7 +280,7 @@ public class RecordQuery {
         List<int> ids = this.SortIdsAsc(candidates);
         for (int pos = residual ? 0 : skip; pos < ids.Count; pos++) {
             int id = ids[this.orderDesc ? ids.Count - 1 - pos : pos];
-            RecordRow row = this.table.Get(id);
+            RecordRow? row = this.table!.Get(id);
             if (row == null || (residual && !this.EvalNode(this.expr, row))) { continue; }
             if (residual && skip > 0) { skip--; continue; }
             rows.Add(row);
@@ -289,20 +289,20 @@ public class RecordQuery {
     }
 
     // 降序只改变键的遍历方向。每个桶内的 ID 始终升序，与稳定内存排序一致。
-    private bool ReadIndexPage(string column, List<int> candidates, bool residual, int limit, List<RecordRow> rows) {
-        this.table.tlock.EnterRead();
+    private bool ReadIndexPage(string column, List<int>? candidates, bool residual, int limit, List<RecordRow> rows) {
+        this.table!.tlock.EnterRead();
         try {
-            SortedKeyTree tree = null;
-            if (!this.table.indexKeyTrees.TryGetValue(column, out tree)) { return false; }
-            Dictionary<string, List<int>> buckets = this.table.indexes[column];
+            SortedKeyTree tree;
+            if (!this.table!.indexKeyTrees.TryGetValue(column, out tree)) { return false; }
+            Dictionary<string, List<int>> buckets = this.table!.indexes[column];
             int skip = this.skipN > 0 ? this.skipN : 0;
-            HashSet<int> allowed = null;
+            HashSet<int>? allowed = null;
             if (candidates != null) {
                 if (skip >= candidates.Count) { return true; }
                 allowed = new HashSet<int>();
                 for (int i = 0; i < candidates.Count; i++) { allowed.Add(candidates[i]); }
             }
-            bool hasTombs = this.table.tombstones.Count > 0;
+            bool hasTombs = this.table!.tombstones.Count > 0;
             tree.VisitOrdered(this.orderDesc, (string key) => {
                 List<int> ids = buckets[key];
                 int start = 0;
@@ -314,9 +314,9 @@ public class RecordQuery {
                 for (int i = start; i < ids.Count; i++) {
                     int id = ids[i];
                     if (allowed != null && !allowed.Contains(id)) { continue; }
-                    if (hasTombs && this.table.tombstones.ContainsKey(id)) { continue; }
+                    if (hasTombs && this.table!.tombstones.ContainsKey(id)) { continue; }
                     if (!residual && skip > 0) { skip--; continue; }
-                    RecordRow row = this.table.GetLocked(id);
+                    RecordRow? row = this.table!.GetLocked(id);
                     if (row == null || (residual && !this.EvalNode(this.expr, row))) { continue; }
                     if (skip > 0) { skip--; continue; }
                     rows.Add(row);
@@ -326,7 +326,7 @@ public class RecordQuery {
             });
             return true;
         } finally {
-            this.table.tlock.ExitRead();
+            this.table!.tlock.ExitRead();
         }
     }
 
@@ -366,15 +366,15 @@ public class RecordQuery {
     }
 
     private void VisitMatches(RecordIdVisitor visitor, bool aggregate) {
-        if (this.table == null || !this.table.IsOpen() || visitor == null) { return; }
-        List<int> candidateIds = this.PlanCandidateIds();
+        if (this.table == null || !this.table!.IsOpen() || visitor == null) { return; }
+        List<int>? candidateIds = this.PlanCandidateIds();
         // 密集候选改为连续块读并完整复核谓词。公开访问者保留原有遍历顺序。
         if (aggregate && candidateIds != null && candidateIds.Count >= 32
-            && (long)candidateIds.Count * 2L >= (long)this.table.totalRows) { candidateIds = null; }
+            && (long)candidateIds.Count * 2L >= (long)this.table!.totalRows) { candidateIds = null; }
         if (candidateIds != null) {
             for (int i = 0; i < candidateIds.Count; i = i + 1) {
                 int id = candidateIds[i];
-                RecordRow r = this.table.Get(id);
+                RecordRow? r = this.table!.Get(id);
                 if (r != null) {
                     if (this.expr == null || this.EvalNode(this.expr, r)) {
                         visitor(id, r);
@@ -382,7 +382,7 @@ public class RecordQuery {
                 }
             }
         } else {
-            this.table.ScanOrdered(false, 0, 0, (int id, RecordRow r) => {
+            this.table!.ScanOrdered(false, 0, 0, (int id, RecordRow r) => {
                 if (this.expr == null || this.EvalNode(this.expr, r)) {
                     visitor(id, r);
                 }
@@ -392,8 +392,8 @@ public class RecordQuery {
     }
 
     private long SumInteger(string name, bool wide) {
-        if (this.table == null || !this.table.IsOpen()) { return 0L; }
-        RecordColumn col = this.AggregateColumn(name, true);
+        if (this.table == null || !this.table!.IsOpen()) { return 0L; }
+        RecordColumn? col = this.AggregateColumn(name, true);
         if (col != null && col.dataType != RecordDataType.Int32 && !(wide && col.dataType == RecordDataType.Int64)) {
             throw new ArgumentException("Invalid integer aggregate column: " + name);
         }
@@ -421,10 +421,10 @@ public class RecordQuery {
     public long SumLong(string colName) { return this.SumInteger(colName, true); }
 
     private double SumOrAverage(string name, bool average) {
-        if (this.table == null || !this.table.IsOpen()) { return 0.0; }
-        RecordColumn col = this.AggregateColumn(name, true);
+        if (this.table == null || !this.table!.IsOpen()) { return 0.0; }
+        RecordColumn? col = this.AggregateColumn(name, true);
         RecordDoubleSum total = new RecordDoubleSum();
-        this.VisitMatches((int id, RecordRow row) => { total.AddRow(this, row, col); }, true);
+        this.VisitMatches((int id, RecordRow row) => { total.AddRow(this, row, col!); }, true);
         if (total.count == 0) { return 0.0; }
         return average ? total.Value() / (double)total.count : total.Value();
     }
@@ -433,8 +433,8 @@ public class RecordQuery {
     public double Avg(string colName) { return this.SumOrAverage(colName, true); }
 
     private double Extremum(string name, bool maximum) {
-        if (this.table == null || !this.table.IsOpen()) { return 0.0; }
-        RecordColumn col = this.AggregateColumn(name, true);
+        if (this.table == null || !this.table!.IsOpen()) { return 0.0; }
+        RecordColumn? col = this.AggregateColumn(name, true);
         double result = 0.0;
         bool found = false;
         this.VisitMatches((int id, RecordRow row) => {
@@ -464,13 +464,13 @@ public class RecordQuery {
 
     public List<RecordJoinResult> ExecuteJoin(RecordTable rightTable, string leftKeyCol, string rightKeyCol, bool isLeftJoin) {
         List<RecordJoinResult> results = new List<RecordJoinResult>();
-        if (this.table == null || !this.table.IsOpen() || rightTable == null || !rightTable.IsOpen()
+        if (this.table == null || !this.table!.IsOpen() || rightTable == null || !rightTable.IsOpen()
             || leftKeyCol == null || rightKeyCol == null) {
             return results;
         }
 
-        RecordColumn leftCol = RecordJoinMap.Resolve(this.table, leftKeyCol);
-        RecordColumn rightCol = RecordJoinMap.Resolve(rightTable, rightKeyCol);
+        RecordColumn? leftCol = RecordJoinMap.Resolve(this.table, leftKeyCol);
+        RecordColumn? rightCol = RecordJoinMap.Resolve(rightTable, rightKeyCol);
         List<RecordRow> leftRows = this.ToList();
         if (leftRows.Count == 0) { return results; }
         RecordJoinMap matches = new RecordJoinMap(leftCol, rightCol);
@@ -478,7 +478,7 @@ public class RecordQuery {
         return results;
     }
 
-    private static string GetColStrFor(RecordRow r, RecordColumn col, bool isId) {
+    private static string? GetColStrFor(RecordRow r, RecordColumn? col, bool isId) {
         if (r == null) { return ""; }
         if (isId) { return Convert.ToString(r.id); }
         if (col == null) { return ""; }
@@ -493,14 +493,14 @@ public class RecordQuery {
         return "";
     }
 
-    public string GetColStr(RecordRow r, string colName) {
+    public string? GetColStr(RecordRow r, string colName) {
         if (r == null || colName == null) { return ""; }
         if (colName == "id" || colName == "Id") {
             return Convert.ToString(r.id);
         }
         if (r.schema == null) { return ""; }
-        RecordColumn col = r.schema.FindColumn(colName);
-        return RecordQuery.GetColStrFor(r, col, false);
+        RecordColumn? col = r.schema!.FindColumn(colName);
+        return RecordQuery.GetColStrFor(r, col!, false);
     }
 
     // ----------------------------------------------------
@@ -508,26 +508,26 @@ public class RecordQuery {
     // ----------------------------------------------------
 
     public int Delete() {
-        if (this.table == null || !this.table.IsOpen()) { return 0; }
+        if (this.table == null || !this.table!.IsOpen()) { return 0; }
         List<RecordRow> rows = this.ToList();
         if (rows.Count == 0) { return 0; }
 
-        bool localTx = !this.table.inTx;
+        bool localTx = !this.table!.inTx;
         if (localTx) {
-            this.table.BeginTransaction();
+            this.table!.BeginTransaction();
         }
         int affected = 0;
         try {
             for (int i = 0; i < rows.Count; i = i + 1) {
-                bool ok = this.table.Delete(rows[i].id);
+                bool ok = this.table!.Delete(rows[i].id);
                 if (ok) { affected = affected + 1; }
             }
             if (localTx) {
-                this.table.Commit();
+                this.table!.Commit();
             }
         } catch (Exception ex) {
             if (localTx) {
-                this.table.Rollback();
+                this.table!.Rollback();
             }
             throw ex;
         }
@@ -535,28 +535,28 @@ public class RecordQuery {
     }
 
     public int Update(RecordRowUpdater updater) {
-        if (updater == null || this.table == null || !this.table.IsOpen()) { return 0; }
+        if (updater == null || this.table == null || !this.table!.IsOpen()) { return 0; }
         List<RecordRow> rows = this.ToList();
         if (rows.Count == 0) { return 0; }
 
-        bool localTx = !this.table.inTx;
+        bool localTx = !this.table!.inTx;
         if (localTx) {
-            this.table.BeginTransaction();
+            this.table!.BeginTransaction();
         }
         int affected = 0;
         try {
             for (int i = 0; i < rows.Count; i = i + 1) {
                 RecordRow r = rows[i];
                 updater(r);
-                bool ok = this.table.Update(r.id, r);
+                bool ok = this.table!.Update(r.id, r);
                 if (ok) { affected = affected + 1; }
             }
             if (localTx) {
-                this.table.Commit();
+                this.table!.Commit();
             }
         } catch (Exception ex) {
             if (localTx) {
-                this.table.Rollback();
+                this.table!.Rollback();
             }
             throw ex;
         }
@@ -568,14 +568,14 @@ public class RecordQuery {
     // ----------------------------------------------------
 
     // 单列、复合索引共用比较方向和类型规则。无法保证候选集覆盖全部匹配行时留给求值器。
-    private RecordColumn IndexComparison(ExprNode n, out ExprNode value, out string op) {
+    private RecordColumn? IndexComparison(ExprNode n, out ExprNode value, out string op) {
         value = null;
         op = n.Name;
         if (n.Kind != 2 || n.A == null || n.B == null) { return null; }
         if (op != "==" && op != ">" && op != ">=" && op != "<" && op != "<=") { return null; }
-        ExprNode member = n.A;
+        ExprNode? member = n.A!;
         value = n.B;
-        if (member.Kind == 1) {
+        if (member!.Kind == 1) {
             member = n.B;
             value = n.A;
             if (op == "<") { op = ">"; }
@@ -583,8 +583,8 @@ public class RecordQuery {
             else if (op == ">") { op = "<"; }
             else if (op == ">=") { op = "<="; }
         }
-        if (member.Kind != 0 || value.Kind != 1 || member.Name == "id" || member.Name == "Id") { return null; }
-        RecordColumn col = this.ResolveColCached(member.Name);
+        if (member!.Kind != 0 || value.Kind != 1 || member!.Name == "id" || member!.Name == "Id") { return null; }
+        RecordColumn? col = this.ResolveColCached(member!.Name);
         if (col == null) { return null; }
         int dt = col.dataType;
         int tv = value.TVal;
@@ -608,38 +608,38 @@ public class RecordQuery {
         return residual;
     }
 
-    public List<int> PlanCandidateIds() {
+    public List<int>? PlanCandidateIds() {
         bool residual = true;
         return this.PlanCandidates(out residual);
     }
 
-    private List<int> PlanCandidates(out bool residual) {
+    private List<int>? PlanCandidates(out bool residual) {
         residual = false;
         if (this.expr == null) { return null; }
-        List<int> compIds = this.PlanCompositeIndexIds(this.expr);
-        List<int> singleIds = this.PlanSingle(this.expr, true, out residual);
+        List<int>? compIds = this.PlanCompositeIndexIds(this.expr);
+        List<int>? singleIds = this.PlanSingle(this.expr, true, out residual);
         if (compIds != null && singleIds != null) {
             return this.IntersectIds(compIds, singleIds);
         }
         return compIds != null ? compIds : singleIds;
     }
 
-    private void CollectConjuncts(ExprNode n, Dictionary<string, string> eqMap,
+    private void CollectConjuncts(ExprNode? n, Dictionary<string, string> eqMap,
                                   Dictionary<string, string> loMap, Dictionary<string, string> hiMap) {
-        if (n == null || this.table == null || this.table.schema == null) { return; }
+        if (n == null || this.table == null || this.table!.schema == null) { return; }
         if (n.Kind == 4) {
             this.CollectConjuncts(n.A, eqMap, loMap, hiMap);
             return;
         }
         if (n.Kind != 2) { return; }
         if (n.Name == "&&") {
-            this.CollectConjuncts(n.A, eqMap, loMap, hiMap);
-            this.CollectConjuncts(n.B, eqMap, loMap, hiMap);
+            this.CollectConjuncts(n.A!, eqMap, loMap, hiMap);
+            this.CollectConjuncts(n.B!, eqMap, loMap, hiMap);
             return;
         }
-        ExprNode value = null;
-        string op = null;
-        RecordColumn col = this.IndexComparison(n, out value, out op);
+        ExprNode value;
+        string op;
+        RecordColumn? col = this.IndexComparison(n, out value, out op);
         // 复合键接口按字符串解析，浮点尾列仅用等值前缀缩小范围，避免精度损失。
         if (col == null || col.dataType == RecordDataType.Float64) { return; }
         string val = this.ConstToString(value);
@@ -649,8 +649,8 @@ public class RecordQuery {
     }
 
     // 自动匹配复合索引：全部列等值走 FindIdsByCompositeIndex，前缀等值 + 尾列范围走 FindIdsByCompositeRange
-    private List<int> PlanCompositeIndexIds(ExprNode n) {
-        if (this.table == null || this.table.compositeIndexes == null || this.table.compositeIndexes.Count == 0) {
+    private List<int>? PlanCompositeIndexIds(ExprNode? n) {
+        if (this.table == null || this.table!.compositeIndexes == null || this.table!.compositeIndexes.Count == 0) {
             return null;
         }
         Dictionary<string, string> eqMap = new Dictionary<string, string>();
@@ -659,10 +659,10 @@ public class RecordQuery {
         this.CollectConjuncts(n, eqMap, loMap, hiMap);
         if (eqMap.Count == 0) { return null; }
 
-        List<int> best = null;
-        foreach (string compName in this.table.compositeIndexes) {
-            List<string> cols = null;
-            if (!this.table.compositeIndexes.TryGetValue(compName, out cols) || cols == null) { continue; }
+        List<int>? best = null;
+        foreach (string compName in this.table!.compositeIndexes) {
+            List<string> cols;
+            if (!this.table!.compositeIndexes.TryGetValue(compName, out cols) || cols == null) { continue; }
             int m = cols.Count;
             if (m < 2) { continue; }
             bool allPrefixEq = true;
@@ -675,11 +675,11 @@ public class RecordQuery {
             string[] colArr = new string[m];
             for (int p = 0; p < m; p = p + 1) { colArr[p] = cols[p]; }
 
-            List<int> hit = null;
+            List<int>? hit = null;
             if (eqMap.ContainsKey(lastCol)) {
                 string[] valArr = new string[m];
                 for (int p = 0; p < m; p = p + 1) { valArr[p] = eqMap[cols[p]]; }
-                hit = this.table.FindIdsByCompositeIndex(colArr, valArr);
+                hit = this.table!.FindIdsByCompositeIndex(colArr, valArr);
             } else {
                 string lo = "";
                 string hi = "";
@@ -687,7 +687,7 @@ public class RecordQuery {
                 hiMap.TryGetValue(lastCol, out hi);
                 string[] prefixVals = new string[m - 1];
                 for (int p = 0; p < m - 1; p = p + 1) { prefixVals[p] = eqMap[cols[p]]; }
-                hit = this.table.FindIdsByCompositeRange(colArr, prefixVals, lo != null ? lo : "", hi != null ? hi : "");
+                hit = this.table!.FindIdsByCompositeRange(colArr, prefixVals, lo != null ? lo : "", hi != null ? hi : "");
             }
             if (hit != null) {
                 best = best == null ? hit : this.IntersectIds(best, hit);
@@ -696,29 +696,29 @@ public class RecordQuery {
         return best;
     }
 
-    public List<int> ExtractIndexIds(ExprNode n) {
+    public List<int>? ExtractIndexIds(ExprNode n) {
         bool residual = true;
         return this.PlanSingle(n, true, out residual);
     }
 
     // 同一次遍历决定候选行与是否需要回表复核，避免 Count 重建计划和再次探测索引。
-    private List<int> PlanSingle(ExprNode n, bool fetch, out bool residual) {
+    private List<int>? PlanSingle(ExprNode? n, bool fetch, out bool residual) {
         residual = n != null;
         if (n == null || this.table == null) { return null; }
         if (n.Kind == 4) { return this.PlanSingle(n.A, fetch, out residual); }
         if (n.Kind == 2 && n.Name == "&&") {
             bool leftCheck = true;
             bool rightCheck = true;
-            List<int> left = this.PlanSingle(n.A, fetch, out leftCheck);
-            List<int> right = this.PlanSingle(n.B, fetch, out rightCheck);
+            List<int>? left = this.PlanSingle(n.A!, fetch, out leftCheck);
+            List<int>? right = this.PlanSingle(n.B!, fetch, out rightCheck);
             residual = leftCheck || rightCheck;
             if (left != null && right != null) { return this.IntersectIds(left, right); }
             return left != null ? left : right;
         }
-        ExprNode value = null;
-        string op = null;
-        RecordColumn col = this.IndexComparison(n, out value, out op);
-        if (col == null || !this.table.HasIndex(col.name)) { return null; }
+        ExprNode value;
+        string op;
+        RecordColumn? col = this.IndexComparison(n, out value, out op);
+        if (col == null || !this.table!.HasIndex(col.name)) { return null; }
         bool floating = col.dataType == RecordDataType.Float64;
         residual = floating || op == ">" || op == "<";
         if (!fetch) { return null; }
@@ -734,11 +734,11 @@ public class RecordQuery {
             if (hi == 0.0) { hi = 0.0; }
             string loKey = lower || op == "==" ? RecordTable.FormatFloat64Key(lo) : null;
             string hiKey = !lower || op == "==" ? RecordTable.FormatFloat64Key(hi) : null;
-            return this.table.LookupRange(col.name, loKey, hiKey, true);
+            return this.table!.LookupRange(col.name, loKey, hiKey, true);
         }
         string key = this.EncodeKey(col, value);
-        if (op == "==") { return this.table.LookupIds(col.name, key, true); }
-        return this.table.LookupRange(col.name, lower ? key : null, lower ? null : key, true);
+        if (op == "==") { return this.table!.LookupIds(col.name, key, true); }
+        return this.table!.LookupRange(col.name, lower ? key : null, lower ? null : key, true);
     }
 
     private string EncodeKey(RecordColumn col, ExprNode value) {
@@ -770,23 +770,23 @@ public class RecordQuery {
         if (c == null) { return ""; }
         if (c.TVal == 0) { return Convert.ToString(c.IVal); }
         if (c.TVal == 1) { return Convert.ToString(c.DVal); }
-        if (c.TVal == 2) { return c.SVal != null ? c.SVal : ""; }
+        if (c.TVal == 2) { return c.SVal != null ? c.SVal : ""!; }
         if (c.TVal == 3) { return c.BVal ? "1" : "0"; }
         if (c.TVal == 5) { return Convert.ToString(c.LVal); }
         return "";
     }
 
     // 两槽内联列缓存：常见 1~2 列谓词零哈希查表直接命中
-    private string cachedColName0;
-    private RecordColumn cachedCol0;
-    private string cachedColName1;
-    private RecordColumn cachedCol1;
+    private string cachedColName0 = "";
+    private RecordColumn? cachedCol0;
+    private string cachedColName1 = "";
+    private RecordColumn? cachedCol1;
 
-    private RecordColumn ResolveColCached(string colName) {
-        if (colName == null || this.table == null || this.table.Schema() == null) { return null; }
+    private RecordColumn? ResolveColCached(string colName) {
+        if (colName == null || this.table == null || this.table!.Schema() == null) { return null; }
         if (colName == this.cachedColName0 && this.cachedCol0 != null) { return this.cachedCol0; }
         if (colName == this.cachedColName1 && this.cachedCol1 != null) { return this.cachedCol1; }
-        RecordColumn col = this.table.Schema().FindColumn(colName);
+        RecordColumn? col = this.table!.Schema().FindColumn(colName);
         if (col != null) {
             if (this.cachedCol0 == null) {
                 this.cachedColName0 = colName;
@@ -800,13 +800,13 @@ public class RecordQuery {
     }
 
     // 内存强类型语法树求值器（0 装箱，数值分支免 Convert.ToString 堆分配）
-    public bool EvalNode(ExprNode n, RecordRow r) {
+    public bool EvalNode(ExprNode? n, RecordRow r) {
         if (n == null) { return true; }
         if (r == null) { return false; }
         int kind = n.Kind;
         if (kind == 1 && n.TVal == 3) { return n.BVal; }
         if (kind == 0) {
-            RecordColumn col = this.ResolveColCached(n.Name);
+            RecordColumn? col = this.ResolveColCached(n.Name);
             if (col != null && col.dataType == RecordDataType.Bool) { return r.GetBoolFast(col); }
             throw new NotSupportedException("Record condition requires a boolean column");
         }
@@ -814,15 +814,15 @@ public class RecordQuery {
             return this.EvalNode(n.A, r);
         }
         if (kind == 5) { // Unary Not: !expr
-            return !this.EvalNode(n.A, r);
+            return !this.EvalNode(n.A!, r);
         }
         if (kind == 2) { // Binary
             string op = n.Name;
             if (op == "&&") {
-                return this.EvalNode(n.A, r) && this.EvalNode(n.B, r);
+                return this.EvalNode(n.A!, r) && this.EvalNode(n.B!, r);
             }
             if (op == "||") {
-                return this.EvalNode(n.A, r) || this.EvalNode(n.B, r);
+                return this.EvalNode(n.A!, r) || this.EvalNode(n.B!, r);
             }
 
             // 比较运算：数值路径不构造中间字符串；双整数精确按 64 位 long 比较，避免 Int64 > 2^53 转 double 失真
@@ -834,11 +834,11 @@ public class RecordQuery {
             bool isNumB = false;
             bool isIntA = false;
             bool isIntB = false;
-            string strA = null;
-            string strB = null;
+            string strA;
+            string strB;
 
             this.EvalValTyped(n.A, r, out numA, out intA, out isNumA, out isIntA, out strA);
-            this.EvalValTyped(n.B, r, out numB, out intB, out isNumB, out isIntB, out strB);
+            this.EvalValTyped(n.B!, r, out numB, out intB, out isNumB, out isIntB, out strB);
 
             if (isIntA && isIntB) {
                 if (op == "==") { return intA == intB; }
@@ -863,7 +863,7 @@ public class RecordQuery {
                 if (isNumB) {
                     double ign = 0.0;
                     bool ignN = false;
-                    this.EvalVal(n.B, r, out ign, out ignN, out strB);
+                    this.EvalVal(n.B!, r, out ign, out ignN, out strB);
                 }
                 if (strA == null) { strA = ""; }
                 if (strB == null) { strB = ""; }
@@ -881,9 +881,9 @@ public class RecordQuery {
             double ignored = 0.0;
             bool isNum = false;
             string target = "";
-            this.EvalVal(n.A, r, out ignored, out isNum, out target);
+            this.EvalVal(n.A!, r, out ignored, out isNum, out target);
             string arg = "";
-            this.EvalVal(n.B, r, out ignored, out isNum, out arg);
+            this.EvalVal(n.B!, r, out ignored, out isNum, out arg);
 
             if (n.Name == "StartsWith") {
                 return target.StartsWith(arg);
@@ -898,13 +898,13 @@ public class RecordQuery {
         throw new NotSupportedException("Unsupported record predicate");
     }
 
-    private List<int> SortIdsAsc(List<int> ids) {
-        int n = ids.Count;
+    private List<int> SortIdsAsc(List<int>? ids) {
+        int n = ids!.Count;
         bool sorted = true;
         for (int i = 1; i < n; i = i + 1) {
             if (ids[i - 1] > ids[i]) { sorted = false; break; }
         }
-        if (sorted) { return ids; }
+        if (sorted) { return ids!; }
         int[] arr = new int[n];
         for (int i = 0; i < n; i = i + 1) { arr[i] = ids[i]; }
         // 自底向上归并排序，O(n log n) 且无递归栈溢出
@@ -938,7 +938,7 @@ public class RecordQuery {
         return res;
     }
 
-    private void EvalValTyped(ExprNode n, RecordRow r, out double numVal, out long intVal, out bool isNum, out bool isInt, out string strVal) {
+    private void EvalValTyped(ExprNode? n, RecordRow r, out double numVal, out long intVal, out bool isNum, out bool isInt, out string strVal) {
         numVal = 0.0;
         intVal = 0L;
         isNum = false;
@@ -956,7 +956,7 @@ public class RecordQuery {
                 isInt = true;
                 return;
             }
-            RecordColumn col = this.ResolveColCached(colName);
+            RecordColumn? col = this.ResolveColCached(colName);
             if (col == null) { return; }
 
             int dt = col.dataType;
@@ -1020,7 +1020,7 @@ public class RecordQuery {
     }
 
 
-    public void EvalVal(ExprNode n, RecordRow r, out double numVal, out bool isNum, out string strVal) {
+    public void EvalVal(ExprNode? n, RecordRow r, out double numVal, out bool isNum, out string strVal) {
         numVal = 0.0;
         isNum = false;
         strVal = "";
@@ -1034,7 +1034,7 @@ public class RecordQuery {
                 strVal = Convert.ToString(r.id);
                 return;
             }
-            RecordColumn col = this.ResolveColCached(colName);
+            RecordColumn? col = this.ResolveColCached(colName);
             if (col == null) { return; }
 
             if (col.dataType == RecordDataType.Int32) {
@@ -1099,9 +1099,9 @@ public class RecordQuery {
 
     // Schwartzian Transform 预提取排序键 + O(N log N) 自底向上稳定归并排序（保持与原插入排序完全一致的稳定次序）。
     public void SortResults(List<RecordRow> list) {
-        if (list == null || list.Count <= 1 || this.table == null || this.table.Schema() == null) { return; }
+        if (list == null || list.Count <= 1 || this.table == null || this.table!.Schema() == null) { return; }
         int n = list.Count;
-        RecordColumn col = this.table.Schema().FindColumn(this.orderCol);
+        RecordColumn? col = this.table!.Schema().FindColumn(this.orderCol!);
         if (col == null) { return; }
 
         bool isNum = col.dataType == RecordDataType.Int32 || col.dataType == RecordDataType.Int64 ||

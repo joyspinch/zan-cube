@@ -6,7 +6,7 @@ using Zan.Security.Cryptography;
 namespace Zan.Cube;
 
 public partial class PageFile {
-    private DbCipher cipher;
+    private DbCipher? cipher;
     private object cipherLock;
     private string role;
     private long logicalSize;
@@ -14,7 +14,7 @@ public partial class PageFile {
     // ZAE1 | nonce | tag | encrypted(length + payload). 4097 表示非末页。
     private static const int Stride = 4132;
 
-    internal PageFile Protect(DbCipher context, string logicalPath, bool fresh) {
+    internal PageFile Protect(DbCipher? context, string logicalPath, bool fresh) {
         if (!this.IsOpen()) { return this; }
         try {
             long physical = this.PhysicalSize();
@@ -68,15 +68,15 @@ public partial class PageFile {
         }
         byte[] sealedPage = new byte[Stride - 4];
         Buffer.BlockCopy(record, 4, sealedPage, 0, Stride - 4);
-        byte[] page = this.cipher.Decrypt(this.PageAad(index), sealedPage);
+        byte[] page = this.cipher!.Decrypt(this.PageAad(index), sealedPage);
         length = (page[0] & 255) | ((page[1] & 255) << 8) | ((page[2] & 255) << 16) | ((page[3] & 255) << 24);
         return page;
     }
 
-    private void SavePage(long index, byte[] page, int length) {
+    private void SavePage(long index, byte[]? page, int length) {
         page[0] = (byte)(length & 255); page[1] = (byte)(length >> 8);
         page[2] = 0; page[3] = 0;
-        byte[] sealedPage = this.cipher.Encrypt(this.PageAad(index), page);
+        byte[] sealedPage = this.cipher!.Encrypt(this.PageAad(index), page);
         byte[] record = new byte[Stride];
         Buffer.CopyString("ZAE1", 0, record, 0, 4);
         Buffer.BlockCopy(sealedPage, 0, record, 4, Stride - 4);
@@ -128,7 +128,7 @@ public partial class PageFile {
         if (first > oldLast) { first = oldLast; }
         long last = LastPage(size);
         for (long i = first; i <= LastPage(end); i = i + 1) {
-            byte[] page = null;
+            byte[]? page = null;
             int previous = 0;
             if (i <= oldLast) { page = this.LoadPage(i, out previous); }
             else { page = new byte[4100]; }
@@ -177,7 +177,7 @@ public partial class PageFile {
 // ZDK1 固定为 PBKDF2-HMAC-SHA256 600000 轮。口令只包裹随机数据密钥，换密不重写数据文件。
 internal class DbCipher {
     private string root;
-    private byte[] key;
+    private byte[]? key;
 
     internal DbCipher(string root, byte[] key) {
         this.root = root;
@@ -207,7 +207,7 @@ internal class DbCipher {
     }
 
     // 每次写入使用独立的 96 位随机 nonce。编码为 nonce | tag | ciphertext。
-    private static byte[] Seal(string key, string aad, string data, int n) {
+    private static byte[] Seal(string? key, string aad, string? data, int n) {
         byte[] iv = RandomBytes(12);
         byte[] tag = new byte[16];
         byte[]? encrypted = AesGcm.Encrypt(key, 32, iv, aad, aad.Length, data, n, tag);
@@ -219,7 +219,7 @@ internal class DbCipher {
         return result;
     }
 
-    private static byte[] Unseal(string key, string aad, byte[] data, int pos, int n) {
+    private static byte[] Unseal(string? key, string aad, byte[] data, int pos, int n) {
         List<int> ok = new List<int>(); ok.Add(0);
         byte[]? plain = AesGcm.Decrypt(key, 32, data.ToStr(pos, 12), aad, aad.Length,
             data.ToStr(pos + 28, n), n, data.ToStr(pos + 12, 16), ok);
@@ -227,15 +227,15 @@ internal class DbCipher {
         return plain;
     }
 
-    internal byte[] Encrypt(string aad, byte[] data) {
-        return Seal(this.key, aad, data, data.Length);
+    internal byte[] Encrypt(string aad, byte[]? data) {
+        return Seal(this.key, aad, data, data!.Length);
     }
 
     internal byte[] Decrypt(string aad, byte[] data) {
         return Unseal(this.key, aad, data, 0, data.Length - 28);
     }
 
-    private static bool ValidPassword(string password) {
+    private static bool ValidPassword(string? password) {
         if (password == null || password.Length == 0) { return false; }
         for (int i = 0; i < password.Length; i = i + 1) {
             if (password[i] == 0) { return false; }
@@ -243,14 +243,14 @@ internal class DbCipher {
         return true;
     }
 
-    private static string Derive(string password, string salt) {
+    private static string Derive(string? password, string salt) {
         if (!ValidPassword(password)) { throw new IOException("database password required"); }
-        string derived = Pbkdf2.Derive(password, password.Length, salt, 16, 600000, 32);
+        string derived = Pbkdf2.Derive(password, password!.Length, salt, 16, 600000, 32);
         if (derived == null || derived.Length != 32) { throw new IOException("password derivation failed"); }
         return derived;
     }
 
-    private void Wrap(string password, bool replace) {
+    private void Wrap(string? password, bool replace) {
         byte[] salt = RandomBytes(16);
         string kek = Derive(password, salt);
         byte[] sealedKey = Seal(kek, "ZDK1", this.key, 32);
@@ -297,14 +297,14 @@ internal class DbCipher {
         }
     }
 
-    internal static DbCipher Create(string path, string password) {
-        DbCipher cipher = new DbCipher(path, RandomBytes(32));
-        try { cipher.Wrap(password, false); }
-        catch (Exception) { cipher.Clear(); throw; }
-        return cipher;
+    internal static DbCipher Create(string path, string? password) {
+        DbCipher? cipher = new DbCipher(path, RandomBytes(32));
+        try { cipher!.Wrap(password, false); }
+        catch (Exception) { cipher!.Clear(); throw; }
+        return cipher!;
     }
 
-    internal static DbCipher Unlock(string path, string password) {
+    internal static DbCipher Unlock(string path, string? password) {
         string file = path + ".zkey";
         if (FileInfo.GetLength(file) != 80) { throw new IOException("invalid database key header"); }
         byte[] header = File.ReadAllBytes(file);
@@ -315,12 +315,12 @@ internal class DbCipher {
 
     internal bool Rotate(string oldPassword, string newPassword) {
         if (!ValidPassword(newPassword)) { return false; }
-        DbCipher old = null;
+        DbCipher? old = null;
         try { old = Unlock(this.root, oldPassword); }
         catch (IOException) { return false; }
         int diff = 0;
-        for (int i = 0; i < 32; i = i + 1) { diff = diff | (this.key[i] ^ old.key[i]); }
-        old.Clear();
+        for (int i = 0; i < 32; i = i + 1) { diff = diff | (this.key[i] ^ old!.key[i]); }
+        old!.Clear();
         if (diff != 0) { return false; }
         this.Wrap(newPassword, true);
         return true;

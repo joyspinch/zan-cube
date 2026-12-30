@@ -19,12 +19,12 @@ public partial class RecordTable {
     public static const long DEFAULT_BLOB_CACHE_CAP = 8388608L; // 8 MiB
     public static const int READ_STRIPE_COUNT = 64;
 
-    internal BlockCache rowCache;
-    internal BlockCache blobCache;
-    internal RwLock[] readStripes;
-    internal ByteBuffer directBuf;
-    internal List<ByteBuffer> retiredDirectBufs;
-    internal ByteBuffer directHitsBuf;
+    internal BlockCache? rowCache;
+    internal BlockCache? blobCache;
+    internal RwLock[]? readStripes;
+    internal ByteBuffer? directBuf;
+    internal List<ByteBuffer>? retiredDirectBufs;
+    internal ByteBuffer? directHitsBuf;
     internal nint directHitsPtr;
     internal int directSeq;
     internal nint directPtr;
@@ -55,7 +55,7 @@ public partial class RecordTable {
             // 64 条带 × 128 字节（适配 Apple Silicon 128B Cache Line，杜绝伪共享）
             int hitsBytes = RecordTable.READ_STRIPE_COUNT * 128;
             this.directHitsBuf = ByteBuffer.Alloc(hitsBytes);
-            this.directHitsPtr = this.directHitsBuf.Raw();
+            this.directHitsPtr = this.directHitsBuf!.Raw();
             Span<long> hsp = new Span<long>(this.directHitsPtr, RecordTable.READ_STRIPE_COUNT * 16);
             for (int i = 0; i < RecordTable.READ_STRIPE_COUNT * 16; i = i + 1) {
                 hsp[i] = 0L;
@@ -66,17 +66,17 @@ public partial class RecordTable {
         this.directPtr = (nint)0;
         this.directRows = 0;
         this.directCapRows = 0;
-        this.directRowBytes = this.schema != null ? this.schema.rowBytes : 0;
+        this.directRowBytes = this.schema != null ? this.schema!.rowBytes : 0;
         this.directHasTombstones = this.tombstones != null && this.tombstones.Count > 0;
-        this.directTableOpen = this.file != null && this.file.IsOpen();
+        this.directTableOpen = this.file != null && this.file!.IsOpen();
         this.directCapBytes = RecordTable.DEFAULT_ROW_CACHE_CAP;
     }
 
     internal void SyncDirectMetaLocked() {
-        this.directTableOpen = this.file != null && this.file.IsOpen();
-        this.directRowBytes = this.schema != null ? this.schema.rowBytes : 0;
+        this.directTableOpen = this.file != null && this.file!.IsOpen();
+        this.directRowBytes = this.schema != null ? this.schema!.rowBytes : 0;
         this.directHasTombstones = this.tombstones != null && this.tombstones.Count > 0;
-        this.directPtr = this.directBuf != null ? this.directBuf.Raw() : (nint)0;
+        this.directPtr = this.directBuf != null ? this.directBuf!.Raw() : (nint)0;
     }
 
     internal static int CurrentReadStripe() {
@@ -107,7 +107,7 @@ public partial class RecordTable {
         this.tlock.EnterWrite();
         Atomic.Store(ref this.directSeq, this.directSeq + 1, MemoryOrder.Release);
         Atomic.Fence(MemoryOrder.SeqCst);
-        RwLock[] stripes = this.readStripes;
+        RwLock[]? stripes = this.readStripes;
         if (stripes != null) {
             for (int i = 0; i < RecordTable.READ_STRIPE_COUNT; i = i + 1) {
                 stripes[i].EnterWrite();
@@ -117,7 +117,7 @@ public partial class RecordTable {
 
     internal void ExitTableWrite() {
         this.SyncDirectMetaLocked();
-        RwLock[] stripes = this.readStripes;
+        RwLock[]? stripes = this.readStripes;
         if (stripes != null) {
             for (int i = RecordTable.READ_STRIPE_COUNT - 1; i >= 0; i = i - 1) {
                 stripes[i].ExitWrite();
@@ -129,7 +129,7 @@ public partial class RecordTable {
     }
 
     internal void CloseReadStripes() {
-        RwLock[] stripes = this.readStripes;
+        RwLock[]? stripes = this.readStripes;
         if (stripes != null) {
             for (int i = 0; i < RecordTable.READ_STRIPE_COUNT; i = i + 1) {
                 if (stripes[i] != null) { stripes[i].Close(); }
@@ -142,7 +142,7 @@ public partial class RecordTable {
         this.EnterTableWrite();
         try {
             this.directCapBytes = capBytes > 0L ? capBytes : 0L;
-            if (this.rowCache != null) { this.rowCache.SetCap(capBytes); }
+            if (this.rowCache != null) { this.rowCache!.SetCap(capBytes); }
             if (!this.isBlockCompact && !this.isCompactOnDisk) {
                 this.DirectBufResetLocked();
                 this.DirectBufLoadAllLocked();
@@ -154,7 +154,7 @@ public partial class RecordTable {
 
     public long RowCacheHits() {
         long total = 0L;
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         if (c != null) { total = c.TotalHits(); }
         nint hptr = this.directHitsPtr;
         if (hptr != (nint)0) {
@@ -167,7 +167,7 @@ public partial class RecordTable {
     }
 
     public long RowCacheMisses() {
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         return c != null ? c.TotalMisses() : 0L;
     }
 
@@ -180,7 +180,7 @@ public partial class RecordTable {
             if (this.retiredDirectBufs == null) {
                 this.retiredDirectBufs = new List<ByteBuffer>();
             }
-            this.retiredDirectBufs.Add(this.directBuf);
+            this.retiredDirectBufs!.Add(this.directBuf);
             this.directBuf = null;
         }
     }
@@ -188,8 +188,8 @@ public partial class RecordTable {
     internal void DirectBufLoadAllLocked() {
         this.DirectBufResetLocked();
         this.SyncDirectMetaLocked();
-        if (this.schema == null || this.file == null || !this.file.IsOpen()) { return; }
-        int rbytes = this.schema.rowBytes;
+        if (this.schema == null || this.file == null || !this.file!.IsOpen()) { return; }
+        int rbytes = this.schema!.rowBytes;
         int total = this.totalRows;
         if (rbytes <= 0 || total <= 0 || this.directCapBytes <= 0L) { return; }
         long needBytes = (long)total * (long)rbytes;
@@ -201,7 +201,7 @@ public partial class RecordTable {
             allocBytes = needBytes;
         }
         ByteBuffer dbuf = ByteBuffer.Alloc((int)allocBytes);
-        int got = this.file.ReadRaw(this.dataOffset, dbuf.Raw(), (int)needBytes);
+        int got = this.file!.ReadRaw(this.dataOffset, dbuf.Raw(), (int)needBytes);
         if (got != (int)needBytes) {
             dbuf.Free();
             return;
@@ -216,7 +216,7 @@ public partial class RecordTable {
 
     internal bool EnsureDirectBufCapacityLocked(int wantRows) {
         if (this.schema == null || this.directCapBytes <= 0L) { return false; }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         if (rbytes <= 0 || wantRows <= 0) { return false; }
         int effectiveRows = wantRows > this.totalRows ? wantRows : this.totalRows;
         long needBytes = (long)effectiveRows * (long)rbytes;
@@ -237,9 +237,9 @@ public partial class RecordTable {
                 allocBytes = (long)capRows * (long)rbytes;
             }
             ByteBuffer dbuf = ByteBuffer.Alloc((int)allocBytes);
-            if (this.totalRows > 0 && this.file != null && this.file.IsOpen()) {
+            if (this.totalRows > 0 && this.file != null && this.file!.IsOpen()) {
                 int existBytes = this.totalRows * rbytes;
-                if (this.file.ReadRaw(this.dataOffset, dbuf.Raw(), existBytes) != existBytes) {
+                if (this.file!.ReadRaw(this.dataOffset, dbuf.Raw(), existBytes) != existBytes) {
                     dbuf.Free();
                     return false;
                 }
@@ -266,12 +266,12 @@ public partial class RecordTable {
         }
         ByteBuffer bigger = ByteBuffer.Alloc((int)newAlloc);
         if (this.directRows > 0) {
-            NativeMemory.Copy(bigger.Raw(), this.directBuf.Raw(), this.directRows * rbytes);
+            NativeMemory.Copy(bigger.Raw(), this.directBuf!.Raw(), this.directRows * rbytes);
         }
         if (this.retiredDirectBufs == null) {
             this.retiredDirectBufs = new List<ByteBuffer>();
         }
-        this.retiredDirectBufs.Add(this.directBuf);
+        this.retiredDirectBufs!.Add(this.directBuf);
         this.directBuf = bigger;
         this.directPtr = bigger.Raw();
         this.directCapRows = newCapRows;
@@ -281,7 +281,7 @@ public partial class RecordTable {
     internal void DirectBufWriteRowLocked(int id, byte[] data, int count) {
         if (id <= 0 || data == null || count <= 0 || this.schema == null) { return; }
         if (!this.EnsureDirectBufCapacityLocked(id)) { return; }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int cpy = count < rbytes ? count : rbytes;
         nint dst = this.directPtr + (nint)((long)(id - 1) * (long)rbytes);
         NativeMemory.Copy(dst, (nint)data, cpy);
@@ -292,14 +292,14 @@ public partial class RecordTable {
         if (firstId <= 0 || chunk == null || rowCount <= 0 || this.schema == null) { return; }
         int endId = firstId + rowCount - 1;
         if (!this.EnsureDirectBufCapacityLocked(endId)) { return; }
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         nint dst = this.directPtr + (nint)((long)(firstId - 1) * (long)rbytes);
         NativeMemory.Copy(dst, (nint)chunk, rowCount * rbytes);
         if (endId > this.directRows) { this.directRows = endId; }
     }
 
     internal void InvalidateRowPagesLocked(long off, int count) {
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         if (c == null || count <= 0) { return; }
         long firstPage = off >> 12;
         long lastPage = (off + (long)count - 1L) >> 12;
@@ -309,7 +309,7 @@ public partial class RecordTable {
     }
 
     internal void WriteThroughRowPagesLocked(long off, nint src, int count) {
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         if (c == null || count <= 0) { return; }
         long firstPage = off >> 12;
         long lastPage = (off + (long)count - 1L) >> 12;
@@ -323,7 +323,7 @@ public partial class RecordTable {
     }
 
     internal void InvalidateBlobPagesLocked(long off, int count) {
-        BlockCache c = this.blobCache;
+        BlockCache? c = this.blobCache;
         if (c == null || count <= 0) { return; }
         long firstPage = off >> 12;
         long lastPage = (off + (long)count - 1L) >> 12;
@@ -333,7 +333,7 @@ public partial class RecordTable {
     }
 
     internal void WriteThroughBlobPagesLocked(long off, nint src, int count) {
-        BlockCache c = this.blobCache;
+        BlockCache? c = this.blobCache;
         if (c == null || count <= 0) { return; }
         long firstPage = off >> 12;
         long lastPage = (off + (long)count - 1L) >> 12;
@@ -349,13 +349,13 @@ public partial class RecordTable {
     internal void ResetRowCacheLocked() {
         this.DirectBufResetLocked();
         if (this.rowCache != null) {
-            long cap = this.rowCache.cap;
-            this.rowCache.Close();
+            long cap = this.rowCache!.cap;
+            this.rowCache!.Close();
             this.rowCache = new BlockCache(cap);
         }
         if (this.blobCache != null) {
-            long bcap = this.blobCache.cap;
-            this.blobCache.Close();
+            long bcap = this.blobCache!.cap;
+            this.blobCache!.Close();
             this.blobCache = new BlockCache(bcap);
         }
     }
@@ -366,35 +366,35 @@ public partial class RecordTable {
         this.directRows = 0;
         this.directCapRows = 0;
         if (this.directBuf != null) {
-            this.directBuf.Free();
+            this.directBuf!.Free();
             this.directBuf = null;
         }
         if (this.retiredDirectBufs != null) {
-            for (int i = 0; i < this.retiredDirectBufs.Count; i = i + 1) {
+            for (int i = 0; i < this.retiredDirectBufs!.Count; i = i + 1) {
                 ByteBuffer old = this.retiredDirectBufs[i];
                 if (old != null) { old.Free(); }
             }
-            this.retiredDirectBufs.Clear();
+            this.retiredDirectBufs!.Clear();
             this.retiredDirectBufs = null;
         }
         if (this.directHitsBuf != null) {
             this.directHitsPtr = (nint)0;
-            this.directHitsBuf.Free();
+            this.directHitsBuf!.Free();
             this.directHitsBuf = null;
         }
         if (this.rowCache != null) {
-            this.rowCache.Close();
+            this.rowCache!.Close();
             this.rowCache = null;
         }
         if (this.blobCache != null) {
-            this.blobCache.Close();
+            this.blobCache!.Close();
             this.blobCache = null;
         }
     }
 
     // 在读锁下优先走扁平热表直读缓冲，超出预算再走 ZTAB v3 块缓存或 64 分片页缓存。
     internal bool ReadRowBytesCachedLocked(int id, byte[] dst) {
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         nint ptr = this.directPtr;
         if (ptr != (nint)0 && id <= this.directRows) {
             NativeMemory.Copy((nint)dst, ptr + (nint)((long)(id - 1) * (long)rbytes), rbytes);
@@ -405,7 +405,7 @@ public partial class RecordTable {
             return this.ReadBlockRowCachedLocked(id, dst);
         }
         long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
-        BlockCache c = this.rowCache;
+        BlockCache? c = this.rowCache;
         if (c != null && rbytes <= ROW_PAGE_SIZE) {
             long pageNo = off >> 12;
             int inPage = (int)(off & 4095L);
@@ -415,17 +415,17 @@ public partial class RecordTable {
                 }
                 long pageOff = pageNo << 12;
                 ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
-                int got = this.file.ReadRaw(pageOff, pbuf.Raw(), ROW_PAGE_SIZE);
+                int got = this.file!.ReadRaw(pageOff, pbuf.Raw(), ROW_PAGE_SIZE);
                 if (got < inPage + rbytes) {
                     pbuf.Free();
                     return false;
                 }
                 pbuf.SetLength(got);
-                CachePin inserted = c.Insert(pageNo, pbuf);
+                CachePin? inserted = c.Insert(pageNo, pbuf);
                 if (inserted != null) {
                     try {
                         if (inPage + rbytes <= inserted.size) {
-                            NativeMemory.Copy((nint)dst, inserted.buf.Raw() + (nint)inPage, rbytes);
+                            NativeMemory.Copy((nint)dst, inserted.buf!.Raw() + (nint)inPage, rbytes);
                             return true;
                         }
                     } finally {
@@ -434,7 +434,7 @@ public partial class RecordTable {
                 }
             }
         }
-        int n = this.file.ReadRaw(off, (nint)dst, rbytes);
+        int n = this.file!.ReadRaw(off, (nint)dst, rbytes);
         return n == rbytes;
     }
 
@@ -465,7 +465,7 @@ public partial class RecordTable {
             }
             nint ptr = this.directPtr;
             if (ptr != (nint)0 && id <= this.directRows) {
-                Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)this.schema.rowBytes), 1);
+                Span<byte> rowSp = new Span<byte>(ptr + (nint)((long)(id - 1) * (long)this.schema!.rowBytes), 1);
                 return rowSp[0] != 0;
             }
             return true;
@@ -500,7 +500,7 @@ public partial class RecordTable {
             if (!this.IsOpen() || id <= 0 || id > this.totalRows || (this.tombstones.Count > 0 && this.tombstones.ContainsKey(id))) {
                 return false;
             }
-            if (dst.Length < this.schema.rowBytes) { return false; }
+            if (dst.Length < this.schema!.rowBytes) { return false; }
             if (!this.ReadRowBytesCachedLocked(id, dst)) { return false; }
             return dst[0] != 0;
         } finally {
@@ -540,7 +540,7 @@ public partial class RecordTable {
             if (!this.IsOpen() || id <= 0 || id > this.totalRows || (this.tombstones.Count > 0 && this.tombstones.ContainsKey(id))) {
                 return false;
             }
-            int rbytes = this.schema.rowBytes;
+            int rbytes = this.schema!.rowBytes;
             if (colOffset < 1 || colOffset + 4 > rbytes) { return false; }
             nint ptr = this.directPtr;
             if (ptr != (nint)0 && id <= this.directRows) {
@@ -557,7 +557,7 @@ public partial class RecordTable {
                 return this.TryReadBlockInt32Locked(id, colOffset, out value);
             }
             long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
-            BlockCache c = this.rowCache;
+            BlockCache? c = this.rowCache;
             if (c != null && rbytes <= ROW_PAGE_SIZE) {
                 long pageNo = off >> 12;
                 int inPage = (int)(off & 4095L);
@@ -566,13 +566,13 @@ public partial class RecordTable {
                         return true;
                     }
                     ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
-                    int got = this.file.ReadRaw(pageNo << 12, pbuf.Raw(), ROW_PAGE_SIZE);
+                    int got = this.file!.ReadRaw(pageNo << 12, pbuf.Raw(), ROW_PAGE_SIZE);
                     if (got < inPage + rbytes) { pbuf.Free(); return false; }
                     pbuf.SetLength(got);
-                    CachePin inserted = c.Insert(pageNo, pbuf);
+                    CachePin? inserted = c.Insert(pageNo, pbuf);
                     if (inserted != null) {
                         try {
-                            Span<byte> rowSp = new Span<byte>(inserted.buf.Raw() + (nint)inPage, rbytes);
+                            Span<byte> rowSp = new Span<byte>(inserted.buf!.Raw() + (nint)inPage, rbytes);
                             if (rowSp[0] == 0) { return false; }
                             value = ((int)rowSp[colOffset] & 255)
                                   | (((int)rowSp[colOffset + 1] & 255) << 8)
@@ -586,7 +586,7 @@ public partial class RecordTable {
                 }
             }
             byte[] tmp = new byte[rbytes];
-            if (this.file.ReadRaw(off, (nint)tmp, rbytes) != rbytes || tmp[0] == 0) { return false; }
+            if (this.file!.ReadRaw(off, (nint)tmp, rbytes) != rbytes || tmp[0] == 0) { return false; }
             value = ((int)tmp[colOffset] & 255)
                   | (((int)tmp[colOffset + 1] & 255) << 8)
                   | (((int)tmp[colOffset + 2] & 255) << 16)
@@ -632,7 +632,7 @@ public partial class RecordTable {
             if (!this.IsOpen() || id <= 0 || id > this.totalRows || (this.tombstones.Count > 0 && this.tombstones.ContainsKey(id))) {
                 return false;
             }
-            int rbytes = this.schema.rowBytes;
+            int rbytes = this.schema!.rowBytes;
             if (colOffset < 1 || colOffset + 8 > rbytes) { return false; }
             nint ptr = this.directPtr;
             if (ptr != (nint)0 && id <= this.directRows) {
@@ -653,7 +653,7 @@ public partial class RecordTable {
                 return this.TryReadBlockInt64Locked(id, colOffset, out value);
             }
             long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
-            BlockCache c = this.rowCache;
+            BlockCache? c = this.rowCache;
             if (c != null && rbytes <= ROW_PAGE_SIZE) {
                 long pageNo = off >> 12;
                 int inPage = (int)(off & 4095L);
@@ -662,13 +662,13 @@ public partial class RecordTable {
                         return true;
                     }
                     ByteBuffer pbuf = ByteBuffer.Alloc(ROW_PAGE_SIZE);
-                    int got = this.file.ReadRaw(pageNo << 12, pbuf.Raw(), ROW_PAGE_SIZE);
+                    int got = this.file!.ReadRaw(pageNo << 12, pbuf.Raw(), ROW_PAGE_SIZE);
                     if (got < inPage + rbytes) { pbuf.Free(); return false; }
                     pbuf.SetLength(got);
-                    CachePin inserted = c.Insert(pageNo, pbuf);
+                    CachePin? inserted = c.Insert(pageNo, pbuf);
                     if (inserted != null) {
                         try {
-                            Span<byte> rowSp = new Span<byte>(inserted.buf.Raw() + (nint)inPage, rbytes);
+                            Span<byte> rowSp = new Span<byte>(inserted.buf!.Raw() + (nint)inPage, rbytes);
                             if (rowSp[0] == 0) { return false; }
                             value = ((long)rowSp[colOffset] & 255L)
                                   | (((long)rowSp[colOffset + 1] & 255L) << 8)
@@ -686,7 +686,7 @@ public partial class RecordTable {
                 }
             }
             byte[] tmp = new byte[rbytes];
-            if (this.file.ReadRaw(off, (nint)tmp, rbytes) != rbytes || tmp[0] == 0) { return false; }
+            if (this.file!.ReadRaw(off, (nint)tmp, rbytes) != rbytes || tmp[0] == 0) { return false; }
             value = ((long)tmp[colOffset] & 255L)
                   | (((long)tmp[colOffset + 1] & 255L) << 8)
                   | (((long)tmp[colOffset + 2] & 255L) << 16)
@@ -723,7 +723,7 @@ public partial class RecordTable {
         this.readStripes[stripe].EnterRead();
         try {
             if (!this.IsOpen() || this.schema == null) { return false; }
-            int rbytes = this.schema.rowBytes;
+            int rbytes = this.schema!.rowBytes;
             if (colOffset < 1 || colOffset + 8 > rbytes) { return false; }
             int total = this.totalRows;
             if (total == 0) { return true; }
@@ -767,7 +767,7 @@ public partial class RecordTable {
                     if (batch > chunkRows) { batch = chunkRows; }
                     int bytes = batch * rbytes;
                     long off = this.dataOffset + (long)done * (long)rbytes;
-                    if (this.file.ReadRaw(off, cbuf.Raw(), bytes) != bytes) { return false; }
+                    if (this.file!.ReadRaw(off, cbuf.Raw(), bytes) != bytes) { return false; }
                     Span<byte> sp = new Span<byte>(cbuf.Raw(), bytes);
                     int baseOff = 0;
                     while (baseOff < bytes) {
@@ -807,7 +807,7 @@ public partial class RecordTable {
         this.readStripes[stripe].EnterRead();
         try {
             if (!this.IsOpen() || this.schema == null) { return false; }
-            int rbytes = this.schema.rowBytes;
+            int rbytes = this.schema!.rowBytes;
             if (colOffset < 1 || colOffset + 8 > rbytes) { return false; }
             int total = this.totalRows;
             if (total == 0) { return true; }
@@ -868,7 +868,7 @@ public partial class RecordTable {
                     if (batch > chunkRows) { batch = chunkRows; }
                     int bytes = batch * rbytes;
                     long off = this.dataOffset + (long)done * (long)rbytes;
-                    if (this.file.ReadRaw(off, cbuf.Raw(), bytes) != bytes) { return false; }
+                    if (this.file!.ReadRaw(off, cbuf.Raw(), bytes) != bytes) { return false; }
                     Span<byte> sp = new Span<byte>(cbuf.Raw(), bytes);
                     int baseOff = 0;
                     while (baseOff < bytes) {

@@ -170,13 +170,13 @@ public partial class ZanDbServer {
         return row;
     }
 
-    private static JsonValue RecordRowToJson(RecordRow row) {
+    private static JsonValue RecordRowToJson(RecordRow? row) {
         if (row == null) { return JsonValue.NewNull(); }
         JsonValue obj = JsonValue.NewObject();
         obj.PutInt("_id", row.id);
-        RecordSchema schema = row.schema;
-        for (int i = 0; i < schema.columns.Count; i = i + 1) {
-            RecordColumn col = schema.columns[i];
+        RecordSchema? schema = row.schema;
+        for (int i = 0; i < schema!.columns.Count; i = i + 1) {
+            RecordColumn col = schema!.columns[i];
             if (col.dataType == RecordDataType.Int32) {
                 obj.PutInt(col.name, row.GetInt32(col.name));
             } else if (col.dataType == RecordDataType.Int64) {
@@ -226,7 +226,7 @@ public partial class ZanDbServer {
         }
         if (action == "record_get") {
             RecordTable rt = this.OpenExistingRecordTable(table);
-            RecordRow row = rt.Get(ZanDbProtocol.RowId(operation));
+            RecordRow? row = rt.Get(ZanDbProtocol.RowId(operation));
             return ZanDbServer.RecordRowToJson(row);
         }
         if (action == "record_update") {
@@ -264,7 +264,7 @@ public partial class ZanDbServer {
                 JsonValue eqVal = filter.Get("eq");
                 JsonValue loVal = filter.Get("range_lo");
                 JsonValue hiVal = filter.Get("range_hi");
-                List<int> ids = null;
+                List<int>? ids = null;
                 if (eqVal != null) {
                     string eqStr = ZanDbServer.JsonScalarToQueryStr(eqVal);
                     if (rt.HasIndex(field)) {
@@ -273,7 +273,7 @@ public partial class ZanDbServer {
                         ids = new List<int>();
                         string targetKey = rt.NormalizeIndexKey(field, eqStr);
                         rt.Scan((int _rid, RecordRow r) => {
-                            string rk = rt.ExtractColKey(r, field);
+                            string? rk = rt.ExtractColKey(r, field);
                             if (rk == targetKey) { ids.Add(r.id); }
                             return true;
                         });
@@ -288,7 +288,7 @@ public partial class ZanDbServer {
                         string loKey = loStr.Length > 0 ? rt.NormalizeIndexKey(field, loStr) : "";
                         string hiKey = hiStr.Length > 0 ? rt.NormalizeIndexKey(field, hiStr) : "";
                         rt.Scan((int _rid, RecordRow r) => {
-                            string rk = rt.ExtractColKey(r, field);
+                            string? rk = rt.ExtractColKey(r, field);
                             if (loKey.Length > 0 && String.CompareOrdinal(rk, loKey) < 0) { return true; }
                             if (hiKey.Length > 0 && String.CompareOrdinal(rk, hiKey) > 0) { return true; }
                             ids.Add(r.id);
@@ -297,9 +297,9 @@ public partial class ZanDbServer {
                     }
                 }
                 int end = skip + limit;
-                if (end > ids.Count) { end = ids.Count; }
+                if (end > ids!.Count) { end = ids!.Count; }
                 for (int i = skip; i < end; i = i + 1) {
-                    RecordRow r = rt.Get(ids[i]);
+                    RecordRow? r = rt.Get(ids[i]);
                     if (r != null) { outArr.Append(ZanDbServer.RecordRowToJson(r)); }
                 }
                 return outArr;
@@ -334,7 +334,7 @@ public partial class ZanDbServer {
         }
         if (action == "vector_get") {
             VectorTable vt = this.OpenExistingVectorTable(table);
-            float[] vec = vt.Get(ZanDbProtocol.RowId(operation));
+            float[]? vec = vt.Get(ZanDbProtocol.RowId(operation));
             if (vec == null) { return JsonValue.NewNull(); }
             JsonValue arr = JsonValue.NewArray();
             for (int i = 0; i < vec.Length; i = i + 1) {

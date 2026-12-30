@@ -8,8 +8,8 @@ namespace Zan.Cube;
 
 [ThreadSafe]
 public partial class Collection {
-    public ZanStore kv;
-    public AsyncRwLock rw;
+    public ZanStore? kv;
+    public AsyncRwLock? rw;
     public string name;
     public List<string> indexedFields;
     public List<string> keyDict;
@@ -24,11 +24,11 @@ public partial class Collection {
     public LinkedList<int> docCacheOrder;
     public Dict<int, LinkedListNode<int>> docCacheNodes;
     public int docCacheCapacity;
-    public CollectionSearch search;
+    public CollectionSearch? search;
     // 刀12 线程级并发：整库共享的线程阻塞读写锁（ZanDatabase 持有并下发），
     // 公开门面读走 EnterRead、写走 EnterWrite；协程 Async 包装在 rw 之上同序套用。
     // cacheMtx 只护文档缓存与惰性元数据装载的短临界区。
-    public RwLock tlock;
+    public RwLock? tlock;
     public nint cacheMtx;
 
     // 批量索引构建中每个事务索引的文档数。
@@ -62,16 +62,16 @@ public partial class Collection {
     }
 
     // 绑定到底层 ZanStore 的一个命名空间，并加载索引列表与字段名字典。
-    public static Collection Attach(ZanStore kv, AsyncRwLock rw, RwLock tlock, string name) {
+    public static Collection Attach(ZanStore? kv, AsyncRwLock? rw, RwLock? tlock, string name) {
         Collection c = new Collection();
         c.kv = kv;
         c.rw = rw;
         c.name = name;
-        c.tlock.Close();
+        c.tlock!.Close();
         c.tlock = tlock;
         c.LoadIndexMeta();
         c.LoadKeyDict();
-        c.metaVersion = kv.CacheVersion();
+        c.metaVersion = kv!.CacheVersion();
         c.search = new CollectionSearch(kv, name);
         return c;
     }
@@ -79,7 +79,7 @@ public partial class Collection {
     // 释放集合持有的原生互斥锁与检索门面锁（不关闭与 ZanDatabase 共享的 tlock）。
     public void Close() {
         if (this.search != null) {
-            this.search.Close();
+            this.search!.Close();
             this.search = null;
         }
         if (this.cacheMtx != 0) {
@@ -92,11 +92,11 @@ public partial class Collection {
     // 但必须丢弃事务中分配的字段 id、序列和文档缓存。
     // 可能在 tlock.EnterRead 读锁下被多读线程并发调用，故用 cacheMtx 串行化元数据刷新。
     public void SyncMeta() {
-        long v = this.kv.CacheVersion();
+        long v = this.kv!.CacheVersion();
         if (v == this.metaVersion) { return; }
         if (this.cacheMtx != 0) { Mutex.Lock(this.cacheMtx); }
         try {
-            v = this.kv.CacheVersion();
+            v = this.kv!.CacheVersion();
             if (v == this.metaVersion) { return; }
             this.nextIdCache = 0;
             this.docCache.Clear();
@@ -111,12 +111,12 @@ public partial class Collection {
     }
 
     public void CommitWrite() {
-        if (!this.kv.Commit()) {
-            this.kv.Rollback();
+        if (!this.kv!.Commit()) {
+            this.kv!.Rollback();
             SyncMeta();
-            throw new IOException(this.kv.GetError());
+            throw new IOException(this.kv!.GetError());
         }
-        this.metaVersion = this.kv.CacheVersion();
+        this.metaVersion = this.kv!.CacheVersion();
     }
 
     // 批量直写段提交（刀5）：事务覆盖层排序直接固化成新段，
@@ -124,12 +124,12 @@ public partial class Collection {
     // 前状态），与事务回滚原子性一致——批量导入调用方本就
     // 可以整批重跑。
     public void CommitWriteBulk() {
-        if (!this.kv.CommitBulk()) {
-            this.kv.Rollback();
+        if (!this.kv!.CommitBulk()) {
+            this.kv!.Rollback();
             SyncMeta();
-            throw new IOException(this.kv.GetError());
+            throw new IOException(this.kv!.GetError());
         }
-        this.metaVersion = this.kv.CacheVersion();
+        this.metaVersion = this.kv!.CacheVersion();
     }
 
     // 集合名。
@@ -220,7 +220,7 @@ public partial class Collection {
     // 从元数据键加载索引字段列表（逗号分隔；空则无索引）。
     public void LoadIndexMeta() {
         this.indexedFields = new List<string>();
-        string meta = this.kv.Get(IdxMetaKey());
+        string meta = this.kv!.Get(IdxMetaKey());
         if (meta.Length == 0) { return; }
         int start = 0;
         for (int i = 0; i <= meta.Length; i = i + 1) {
@@ -242,7 +242,7 @@ public partial class Collection {
     public void LoadKeyDict() {
         List<string> loaded = new List<string>();
         this.keyDictDirty = false;
-        string meta = this.kv.Get(KeysMetaKey());
+        string meta = this.kv!.Get(KeysMetaKey());
         if (meta != null && meta.Length > 0) {
             JsonValue arr = JsonValue.ParseLenient(meta);
             if (arr != null && arr.IsArray()) {
@@ -288,7 +288,7 @@ public partial class Collection {
         for (int i = 0; i < this.keyDict.Count; i = i + 1) {
             arr.Append(JsonValue.NewStr(this.keyDict[i]));
         }
-        this.kv.Put(KeysMetaKey(), arr.ToJson());
+        this.kv!.Put(KeysMetaKey(), arr.ToJson());
         this.keyDictDirty = false;
     }
 
@@ -297,22 +297,22 @@ public partial class Collection {
     // 序列键本身仍随本次分配 Put 落盘，崩溃后重开时缓存作废重读。
     // 省掉每次分配一次 Get——实测它随段数增长，占插入路径大头。
     public int NextId() {
-        this.tlock.EnterWrite();
+        this.tlock!.EnterWrite();
         try {
         return NextIdLocked();
-        } finally { this.tlock.ExitWrite(); }
+        } finally { this.tlock!.ExitWrite(); }
     }
 
     // 刀12：NextId 的持锁实现（公开壳持有整库线程读写锁；内部互调走本变体）。
     public int NextIdLocked() {
         if (this.nextIdCache < 1) {
-            string cur = this.kv.Get(SeqKey());
+            string cur = this.kv!.Get(SeqKey());
             this.nextIdCache = 1;
             if (cur.Length > 0) { this.nextIdCache = Convert.ToInt(cur) + 1; }
         } else {
             this.nextIdCache = this.nextIdCache + 1;
         }
-        this.kv.Put(SeqKey(), Convert.ToString(this.nextIdCache));
+        this.kv!.Put(SeqKey(), Convert.ToString(this.nextIdCache));
         return this.nextIdCache;
     }
 
@@ -363,7 +363,7 @@ public partial class Collection {
     }
 
     private void TouchCacheOrder(int id) {
-        LinkedListNode<int> node = null;
+        LinkedListNode<int> node;
         if (this.docCacheNodes.TryGetValue(id, out node) && node != null) {
             this.docCacheOrder.MoveToLast(node);
         }
@@ -373,10 +373,10 @@ public partial class Collection {
     public JsonValue CacheGet(int id) {
         Mutex.Lock(this.cacheMtx);
         try {
-        JsonValue cached = null;
-        if (this.kv.InTransaction() || this.docCacheCapacity <= 0 || !this.docCache.TryGetValue(id, out cached)) {
-            JsonValue miss = null;
-            return miss;
+        JsonValue cached;
+        if (this.kv!.InTransaction() || this.docCacheCapacity <= 0 || !this.docCache.TryGetValue(id, out cached)) {
+            JsonValue? miss = null;
+            return miss!;
         }
         this.TouchCacheOrder(id);
         return cached;
@@ -384,10 +384,10 @@ public partial class Collection {
     }
 
     // 将文档放入 LRU 缓存池；超过容量时淘汰最久未访问的条目。
-    public void CachePut(int id, JsonValue doc) {
+    public void CachePut(int id, JsonValue? doc) {
         Mutex.Lock(this.cacheMtx);
         try {
-        if (this.kv.InTransaction() || this.docCacheCapacity <= 0 || doc == null) { return; }
+        if (this.kv!.InTransaction() || this.docCacheCapacity <= 0 || doc == null) { return; }
         if (this.docCache.ContainsKey(id)) {
             this.docCache[id] = doc.Clone();
             this.TouchCacheOrder(id);
@@ -408,7 +408,7 @@ public partial class Collection {
         Mutex.Lock(this.cacheMtx);
         try {
         if (this.docCacheCapacity <= 0) { return; }
-        LinkedListNode<int> node = null;
+        LinkedListNode<int> node;
         if (this.docCacheNodes.TryGetValue(id, out node)) {
             this.docCacheNodes.Remove(id);
             this.docCache.Remove(id);

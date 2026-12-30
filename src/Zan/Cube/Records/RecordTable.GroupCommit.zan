@@ -114,7 +114,7 @@ public partial class RecordTable {
         // 领导者循环排空队列，直到本批次及并发到达的后续批次全部落盘。
         try {
             while (true) {
-                List<GroupWriteTicket> batchTickets = null;
+                List<GroupWriteTicket>? batchTickets = null;
                 lock (this.groupLock) {
                     if (this.groupQueue.Count == 0) {
                         this.groupLeaderActive = false;

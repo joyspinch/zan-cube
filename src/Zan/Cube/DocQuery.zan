@@ -4,7 +4,7 @@ using Zan.Json;
 namespace Zan.Cube;
 
 public class DocQuery {
-    public Collection col;
+    public Collection? col;
     public List<DocPredicate> preds;
     public List<EqFilter> eqFilters;
     public List<RangeFilter> rangeFilters;
@@ -15,8 +15,8 @@ public class DocQuery {
     public bool sortInt;
     public bool sortStr;
     public bool sortDesc;
-    public DocIntKey intKey;
-    public DocStrKey strKey;
+    public DocIntKey? intKey;
+    public DocStrKey? strKey;
     public int skipN;
     public int takeN;
 
@@ -55,7 +55,7 @@ public class DocQuery {
     // 二级索引时，候选集来自索引而非
     // 全表扫描；若有多个索引字段则自动执行双指针多索引求交。
     public DocQuery WhereEq(string field, string val) {
-        if (!this.hasIdxEq && this.col.HasIndex(field)) {
+        if (!this.hasIdxEq && this.col!.HasIndex(field)) {
             this.hasIdxEq = true;
             this.idxField = field;
             this.idxValue = val;
@@ -211,7 +211,7 @@ public class DocQuery {
     public List<int> FindIdsByInValues(string field, List<string> vals) {
         List<int> unionIds = new List<int>();
         for (int i = 0; i < vals.Count; i = i + 1) {
-            List<int> ids = this.col.FindIdsByField(field, vals[i]);
+            List<int> ids = this.col!.FindIdsByField(field, vals[i]);
             if (ids != null && ids.Count > 0) {
                 unionIds = DocQuery.UnionSortedIds(unionIds, ids);
             }
@@ -226,19 +226,19 @@ public class DocQuery {
         // 统计所有已就绪的二级索引条件
         List<int> readyEq = new List<int>();
         for (int i = 0; i < this.eqFilters.Count; i = i + 1) {
-            if (this.col.IndexReady(this.eqFilters[i].field)) {
+            if (this.col!.IndexReady(this.eqFilters[i].field)) {
                 readyEq.Add(i);
             }
         }
         List<int> readyRange = new List<int>();
         for (int i = 0; i < this.rangeFilters.Count; i = i + 1) {
-            if (this.col.IndexReady(this.rangeFilters[i].field)) {
+            if (this.col!.IndexReady(this.rangeFilters[i].field)) {
                 readyRange.Add(i);
             }
         }
         List<int> readyIn = new List<int>();
         for (int i = 0; i < this.inFilters.Count; i = i + 1) {
-            if (this.col.IndexReady(this.inFilters[i].field)) {
+            if (this.col!.IndexReady(this.inFilters[i].field)) {
                 readyIn.Add(i);
             }
         }
@@ -249,11 +249,11 @@ public class DocQuery {
         if (totalReady == 1) {
             if (readyEq.Count == 1) {
                 EqFilter f = this.eqFilters[readyEq[0]];
-                return this.col.FindByIndex(f.field, f.val);
+                return this.col!.FindByIndex(f.field, f.val);
             }
             if (readyRange.Count == 1) {
                 RangeFilter rf = this.rangeFilters[readyRange[0]];
-                return this.LoadDocsByIds(this.col.FindIdsByFieldRange(rf.field, rf.lo, rf.hi));
+                return this.LoadDocsByIds(this.col!.FindIdsByFieldRange(rf.field, rf.lo, rf.hi));
             }
             InFilter inf = this.inFilters[readyIn[0]];
             return this.LoadDocsByIds(FindIdsByInValues(inf.field, inf.values));
@@ -261,19 +261,19 @@ public class DocQuery {
 
         // 多索引求交路径：拉取各索引匹配 ID 并归并求交
         if (totalReady > 1) {
-            List<int> curIds = null;
+            List<int>? curIds = null;
             for (int i = 0; i < readyEq.Count; i = i + 1) {
                 EqFilter f = this.eqFilters[readyEq[i]];
-                List<int> ids = this.col.FindIdsByField(f.field, f.val);
+                List<int> ids = this.col!.FindIdsByField(f.field, f.val);
                 curIds = curIds == null ? ids : DocQuery.IntersectSortedIds(curIds, ids);
-                if (curIds.Count == 0) { break; }
+                if (curIds!.Count == 0) { break; }
             }
             if (curIds == null || curIds.Count > 0) {
                 for (int i = 0; i < readyRange.Count; i = i + 1) {
                     RangeFilter rf = this.rangeFilters[readyRange[i]];
-                    List<int> ids = this.col.FindIdsByFieldRange(rf.field, rf.lo, rf.hi);
+                    List<int> ids = this.col!.FindIdsByFieldRange(rf.field, rf.lo, rf.hi);
                     curIds = curIds == null ? ids : DocQuery.IntersectSortedIds(curIds, ids);
-                    if (curIds.Count == 0) { break; }
+                    if (curIds!.Count == 0) { break; }
                 }
             }
             if (curIds == null || curIds.Count > 0) {
@@ -281,7 +281,7 @@ public class DocQuery {
                     InFilter inf = this.inFilters[readyIn[i]];
                     List<int> ids = FindIdsByInValues(inf.field, inf.values);
                     curIds = curIds == null ? ids : DocQuery.IntersectSortedIds(curIds, ids);
-                    if (curIds.Count == 0) { break; }
+                    if (curIds!.Count == 0) { break; }
                 }
             }
             return this.LoadDocsByIds(curIds);
@@ -290,20 +290,20 @@ public class DocQuery {
         // 无就绪索引回退：首选等值字段流式快筛
         if (this.eqFilters.Count > 0) {
             EqFilter f = this.eqFilters[0];
-            return this.col.FindByFieldScan(f.field, f.val);
+            return this.col!.FindByFieldScan(f.field, f.val);
         }
         if (this.rangeFilters.Count > 0) {
             RangeFilter rf = this.rangeFilters[0];
-            return this.LoadDocsByIds(this.col.FindIdsByFieldRange(rf.field, rf.lo, rf.hi));
+            return this.LoadDocsByIds(this.col!.FindIdsByFieldRange(rf.field, rf.lo, rf.hi));
         }
-        return this.col.FindAll();
+        return this.col!.FindAll();
     }
 
-    private List<JsonValue> LoadDocsByIds(List<int> ids) {
+    private List<JsonValue> LoadDocsByIds(List<int>? ids) {
         List<JsonValue> docs = new List<JsonValue>();
         if (ids == null) { return docs; }
         for (int i = 0; i < ids.Count; i = i + 1) {
-            JsonValue d = this.col.FindById(ids[i]);
+            JsonValue d = this.col!.FindById(ids[i]);
             if (d != null) { docs.Add(d); }
         }
         return docs;
@@ -318,16 +318,16 @@ public class DocQuery {
     public bool EqAppliedByScan() {
         bool hasReady = false;
         for (int i = 0; i < this.eqFilters.Count; i = i + 1) {
-            if (this.col.IndexReady(this.eqFilters[i].field)) { hasReady = true; break; }
+            if (this.col!.IndexReady(this.eqFilters[i].field)) { hasReady = true; break; }
         }
         if (!hasReady) {
             for (int i = 0; i < this.rangeFilters.Count; i = i + 1) {
-                if (this.col.IndexReady(this.rangeFilters[i].field)) { hasReady = true; break; }
+                if (this.col!.IndexReady(this.rangeFilters[i].field)) { hasReady = true; break; }
             }
         }
         if (!hasReady) {
             for (int i = 0; i < this.inFilters.Count; i = i + 1) {
-                if (this.col.IndexReady(this.inFilters[i].field)) { hasReady = true; break; }
+                if (this.col!.IndexReady(this.inFilters[i].field)) { hasReady = true; break; }
             }
         }
         return !hasReady && this.eqFilters.Count > 0;
@@ -371,8 +371,8 @@ public class DocQuery {
         List<string> sk = new List<string>();
         int i = 0;
         for (; i < n; i = i + 1) {
-            if (this.sortInt) { ik.Add(this.intKey(docs[i])); sk.Add(""); }
-            else { sk.Add(this.strKey(docs[i])); ik.Add(0); }
+            if (this.sortInt) { ik.Add(this.intKey!(docs[i])); sk.Add(""); }
+            else { sk.Add(this.strKey!(docs[i])); ik.Add(0); }
         }
         List<JsonValue> tmpD = new List<JsonValue>();
         List<int> tmpI = new List<int>();
@@ -433,7 +433,7 @@ public class DocQuery {
 
         for (int i = 0; i < docs.Count; i = i + 1) {
             JsonValue d = docs[i];
-            int key = this.intKey(d);
+            int key = this.intKey!(d);
 
             if (hDoc.Count < k) {
                 hDoc.Add(d);
@@ -524,7 +524,7 @@ public class DocQuery {
 
         for (int i = 0; i < docs.Count; i = i + 1) {
             JsonValue d = docs[i];
-            string key = this.strKey(d);
+            string key = this.strKey!(d);
 
             if (hDoc.Count < k) {
                 hDoc.Add(d);
@@ -668,7 +668,7 @@ public class DocQuery {
 
     // 返回第一个匹配项，没有则返回 null。
     // 借助无排序提前终止特性，找到第 1 项立即返回，避免无效扫描。
-    public JsonValue First() {
+    public JsonValue? First() {
         List<JsonValue> r = Take(1).ToList();
         if (r.Count > 0) { return r[0]; }
         return null;
@@ -678,7 +678,7 @@ public class DocQuery {
     public int Count() {
         if (this.preds.Count == 0 && this.rangeFilters.Count == 0 && this.inFilters.Count == 0 && this.eqFilters.Count == 1) {
             EqFilter only = this.eqFilters[0];
-            return this.col.CountByField(only.field, only.val);
+            return this.col!.CountByField(only.field, only.val);
         }
         List<JsonValue> cand = Candidates();
         bool scanned = EqAppliedByScan();

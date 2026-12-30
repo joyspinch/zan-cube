@@ -17,7 +17,7 @@ public class ZanDbClient : IDisposable {
     private long readId;
     private int pending;
     private bool closed;
-    private List<Gate> closeWaiters;
+    private List<Gate>? closeWaiters;
 
     public ZanDbClient(string host, int port, string token, string clientId) {
         this.host = host;
@@ -81,7 +81,7 @@ public class ZanDbClient : IDisposable {
         }
     }
 
-    private void Finish(TcpClient client) {
+    private void Finish(TcpClient? client) {
         lock (this.sync) {
             if (client != null) {
                 for (int i = 0; i < this.active.Count; i = i + 1) {
@@ -91,14 +91,14 @@ public class ZanDbClient : IDisposable {
             }
             this.pending = this.pending - 1;
             if (this.pending <= 0 && this.closeWaiters != null) {
-                for (int i = 0; i < this.closeWaiters.Count; i = i + 1) {
+                for (int i = 0; i < this.closeWaiters!.Count; i = i + 1) {
                     this.closeWaiters[i].Signal();
                 }
             }
         }
     }
 
-    private static int Remaining(long deadline, CancellationToken cancellation) {
+    private static int Remaining(long deadline, CancellationToken? cancellation) {
         if (cancellation != null) { cancellation.ThrowIfCancellationRequested(); }
         long left = deadline - Stopwatch.GetMilliseconds();
         if (left <= 0) { throw new TimeoutException("ZanDB request deadline exceeded; write outcome may be unknown."); }
@@ -110,18 +110,18 @@ public class ZanDbClient : IDisposable {
         return await this.SendAsync(request, null);
     }
 
-    public async JsonValue SendAsync(JsonValue request, CancellationToken cancellation) {
+    public async JsonValue SendAsync(JsonValue request, CancellationToken? cancellation) {
         JsonValue wire = this.Prepare(request);
-        TcpClient client = null;
+        TcpClient? client = null;
         long deadline = Stopwatch.GetMilliseconds() + this.Timeout();
         try {
             int remaining = ZanDbClient.Remaining(deadline, cancellation);
             client = await TcpClient.ConnectAsync(this.host, this.port, remaining);
             if (client == null) { throw new IOException("Cannot connect to ZanDB owner."); }
             this.Track(client);
-            remaining = ZanDbClient.Remaining(deadline, cancellation);
+            remaining = ZanDbClient.Remaining(deadline, cancellation!);
             await ZanDbProtocol.WriteAsync(client, wire, remaining, cancellation);
-            remaining = ZanDbClient.Remaining(deadline, cancellation);
+            remaining = ZanDbClient.Remaining(deadline, cancellation!);
             JsonValue response = await ZanDbProtocol.ReadAsync(client, remaining, cancellation);
             if (response == null) { throw new IOException("ZanDB owner closed before replying; write outcome may be unknown."); }
             response = ZanDbProtocol.Canonical(response, 0);
@@ -141,7 +141,7 @@ public class ZanDbClient : IDisposable {
         return await this.RetryWriteAsync(request, requestId, 1, null);
     }
 
-    public async JsonValue RetryWriteAsync(JsonValue request, string requestId, int attempts, CancellationToken cancellation) {
+    public async JsonValue RetryWriteAsync(JsonValue request, string requestId, int attempts, CancellationToken? cancellation) {
         if (request == null || !request.IsObject()) { throw new ArgumentException("Request must be a JSON object."); }
         if (!ZanDbProtocol.SafeId(requestId, ZanDbProtocol.MAX_ID)) { throw new ArgumentException("Invalid write request id."); }
         if (attempts < 1 || attempts > 5) { throw new ArgumentException("attempts must be in 1..5."); }
@@ -271,7 +271,7 @@ public class ZanDbClient : IDisposable {
         return await this.SearchTextAsync(collection, field, query, k, null);
     }
 
-    public async JsonValue SearchTextAsync(string collection, string field, string query, int k, JsonValue filter) {
+    public async JsonValue SearchTextAsync(string collection, string field, string query, int k, JsonValue? filter) {
         JsonValue request = ZanDbClient.Operation("search_text", collection);
         request.PutStr("field", field);
         request.PutStr("query", query);
@@ -293,7 +293,7 @@ public class ZanDbClient : IDisposable {
         return await this.SearchVectorAsync(collection, field, vector, k, ef, null);
     }
 
-    public async JsonValue SearchVectorAsync(string collection, string field, float[] vector, int k, int ef, JsonValue filter) {
+    public async JsonValue SearchVectorAsync(string collection, string field, float[] vector, int k, int ef, JsonValue? filter) {
         JsonValue request = ZanDbClient.VectorOperation("search_vector", collection, field, vector, k, ef);
         if (filter != null) { request.Put("filter", filter); }
         return await this.SendAsync(request);
@@ -303,7 +303,7 @@ public class ZanDbClient : IDisposable {
         return await this.SearchVectorExactAsync(collection, field, vector, k, null);
     }
 
-    public async JsonValue SearchVectorExactAsync(string collection, string field, float[] vector, int k, JsonValue filter) {
+    public async JsonValue SearchVectorExactAsync(string collection, string field, float[] vector, int k, JsonValue? filter) {
         JsonValue request = ZanDbClient.VectorOperation("search_vector_exact", collection, field, vector, k, 64);
         if (filter != null) { request.Put("filter", filter); }
         return await this.SendAsync(request);
@@ -313,7 +313,7 @@ public class ZanDbClient : IDisposable {
         return await this.SearchHybridAsync(collection, textField, query, vectorField, vector, k, ef, null);
     }
 
-    public async JsonValue SearchHybridAsync(string collection, string textField, string query, string vectorField, float[] vector, int k, int ef, JsonValue filter) {
+    public async JsonValue SearchHybridAsync(string collection, string textField, string query, string vectorField, float[] vector, int k, int ef, JsonValue? filter) {
         JsonValue request = ZanDbClient.Operation("search_hybrid", collection);
         request.PutStr("text_field", textField);
         request.PutStr("vector_field", vectorField);
@@ -421,7 +421,7 @@ public class ZanDbClient : IDisposable {
         return await this.VectorSearchFilteredAsync(table, vector, k, ef, null);
     }
 
-    public async JsonValue VectorSearchFilteredAsync(string table, float[] vector, int k, int ef, List<int> allowedIds) {
+    public async JsonValue VectorSearchFilteredAsync(string table, float[] vector, int k, int ef, List<int>? allowedIds) {
         JsonValue request = ZanDbClient.TableOperation("vector_search", table);
         request.Put("vector", ZanDbClient.VectorJson(vector));
         request.PutInt("k", k);
@@ -450,20 +450,20 @@ public class ZanDbClient : IDisposable {
     public async void CloseAsync() {
         this.Close();
         while (true) {
-            Gate wait = null;
+            Gate? wait = null;
             lock (this.sync) {
                 if (this.pending <= 0) { return; }
                 wait = new Gate();
                 if (this.closeWaiters == null) { this.closeWaiters = new List<Gate>(); }
-                this.closeWaiters.Add(wait);
+                this.closeWaiters!.Add(wait);
             }
             try {
                 await wait.Wait(5000);
             } finally {
                 lock (this.sync) {
                     if (this.closeWaiters != null) {
-                        for (int i = this.closeWaiters.Count - 1; i >= 0; i = i - 1) {
-                            if (this.closeWaiters[i] == wait) { this.closeWaiters.RemoveAt(i); break; }
+                        for (int i = this.closeWaiters!.Count - 1; i >= 0; i = i - 1) {
+                            if (this.closeWaiters[i] == wait) { this.closeWaiters!.RemoveAt(i); break; }
                         }
                     }
                 }

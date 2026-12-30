@@ -34,8 +34,8 @@ public class SortedKeyTree {
         }
         List<SortedKeyNode> level = new List<SortedKeyNode>();
         List<string> levelMin = new List<string>();
-        SortedKeyNode curLeaf = null;
-        string prev = null;
+        SortedKeyNode? curLeaf = null;
+        string? prev = null;
         int total = 0;
         for (int i = 0; i < sortedKeys.Count; i = i + 1) {
             string k = sortedKeys[i];
@@ -96,8 +96,8 @@ public class SortedKeyTree {
 
     public bool Insert(string key) {
         if (key == null) { return false; }
-        string splitKey = null;
-        SortedKeyNode splitRight = null;
+        string splitKey;
+        SortedKeyNode splitRight;
         if (!this.InsertNode(this.root, key, out splitKey, out splitRight)) {
             return false;
         }
@@ -191,8 +191,8 @@ public class SortedKeyTree {
         }
 
         int ci = SortedKeyTree.UpperBound(node.keys, key);
-        string childSplitKey = null;
-        SortedKeyNode childSplitRight = null;
+        string childSplitKey;
+        SortedKeyNode childSplitRight;
         if (!this.InsertNode(node.children[ci], key, out childSplitKey, out childSplitRight)) {
             return false;
         }
