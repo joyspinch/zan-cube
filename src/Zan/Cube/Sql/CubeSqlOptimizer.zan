@@ -67,7 +67,7 @@ public class CubeSqlOptimizer {
     }
 
     // 为单表 SELECT / UPDATE / DELETE 生成最优物理执行计划
-    public static CubeExecPlan Optimize(CubeSqlPlan sql, RecordTable rt, DbParams prms, bool hasActiveTx, bool denseIdPk = false) {
+    public static CubeExecPlan Optimize(CubeSqlPlan sql, RecordTable rt, DbParams prms, bool hasActiveTx, bool denseIdPk = false, bool hasNulls = false) {
         CubeExecPlan ep = new CubeExecPlan(sql.tableName);
         RecordSchema schema = rt.Schema();
 
@@ -80,7 +80,7 @@ public class CubeSqlOptimizer {
 
         // 活跃事务内写集未刷盘，除主键等值外保守走全表扫描以保障读己之写一致性
         if (!hasActiveTx && conjuncts.Count > 0) {
-            CubeSqlOptimizer.ChooseBestAccessPath(ep, conjuncts, rt, schema, prms, denseIdPk);
+            CubeSqlOptimizer.ChooseBestAccessPath(ep, conjuncts, rt, schema, prms, denseIdPk, hasNulls);
         } else {
             // 活跃事务内仍允许主键等值点查（tx.Get 读己之写）
             bool pickedTxPk = false;
@@ -100,7 +100,7 @@ public class CubeSqlOptimizer {
 
         // SELECT 专属优化：覆盖索引检测、ORDER BY 序消除、Top-K 有界堆
         if (sql.stmtKind == CubeSqlPlan.STMT_SELECT && sql.joinType == CubeSqlPlan.JOIN_NONE) {
-            CubeSqlOptimizer.AnalyzeSelectOptimizations(ep, sql, rt, schema, hasActiveTx, denseIdPk);
+            CubeSqlOptimizer.AnalyzeSelectOptimizations(ep, sql, rt, schema, hasActiveTx, denseIdPk, hasNulls);
         }
 
         if (sql.isExplain) {
@@ -154,7 +154,7 @@ public class CubeSqlOptimizer {
         return false;
     }
 
-    private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms, bool denseIdPk) {
+    private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms, bool denseIdPk, bool hasNulls) {
         int bestScore = 0;
         int bestKind = CubeExecPlan.ACCESS_SCAN;
         string bestCol = "";
@@ -407,12 +407,14 @@ public class CubeSqlOptimizer {
             ep.secondInStrs = secInStrs;
         }
 
-        // 谓词裁剪：剔除已被主索引或第二交集索引完全满足的合取子句
+        // 谓词裁剪：剔除已被主索引或第二交集索引完全满足的合取子句；表含 NULL 时二级索引不吸收谓词，必须回表校验 IsNullCol
+        bool bestIsPk = bestKind == CubeExecPlan.ACCESS_PK_EQ || bestKind == CubeExecPlan.ACCESS_PK_RANGE || bestPkIn;
+        bool secIsPk = ep.secondAccessKind == CubeExecPlan.ACCESS_PK_EQ || ep.secondAccessKind == CubeExecPlan.ACCESS_PK_RANGE || ep.secondIsPkIn;
         for (int i = 0; i < conjuncts.Count; i = i + 1) {
             CubeSqlPred p = conjuncts[i];
-            bool absorbed = CubeSqlOptimizer.IsPredAbsorbed(p, bestKind, bestCol, bestInt);
+            bool absorbed = (!hasNulls || bestIsPk) && CubeSqlOptimizer.IsPredAbsorbed(p, bestKind, bestCol, bestInt);
             if (!absorbed && ep.hasSecondIndex) {
-                absorbed = CubeSqlOptimizer.IsPredAbsorbed(p, ep.secondAccessKind, ep.secondIndexCol, ep.secondIsIntIndex);
+                absorbed = (!hasNulls || secIsPk) && CubeSqlOptimizer.IsPredAbsorbed(p, ep.secondAccessKind, ep.secondIndexCol, ep.secondIsIntIndex);
             }
             if (!absorbed) {
                 ep.residualPreds.Add(p);
@@ -420,12 +422,13 @@ public class CubeSqlOptimizer {
         }
     }
 
-    private static void AnalyzeSelectOptimizations(CubeExecPlan ep, CubeSqlPlan sql, RecordTable rt, RecordSchema schema, bool hasActiveTx, bool denseIdPk) {
+    private static void AnalyzeSelectOptimizations(CubeExecPlan ep, CubeSqlPlan sql, RecordTable rt, RecordSchema schema, bool hasActiveTx, bool denseIdPk, bool hasNulls) {
         List<CubeSqlSelectItem>? sel = sql.selectItems;
         if (sel == null || sel.Count == 0) { return; }
 
-        // 1. 覆盖索引零回表检测（无残余谓词、非事务写集、走索引路径）
-        if (!hasActiveTx && ep.residualPreds.Count == 0 && ep.accessKind != CubeExecPlan.ACCESS_SCAN && sql.groupByCol.Length == 0) {
+        bool accessIsPk = ep.accessKind == CubeExecPlan.ACCESS_PK_EQ || ep.accessKind == CubeExecPlan.ACCESS_PK_RANGE || ep.isPkIn;
+        // 1. 覆盖索引零回表检测（无残余谓词、非事务写集、走索引路径；含 NULL 表的二级索引禁止零回表）
+        if (!hasActiveTx && ep.residualPreds.Count == 0 && ep.accessKind != CubeExecPlan.ACCESS_SCAN && sql.groupByCol.Length == 0 && (!hasNulls || accessIsPk)) {
             // 1a. 单项 COUNT(*) 直接对索引返回 IDs 计数（零 rt.Get()）
             if (sel.Count == 1 && sel[0].kind == CubeSqlSelectItem.SEL_COUNT_STAR) {
                 ep.coveringCount = true;
@@ -459,13 +462,13 @@ public class CubeSqlOptimizer {
                     ep.orderEliminated = true;
                     ep.orderDesc = ord.desc;
                 }
-                // 2b. ORDER BY pagedIdxCol [ASC|DESC]：PagedBTree 叶节点天然按 key 升序排列
-                else if (!hasActiveTx && ep.isPagedIndex && CubeSqlOptimizer.SameCol(ord.colName, ep.indexCol) && (ep.accessKind == CubeExecPlan.ACCESS_IDX_RANGE || ep.accessKind == CubeExecPlan.ACCESS_IDX_EQ)) {
+                // 2b. ORDER BY pagedIdxCol [ASC|DESC]：PagedBTree 叶节点天然按 key 升序排列（表含 NULL 时禁用，保障 NULL 排最前/最后）
+                else if (!hasActiveTx && !hasNulls && ep.isPagedIndex && CubeSqlOptimizer.SameCol(ord.colName, ep.indexCol) && (ep.accessKind == CubeExecPlan.ACCESS_IDX_RANGE || ep.accessKind == CubeExecPlan.ACCESS_IDX_EQ)) {
                     ep.orderEliminated = true;
                     ep.orderDesc = ord.desc;
                 }
-                // 2c. 无 WHERE 且 ORDER BY pagedIdxCol [ASC|DESC]：直接按 PagedBTree 全范围有序扫描
-                else if (!hasActiveTx && ep.accessKind == CubeExecPlan.ACCESS_SCAN && ep.residualPreds.Count == 0 && ep.limit >= 0) {
+                // 2c. 无 WHERE 且 ORDER BY pagedIdxCol [ASC|DESC]：直接按 PagedBTree 全范围有序扫描（表含 NULL 时禁用）
+                else if (!hasActiveTx && !hasNulls && ep.accessKind == CubeExecPlan.ACCESS_SCAN && ep.residualPreds.Count == 0 && ep.limit >= 0) {
                     RecordColumn? oc = schema.FindColumn(ord.colName);
                     if (oc != null && rt.GetPagedIndex(oc.name) != null) {
                         ep.accessKind = CubeExecPlan.ACCESS_IDX_RANGE;

@@ -1194,6 +1194,219 @@ public class Program {
         Console.WriteLine("PASS_R4_4_JOIN_ORDER_BY_LIMIT");
     }
 
+    private static void TestR5_1_SecondaryIndexNullAndUpdateSetNull() {
+        string dir = "/tmp/cube_r5_1_secidx_null";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT, v INTEGER)");
+        conn.Execute("CREATE INDEX idx_k ON t (k)");
+        conn.Execute("CREATE INDEX idx_tag ON t (tag)");
+
+        // 1. 插入非 NULL 行后通过 UPDATE SET k = NULL / tag = NULL 制造 NULL（测试 MarkTableHasNullsLocked 传播）
+        conn.Execute("INSERT INTO t (id, k, tag, v) VALUES (1, 0, '', 10), (2, 1, 'a', 20), (3, 2, 'b', 30), (4, -1, 'c', 40)");
+        conn.Execute("UPDATE t SET k = NULL, tag = NULL WHERE id = 2");
+        conn.Execute("INSERT INTO t (id, k, tag, v) VALUES (5, NULL, NULL, 50)");
+
+        // 二级索引等值/范围/覆盖 COUNT 查询绝不能把 NULL 误当作 0 或 ''
+        Assert(conn.Query("SELECT COUNT(*) FROM t WHERE k = 0").GetInt(0, 0) == 1, "R5-1 COUNT(*) WHERE k = 0 must be 1");
+        DbResult rk0 = conn.Query("SELECT id, k FROM t WHERE k = 0");
+        Assert(rk0.RowCount() == 1 && rk0.GetInt(0, 0) == 1 && !rk0.IsNull(0, 1) && rk0.GetInt(0, 1) == 0, "R5-1 SELECT WHERE k = 0");
+
+        DbResult rRng = conn.Query("SELECT id, k FROM t WHERE k BETWEEN -1 AND 1 ORDER BY id ASC");
+        Assert(rRng.RowCount() == 2 && rRng.GetInt(0, 0) == 1 && rRng.GetInt(1, 0) == 4, "R5-1 BETWEEN -1 AND 1 must exclude NULLs");
+
+        Assert(conn.Query("SELECT COUNT(*) FROM t WHERE tag = ''").GetInt(0, 0) == 1, "R5-1 COUNT(*) WHERE tag = '' must be 1");
+        DbResult rTag = conn.Query("SELECT id, tag FROM t WHERE tag = ''");
+        Assert(rTag.RowCount() == 1 && rTag.GetInt(0, 0) == 1 && !rTag.IsNull(0, 1), "R5-1 SELECT WHERE tag = ''");
+
+        // 二级索引 ORDER BY 序消除在含 NULL 表上必须遵循 NULL-first ASC / NULL-last DESC
+        DbResult rOrdAsc = conn.Query("SELECT id, k FROM t ORDER BY k ASC LIMIT 3");
+        Assert(rOrdAsc.RowCount() == 3 && rOrdAsc.IsNull(0, 1) && rOrdAsc.IsNull(1, 1) && rOrdAsc.GetInt(2, 1) == -1,
+            "R5-1 indexed ORDER BY k ASC must put NULLs first before -1");
+        DbResult rOrdDesc = conn.Query("SELECT id, k FROM t ORDER BY k DESC LIMIT 3");
+        Assert(rOrdDesc.RowCount() == 3 && rOrdDesc.GetInt(0, 1) == 2 && rOrdDesc.GetInt(1, 1) == 0 && rOrdDesc.GetInt(2, 1) == -1,
+            "R5-1 indexed ORDER BY k DESC must put NULLs last");
+
+        // 二级索引驱动的 UPDATE / DELETE WHERE k = 0 不能误伤 NULL 行
+        int updCnt = conn.Execute("UPDATE t SET v = 999 WHERE k = 0");
+        Assert(updCnt == 1, "R5-1 UPDATE WHERE k = 0 must affect only 1 row, got " + Convert.ToString(updCnt));
+        Assert(conn.Query("SELECT v FROM t WHERE id = 2").GetInt(0, 0) == 20, "R5-1 UPDATE WHERE k = 0 must not touch NULL id=2");
+        Assert(conn.Query("SELECT v FROM t WHERE id = 5").GetInt(0, 0) == 50, "R5-1 UPDATE WHERE k = 0 must not touch NULL id=5");
+
+        int delCnt = conn.Execute("DELETE FROM t WHERE k = 0");
+        Assert(delCnt == 1, "R5-1 DELETE WHERE k = 0 must affect only 1 row");
+        Assert(conn.Query("SELECT COUNT(*) FROM t").GetInt(0, 0) == 4, "R5-1 4 rows remain after DELETE WHERE k = 0");
+
+        // UPDATE SET v = NULL 后点查和聚合仍识别 NULL
+        conn.Execute("UPDATE t SET v = NULL WHERE id = 3");
+        DbResult rv3 = conn.Query("SELECT v FROM t WHERE id = 3");
+        Assert(rv3.RowCount() == 1 && rv3.IsNull(0, 0), "R5-1 point lookup sees UPDATE SET v = NULL");
+        Assert(conn.Query("SELECT COUNT(v) FROM t").GetInt(0, 0) == 3, "R5-1 COUNT(v) excludes updated NULL");
+        Assert(conn.Query("SELECT SUM(v) FROM t").GetInt(0, 0) == 110, "R5-1 SUM(v) == 20+40+50 == 110");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R5_1_SECONDARY_INDEX_NULL_AND_UPDATE");
+    }
+
+    private static void TestR5_2_GroupByNullKeyAndAggregates() {
+        string dir = "/tmp/cube_r5_2_groupby_null";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE g (id INTEGER PRIMARY KEY, gk INTEGER, gt TEXT, v INTEGER)");
+        conn.Execute("INSERT INTO g (id, gk, gt, v) VALUES (1, NULL, NULL, 10), (2, NULL, NULL, NULL), (3, 0, '', 20), (4, 0, '', 30), (5, 1, 'x', NULL)");
+
+        // 1. 整型 GROUP BY：NULL 组与 0 组必须隔离，ASC NULL 在前；COUNT(v) / SUM(v) / AVG(v) / MIN(v) / MAX(v) 正确忽略 NULL
+        DbResult rIntAsc = conn.Query("SELECT gk, COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) FROM g GROUP BY gk ORDER BY gk ASC");
+        Assert(rIntAsc.RowCount() == 3, "R5-2 int GROUP BY must have 3 groups, got " + Convert.ToString(rIntAsc.RowCount()));
+        // Group 0: gk IS NULL -> COUNT(*)=2, COUNT(v)=1, SUM=10, AVG=10, MIN=10, MAX=10
+        Assert(rIntAsc.IsNull(0, 0), "R5-2 ASC row 0 key must be NULL");
+        Assert(rIntAsc.GetInt(0, 1) == 2 && rIntAsc.GetInt(0, 2) == 1 && rIntAsc.GetInt(0, 3) == 10
+            && rIntAsc.GetInt(0, 5) == 10 && rIntAsc.GetInt(0, 6) == 10, "R5-2 NULL group aggregates");
+        // Group 1: gk = 0 -> COUNT(*)=2, COUNT(v)=2, SUM=50, AVG=25, MIN=20, MAX=30
+        Assert(!rIntAsc.IsNull(1, 0) && rIntAsc.GetInt(1, 0) == 0, "R5-2 ASC row 1 key must be 0");
+        Assert(rIntAsc.GetInt(1, 1) == 2 && rIntAsc.GetInt(1, 2) == 2 && rIntAsc.GetInt(1, 3) == 50
+            && rIntAsc.GetInt(1, 5) == 20 && rIntAsc.GetInt(1, 6) == 30, "R5-2 zero group aggregates");
+        // Group 2: gk = 1 -> all-NULL v: COUNT(*)=1, COUNT(v)=0, SUM/AVG/MIN/MAX all NULL
+        Assert(!rIntAsc.IsNull(2, 0) && rIntAsc.GetInt(2, 0) == 1, "R5-2 ASC row 2 key must be 1");
+        Assert(rIntAsc.GetInt(2, 1) == 1 && rIntAsc.GetInt(2, 2) == 0
+            && rIntAsc.IsNull(2, 3) && rIntAsc.IsNull(2, 4) && rIntAsc.IsNull(2, 5) && rIntAsc.IsNull(2, 6),
+            "R5-2 all-NULL group SUM/AVG/MIN/MAX must be SQL NULL");
+
+        // 2. DESC 排序：NULL 组在最后
+        DbResult rIntDesc = conn.Query("SELECT gk, COUNT(*) FROM g GROUP BY gk ORDER BY gk DESC");
+        Assert(rIntDesc.RowCount() == 3 && rIntDesc.GetInt(0, 0) == 1 && rIntDesc.GetInt(1, 0) == 0 && rIntDesc.IsNull(2, 0),
+            "R5-2 GROUP BY ORDER BY gk DESC puts NULL last");
+
+        // 3. 文本 GROUP BY：NULL 组与 '' 组必须隔离
+        DbResult rTxt = conn.Query("SELECT gt, COUNT(*), COUNT(v), SUM(v) FROM g GROUP BY gt ORDER BY gt ASC");
+        Assert(rTxt.RowCount() == 3, "R5-2 text GROUP BY must have 3 groups");
+        Assert(rTxt.IsNull(0, 0) && rTxt.GetInt(0, 1) == 2 && rTxt.GetInt(0, 2) == 1 && rTxt.GetInt(0, 3) == 10,
+            "R5-2 text NULL group");
+        Assert(!rTxt.IsNull(1, 0) && rTxt.GetString(1, 0) == "" && rTxt.GetInt(1, 1) == 2 && rTxt.GetInt(1, 3) == 50,
+            "R5-2 text empty-string group separate from NULL");
+        Assert(!rTxt.IsNull(2, 0) && rTxt.GetString(2, 0) == "x" && rTxt.GetInt(2, 2) == 0 && rTxt.IsNull(2, 3),
+            "R5-2 text 'x' all-NULL SUM is NULL");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R5_2_GROUP_BY_NULL_AND_AGG");
+    }
+
+    private static void TestR5_3_JoinNullKeyAndLeftJoinAggregates() {
+        string dir = "/tmp/cube_r5_3_join_null";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE l (id INTEGER PRIMARY KEY, k INTEGER, name TEXT)");
+        conn.Execute("CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER, val INTEGER)");
+        conn.Execute("INSERT INTO l (id, k, name) VALUES (1, NULL, 'lnull'), (2, 0, 'lzero'), (3, 1, 'lone'), (4, 99, 'lunmatched')");
+        conn.Execute("INSERT INTO r (id, k, val) VALUES (1, NULL, 100), (2, 0, 20), (3, 1, NULL)");
+
+        // 1. INNER JOIN 非 PK 键：NULL 绝不能匹配 NULL 或 0（仅 k=0 与 k=1 匹配）
+        DbResult ij = conn.Query("SELECT l.id, r.id, r.val FROM l INNER JOIN r ON l.k = r.k ORDER BY l.id ASC");
+        Assert(ij.RowCount() == 2 && ij.GetInt(0, 0) == 2 && ij.GetInt(0, 1) == 2 && ij.GetInt(0, 2) == 20
+            && ij.GetInt(1, 0) == 3 && ij.GetInt(1, 1) == 3 && ij.IsNull(1, 2),
+            "R5-3 non-PK INNER JOIN must not match NULL=NULL or NULL=0");
+
+        // 2. LEFT JOIN 非 PK 键：l.id=1(k=NULL) 与 l.id=4(k=99) 均未匹配（r.val 为 NULL）
+        DbResult lj = conn.Query("SELECT l.id, r.val FROM l LEFT JOIN r ON l.k = r.k ORDER BY l.id ASC");
+        Assert(lj.RowCount() == 4 && lj.IsNull(0, 1) && lj.GetInt(1, 1) == 20 && lj.IsNull(2, 1) && lj.IsNull(3, 1),
+            "R5-3 non-PK LEFT JOIN preserves unmatched NULL key row");
+
+        // 3. LEFT JOIN 聚合：COUNT(*)=4, COUNT(r.val)=1, SUM(r.val)=20
+        DbResult ljAgg = conn.Query("SELECT COUNT(*), COUNT(r.val), SUM(r.val) FROM l LEFT JOIN r ON l.k = r.k");
+        Assert(ljAgg.RowCount() == 1 && ljAgg.GetInt(0, 0) == 4 && ljAgg.GetInt(0, 1) == 1 && ljAgg.GetInt(0, 2) == 20,
+            "R5-3 LEFT JOIN COUNT(*)/COUNT(r.val)/SUM(r.val)");
+
+        // 4. LEFT JOIN 全部无非空右值时，SUM(r.val) 必须返回 NULL（而非 0）
+        DbResult ljAllNull = conn.Query("SELECT COUNT(*), COUNT(r.val), SUM(r.val) FROM l LEFT JOIN r ON l.k = r.k WHERE l.id = 4");
+        Assert(ljAllNull.RowCount() == 1 && ljAllNull.GetInt(0, 0) == 1 && ljAllNull.GetInt(0, 1) == 0 && ljAllNull.IsNull(0, 2),
+            "R5-3 unmatched LEFT JOIN SUM(r.val) must be NULL");
+
+        // 5. FK->PK JOIN 路径：左表外键为 NULL 时绝不匹配 PK，且 SUM(r.val) 忽略 NULL
+        conn.Execute("CREATE TABLE a (id INTEGER PRIMARY KEY, r_id INTEGER)");
+        conn.Execute("INSERT INTO a (id, r_id) VALUES (1, NULL), (2, 2), (3, 3)");
+        DbResult pkIj = conn.Query("SELECT a.id, r.val FROM a INNER JOIN r ON a.r_id = r.id ORDER BY a.id ASC");
+        Assert(pkIj.RowCount() == 2 && pkIj.GetInt(0, 0) == 2 && pkIj.GetInt(0, 1) == 20 && pkIj.GetInt(1, 0) == 3 && pkIj.IsNull(1, 1),
+            "R5-3 FK->PK INNER JOIN excludes NULL fk");
+        DbResult pkAgg = conn.Query("SELECT COUNT(*), COUNT(r.val), SUM(r.val) FROM a LEFT JOIN r ON a.r_id = r.id");
+        Assert(pkAgg.RowCount() == 1 && pkAgg.GetInt(0, 0) == 3 && pkAgg.GetInt(0, 1) == 1 && pkAgg.GetInt(0, 2) == 20,
+            "R5-3 FK->PK LEFT JOIN agg");
+
+        // 6. 事务内 MVCC JOIN 路径同样遵守 NULL 不可匹配与聚合规则
+        conn.BeginTransaction();
+        DbResult txIj = conn.Query("SELECT l.id, r.id FROM l INNER JOIN r ON l.k = r.k ORDER BY l.id ASC");
+        Assert(txIj.RowCount() == 2 && txIj.GetInt(0, 0) == 2 && txIj.GetInt(1, 0) == 3, "R5-3 in-tx INNER JOIN NULL check");
+        DbResult txAgg = conn.Query("SELECT COUNT(*), COUNT(r.val), SUM(r.val) FROM l LEFT JOIN r ON l.k = r.k");
+        Assert(txAgg.GetInt(0, 0) == 4 && txAgg.GetInt(0, 1) == 1 && txAgg.GetInt(0, 2) == 20, "R5-3 in-tx LEFT JOIN agg");
+        conn.Commit();
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R5_3_JOIN_NULL_AND_LEFT_AGG");
+    }
+
+    private static void TestR5_4_OrderByTopKDistinctNullSemantics() {
+        string dir = "/tmp/cube_r5_4_orderby_distinct_null";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, t TEXT)");
+        conn.Execute("INSERT INTO s (id, v, t) VALUES (1, 5, 'b'), (2, NULL, NULL), (3, -5, 'a'), (4, 0, ''), (5, NULL, NULL), (6, 0, '')");
+
+        // 1. 整型全排序 ASC/DESC：NULL 在 ASC 最前（排在 -5 之前），在 DESC 最后
+        DbResult rAsc = conn.Query("SELECT v FROM s ORDER BY v ASC");
+        Assert(rAsc.RowCount() == 6 && rAsc.IsNull(0, 0) && rAsc.IsNull(1, 0)
+            && rAsc.GetInt(2, 0) == -5 && rAsc.GetInt(3, 0) == 0 && rAsc.GetInt(4, 0) == 0 && rAsc.GetInt(5, 0) == 5,
+            "R5-4 full ORDER BY v ASC NULL-first");
+
+        DbResult rDesc = conn.Query("SELECT v FROM s ORDER BY v DESC");
+        Assert(rDesc.RowCount() == 6 && rDesc.GetInt(0, 0) == 5 && rDesc.GetInt(1, 0) == 0 && rDesc.GetInt(2, 0) == 0
+            && rDesc.GetInt(3, 0) == -5 && rDesc.IsNull(4, 0) && rDesc.IsNull(5, 0),
+            "R5-4 full ORDER BY v DESC NULL-last");
+
+        // 2. Top-K LIMIT：不能走把 NULL 当 0 的 int heap 快路径
+        DbResult rTopAsc = conn.Query("SELECT v FROM s ORDER BY v ASC LIMIT 3");
+        Assert(rTopAsc.RowCount() == 3 && rTopAsc.IsNull(0, 0) && rTopAsc.IsNull(1, 0) && rTopAsc.GetInt(2, 0) == -5,
+            "R5-4 TopK ORDER BY v ASC LIMIT 3");
+        DbResult rTopDesc = conn.Query("SELECT v FROM s ORDER BY v DESC LIMIT 3");
+        Assert(rTopDesc.RowCount() == 3 && rTopDesc.GetInt(0, 0) == 5 && rTopDesc.GetInt(1, 0) == 0 && rTopDesc.GetInt(2, 0) == 0,
+            "R5-4 TopK ORDER BY v DESC LIMIT 3");
+
+        // 3. 文本排序 ASC/DESC：NULL 与 '' 严格区分
+        DbResult rTxtAsc = conn.Query("SELECT t FROM s ORDER BY t ASC LIMIT 4");
+        Assert(rTxtAsc.RowCount() == 4 && rTxtAsc.IsNull(0, 0) && rTxtAsc.IsNull(1, 0)
+            && !rTxtAsc.IsNull(2, 0) && rTxtAsc.GetString(2, 0) == "" && !rTxtAsc.IsNull(3, 0) && rTxtAsc.GetString(3, 0) == "",
+            "R5-4 text ORDER BY t ASC NULL before empty string");
+
+        // 4. SELECT DISTINCT：NULL 与 0 / '' 各自去重且互不合并
+        DbResult rDistV = conn.Query("SELECT DISTINCT v FROM s ORDER BY v ASC");
+        Assert(rDistV.RowCount() == 4 && rDistV.IsNull(0, 0) && rDistV.GetInt(1, 0) == -5
+            && !rDistV.IsNull(2, 0) && rDistV.GetInt(2, 0) == 0 && rDistV.GetInt(3, 0) == 5,
+            "R5-4 SELECT DISTINCT v must keep NULL separate from 0");
+
+        DbResult rDistT = conn.Query("SELECT DISTINCT t FROM s ORDER BY t ASC");
+        Assert(rDistT.RowCount() == 4 && rDistT.IsNull(0, 0)
+            && !rDistT.IsNull(1, 0) && rDistT.GetString(1, 0) == ""
+            && rDistT.GetString(2, 0) == "a" && rDistT.GetString(3, 0) == "b",
+            "R5-4 SELECT DISTINCT t must keep NULL separate from empty string");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R5_4_ORDER_BY_TOPK_DISTINCT_NULL");
+    }
+
     public static void Main(string[] args) {
         if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
             RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
@@ -1220,6 +1433,10 @@ public class Program {
         TestR4_2_BulkInsertVsConcurrentUpdateConflict();
         TestR4_3_CrossTableAtomicSnapshotOnFreshOpen();
         TestR4_4_JoinOrderByLimitInAndOutOfTx();
+        TestR5_1_SecondaryIndexNullAndUpdateSetNull();
+        TestR5_2_GroupByNullKeyAndAggregates();
+        TestR5_3_JoinNullKeyAndLeftJoinAggregates();
+        TestR5_4_OrderByTopKDistinctNullSemantics();
         Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
     }
 }
