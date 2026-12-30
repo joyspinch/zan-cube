@@ -21,6 +21,7 @@ public class CubeSqlSelectItem {
     public string alias;
     public long constInt;
     public string constText;
+    public bool isDistinct;
 
     public CubeSqlSelectItem(int kind, string colName, string alias) {
         this.kind = kind;
@@ -29,5 +30,6 @@ public class CubeSqlSelectItem {
         this.alias = alias != null ? alias : "";
         this.constInt = 0L;
         this.constText = "";
+        this.isDistinct = false;
     }
 }

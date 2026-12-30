@@ -402,10 +402,16 @@ public class CubeSqlParser {
         }
         if (this.MatchKw("ROLLBACK")) {
             this.MatchKw("TRANSACTION");
+            if (this.MatchKw("TO")) {
+                throw new DbException("unsupported SQL statement: ROLLBACK TO SAVEPOINT", 1, DbProvider.SQLite);
+            }
             return new CubeSqlPlan(CubeSqlPlan.STMT_ROLLBACK);
         }
         if (this.MatchKw("PRAGMA")) { return this.ParsePragma(); }
-        if (this.MatchKw("SAVEPOINT") || this.MatchKw("RELEASE") || this.MatchKw("VACUUM")) {
+        if (this.MatchKw("SAVEPOINT") || this.MatchKw("RELEASE")) {
+            throw new DbException("unsupported SQL statement: SAVEPOINT / RELEASE", 1, DbProvider.SQLite);
+        }
+        if (this.MatchKw("VACUUM")) {
             return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);
         }
         this.SyntaxError("unsupported SQL statement starting with '" + this.curText + "'");
@@ -699,19 +705,20 @@ public class CubeSqlParser {
         while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsKw("WHERE") && !this.IsPunct(";")) {
             string col = this.ExpectIdent();
             this.ExpectPunct("=");
-            // 检测 col = baseCol +/-/* val 算术更新模式
+            // 检测 col = baseCol [+/-/*// val] 算术更新与列拷贝模式
             if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("NULL") && !this.IsKw("TRUE") && !this.IsKw("FALSE")) {
                 string baseCol = this.curText;
                 this.Advance();
-                int aop = CubeSqlSetItem.ARITH_NONE;
+                int aop = CubeSqlSetItem.ARITH_COPY;
                 if (this.MatchPunct("+")) { aop = CubeSqlSetItem.ARITH_ADD; }
                 else if (this.MatchPunct("-")) { aop = CubeSqlSetItem.ARITH_SUB; }
                 else if (this.MatchPunct("*")) { aop = CubeSqlSetItem.ARITH_MUL; }
-                if (aop != CubeSqlSetItem.ARITH_NONE) {
+                else if (this.MatchPunct("/")) { aop = CubeSqlSetItem.ARITH_DIV; }
+                if (aop != CubeSqlSetItem.ARITH_COPY) {
                     CubeSqlVal rhs = this.ParseVal();
                     items.Add(new CubeSqlSetItem(col, rhs, aop, baseCol));
                 } else {
-                    items.Add(new CubeSqlSetItem(col, CubeSqlVal.TextVal(baseCol), CubeSqlSetItem.ARITH_NONE, ""));
+                    items.Add(new CubeSqlSetItem(col, CubeSqlVal.NullVal(), CubeSqlSetItem.ARITH_COPY, baseCol));
                 }
             } else {
                 CubeSqlVal v = this.ParseVal();
@@ -878,10 +885,11 @@ public class CubeSqlParser {
             int aggKind = CubeSqlSelectItem.SEL_COUNT_STAR;
             string argQual = "";
             string argCol = "*";
+            bool aggDistinct = false;
             if (this.MatchPunct("*")) {
                 argCol = "*";
             } else {
-                this.MatchKw("DISTINCT");
+                aggDistinct = this.MatchKw("DISTINCT");
                 this.ExpectQualifiedIdent(out argQual, out argCol);
             }
             this.ExpectPunct(")");
@@ -898,11 +906,12 @@ public class CubeSqlParser {
             } else {
                 this.SyntaxError("unsupported aggregate function '" + name + "'");
             }
-            string alias = up + "(" + argCol + ")";
+            string alias = up + "(" + (aggDistinct ? "DISTINCT " : "") + argCol + ")";
             if (this.MatchKw("AS")) { alias = this.ExpectIdent(); }
             else if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("FROM") && !this.IsKw("WHERE")) { alias = this.ExpectIdent(); }
             CubeSqlSelectItem ag = new CubeSqlSelectItem(aggKind, argCol, alias);
             ag.tableQual = argQual;
+            ag.isDistinct = aggDistinct;
             return ag;
         }
         string colAlias = name;

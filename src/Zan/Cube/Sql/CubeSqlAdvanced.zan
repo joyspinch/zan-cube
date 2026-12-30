@@ -1714,24 +1714,45 @@ public partial class CubeSqlConnection {
         string fn = toks[0].upper;
         int cp = CubeSqlAdvanced.FindMatchingParen(toks, 1);
         string arg = cp > 1 ? CubeSqlAdvanced.TrimSql(expr.Substring(toks[1].end, toks[cp].start - toks[1].end)) : "*";
+        bool isDistinct = false;
+        if (arg != "*") {
+            List<CubeAdvToken> argToks = CubeSqlAdvanced.Tokenize(arg);
+            if (argToks.Count >= 2 && !argToks[0].isString && argToks[0].upper == "DISTINCT") {
+                isDistinct = true;
+                arg = CubeSqlAdvanced.TrimSql(arg.Substring(argToks[0].end));
+            }
+        }
 
         if (fn == "COUNT") {
             if (arg == "*") { return Convert.ToString(rowIdxs.Count); }
             int cnt = 0;
+            Dict<string, bool>? seen = isDistinct ? new Dict<string, bool>() : null;
             for (int i = 0; i < rowIdxs.Count; i = i + 1) {
                 string v = CubeSqlAdvanced.EvalExpr(arg, src, src.rows[rowIdxs[i]]);
-                if (!CubeSqlAdvanced.IsNullVal(v)) { cnt = cnt + 1; }
+                if (!CubeSqlAdvanced.IsNullVal(v)) {
+                    if (seen != null) {
+                        if (seen.ContainsKey(v)) { continue; }
+                        seen[v] = true;
+                    }
+                    cnt = cnt + 1;
+                }
             }
             return Convert.ToString(cnt);
         }
         if (fn == "SUM" || fn == "AVG") {
             double sum = 0.0;
             int cnt = 0;
+            Dict<string, bool>? seen = isDistinct ? new Dict<string, bool>() : null;
             for (int i = 0; i < rowIdxs.Count; i = i + 1) {
                 string v = CubeSqlAdvanced.EvalExpr(arg, src, src.rows[rowIdxs[i]]);
                 if (CubeSqlAdvanced.IsNullVal(v)) { continue; }
                 double dv = 0.0;
                 if (CubeSqlAdvanced.TryParseDouble(v, out dv)) {
+                    if (seen != null) {
+                        string dk = CubeSqlAdvanced.FormatNumber(dv);
+                        if (seen.ContainsKey(dk)) { continue; }
+                        seen[dk] = true;
+                    }
                     sum = sum + dv;
                     cnt = cnt + 1;
                 }

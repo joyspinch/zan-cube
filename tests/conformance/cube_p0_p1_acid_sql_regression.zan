@@ -1767,6 +1767,174 @@ public class Program {
         Console.WriteLine("PASS_R7_4_ADV_JOIN_NULL_AND_PADDING");
     }
 
+    private static void TestR8_1_SavepointExplicitUnsupportedAndOuterTxIntact() {
+        string dir = "/tmp/cube_r8_1_savepoint";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        CubeSqlConnection c = CubeSqlConnection.Open(dir + "/db");
+        c.Execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+        c.Execute("BEGIN", new DbParams());
+        c.Execute("INSERT INTO t(id, v) VALUES(1, 100)", new DbParams());
+
+        bool threwSp = false;
+        try { c.Execute("SAVEPOINT sp1", new DbParams()); } catch (Exception) { threwSp = true; }
+        Assert(threwSp, "R8-1: SAVEPOINT must throw unsupported error");
+
+        bool threwRel = false;
+        try { c.Execute("RELEASE sp1", new DbParams()); } catch (Exception) { threwRel = true; }
+        Assert(threwRel, "R8-1: RELEASE must throw unsupported error");
+
+        bool threwRelSp = false;
+        try { c.Execute("RELEASE SAVEPOINT sp1", new DbParams()); } catch (Exception) { threwRelSp = true; }
+        Assert(threwRelSp, "R8-1: RELEASE SAVEPOINT must throw unsupported error");
+
+        bool threwRbTo = false;
+        try { c.Execute("ROLLBACK TO sp1", new DbParams()); } catch (Exception) { threwRbTo = true; }
+        Assert(threwRbTo, "R8-1: ROLLBACK TO must throw unsupported error");
+
+        bool threwRbTxTo = false;
+        try { c.Execute("ROLLBACK TRANSACTION TO SAVEPOINT sp1", new DbParams()); } catch (Exception) { threwRbTxTo = true; }
+        Assert(threwRbTxTo, "R8-1: ROLLBACK TRANSACTION TO SAVEPOINT must throw unsupported error");
+
+        // 外层事务必须保持完整未回滚
+        DbResult rInTx = c.Query("SELECT v FROM t WHERE id = 1", new DbParams());
+        Assert(rInTx.RowCount() == 1 && rInTx.GetInt(0, 0) == 100L, "R8-1: outer tx row must remain intact after rejected ROLLBACK TO");
+        c.Execute("COMMIT", new DbParams());
+
+        // 事务外与正常 ROLLBACK 仍正常工作
+        c.Execute("BEGIN", new DbParams());
+        c.Execute("INSERT INTO t(id, v) VALUES(2, 200)", new DbParams());
+        c.Execute("ROLLBACK", new DbParams());
+        DbResult rAfter = c.Query("SELECT COUNT(*) FROM t", new DbParams());
+        Assert(rAfter.GetInt(0, 0) == 1L, "R8-1: normal COMMIT/ROLLBACK must still work");
+
+        c.Close();
+        CleanupDir(dir);
+        Console.WriteLine("[PASS] TestR8_1_SavepointExplicitUnsupportedAndOuterTxIntact");
+    }
+
+    private static void TestR8_2_UpdateColumnCopySwapDivAndUnknownRhs() {
+        string dir = "/tmp/cube_r8_2_update_copy_div";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        CubeSqlConnection c = CubeSqlConnection.Open(dir + "/db");
+        c.Execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, f REAL, s TEXT)", new DbParams());
+        c.Execute("INSERT INTO t(id, a, b, f, s) VALUES(1, 10, 20, 9.0, 'hi'), (2, NULL, 7, NULL, NULL)", new DbParams());
+
+        // 跨列复制 + NULL 传播 + 跨类型复制
+        c.Execute("UPDATE t SET a = b WHERE id = 1", new DbParams());
+        c.Execute("UPDATE t SET b = a WHERE id = 2", new DbParams());
+        c.Execute("UPDATE t SET s = a WHERE id = 1", new DbParams());
+        DbResult r1 = c.Query("SELECT a, b, s FROM t WHERE id = 1", new DbParams());
+        Assert(r1.GetInt(0, 0) == 20L && r1.GetInt(0, 1) == 20L && r1.GetString(0, 2) == "20", "R8-2: column copy & cross-type copy");
+        DbResult r2 = c.Query("SELECT b FROM t WHERE id = 2", new DbParams());
+        Assert(r2.IsNull(0, 0), "R8-2: column copy NULL propagation");
+
+        // 同语句原子交换 SET a = b, b = a
+        c.Execute("UPDATE t SET a = 10, b = 20 WHERE id = 1", new DbParams());
+        c.Execute("UPDATE t SET a = b, b = a WHERE id = 1", new DbParams());
+        DbResult rSwap = c.Query("SELECT a, b FROM t WHERE id = 1", new DbParams());
+        Assert(rSwap.GetInt(0, 0) == 20L && rSwap.GetInt(0, 1) == 10L, "R8-2: atomic swap SET a = b, b = a");
+
+        // 除法与除零转 NULL
+        c.Execute("UPDATE t SET a = a / 4, f = f / 2.0 WHERE id = 1", new DbParams());
+        DbResult rDiv = c.Query("SELECT a, f FROM t WHERE id = 1", new DbParams());
+        Assert(rDiv.GetInt(0, 0) == 5L && rDiv.GetDouble(0, 1) > 4.49 && rDiv.GetDouble(0, 1) < 4.51, "R8-2: integer and real division");
+        c.Execute("UPDATE t SET a = a / 0, f = f / 0.0 WHERE id = 1", new DbParams());
+        DbResult rDiv0 = c.Query("SELECT a, f FROM t WHERE id = 1", new DbParams());
+        Assert(rDiv0.IsNull(0, 0) && rDiv0.IsNull(0, 1), "R8-2: division by zero yields NULL");
+
+        // 未知 RHS 列必须报错
+        bool threwCopy = false;
+        try { c.Execute("UPDATE t SET a = no_such_rhs WHERE id = 1", new DbParams()); } catch (Exception) { threwCopy = true; }
+        Assert(threwCopy, "R8-2: unknown RHS column in copy must throw");
+        bool threwArith = false;
+        try { c.Execute("UPDATE t SET a = no_such_rhs + 1 WHERE id = 1", new DbParams()); } catch (Exception) { threwArith = true; }
+        Assert(threwArith, "R8-2: unknown RHS column in arithmetic must throw");
+
+        c.Close();
+        CleanupDir(dir);
+        Console.WriteLine("[PASS] TestR8_2_UpdateColumnCopySwapDivAndUnknownRhs");
+    }
+
+    private static void TestR8_3_DistinctAggregatesAcrossAllEngines() {
+        string dir = "/tmp/cube_r8_3_distinct_agg";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        CubeSqlConnection c = CubeSqlConnection.Open(dir + "/db");
+        c.Execute("CREATE TABLE d(id INTEGER PRIMARY KEY, g TEXT, v INTEGER, f REAL)", new DbParams());
+        c.Execute("INSERT INTO d(id, g, v, f) VALUES(1, 'x', 10, 1.5), (2, 'x', 10, 1.5), (3, 'x', 20, 2.5), (4, 'x', NULL, NULL), (5, 'y', 20, 2.5), (6, 'y', 20, 2.5)", new DbParams());
+        c.Execute("CREATE TABLE j(id INTEGER PRIMARY KEY, g TEXT)", new DbParams());
+        c.Execute("INSERT INTO j(id, g) VALUES(1, 'x'), (2, 'x'), (3, 'y')", new DbParams());
+
+        // 1. Fast aggregate（无 WHERE）
+        DbResult rFast = c.Query("SELECT COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v), COUNT(DISTINCT f), SUM(DISTINCT f) FROM d", new DbParams());
+        Assert(rFast.RowCount() == 1 && rFast.GetInt(0, 0) == 2L && rFast.GetInt(0, 1) == 30L && rFast.GetDouble(0, 2) > 14.99 && rFast.GetDouble(0, 2) < 15.01, "R8-3: fast agg DISTINCT int");
+        Assert(rFast.GetInt(0, 3) == 2L && rFast.GetDouble(0, 4) > 3.99 && rFast.GetDouble(0, 4) < 4.01, "R8-3: fast agg DISTINCT real");
+
+        // 2. General aggregate（带 WHERE）
+        DbResult rGen = c.Query("SELECT COUNT(DISTINCT v), SUM(DISTINCT v) FROM d WHERE g = 'x'", new DbParams());
+        Assert(rGen.GetInt(0, 0) == 2L && rGen.GetInt(0, 1) == 30L, "R8-3: general agg DISTINCT");
+
+        // 3. GROUP BY
+        DbResult rGrp = c.Query("SELECT g, COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) FROM d GROUP BY g ORDER BY g ASC", new DbParams());
+        Assert(rGrp.RowCount() == 2, "R8-3: GROUP BY 2 groups");
+        Assert(rGrp.GetString(0, 0) == "x" && rGrp.GetInt(0, 1) == 2L && rGrp.GetInt(0, 2) == 30L && rGrp.GetDouble(0, 3) > 14.99 && rGrp.GetDouble(0, 3) < 15.01, "R8-3: GROUP BY x DISTINCT");
+        Assert(rGrp.GetString(1, 0) == "y" && rGrp.GetInt(1, 1) == 1L && rGrp.GetInt(1, 2) == 20L && rGrp.GetDouble(1, 3) > 19.99 && rGrp.GetDouble(1, 3) < 20.01, "R8-3: GROUP BY y DISTINCT");
+
+        // 4. JOIN 聚合（防连接放大后重复计数）
+        DbResult rJoin = c.Query("SELECT COUNT(DISTINCT d.v), SUM(DISTINCT d.v) FROM d INNER JOIN j ON d.g = j.g", new DbParams());
+        Assert(rJoin.RowCount() == 1 && rJoin.GetInt(0, 0) == 2L && rJoin.GetInt(0, 1) == 30L, "R8-3: JOIN DISTINCT agg");
+
+        // 5. CTE / 高级引擎
+        DbResult rCte = c.Query("WITH c AS (SELECT g, v FROM d) SELECT COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) FROM c", new DbParams());
+        Assert(rCte.RowCount() == 1 && rCte.GetInt(0, 0) == 2L && rCte.GetInt(0, 1) == 30L && rCte.GetDouble(0, 2) > 14.99 && rCte.GetDouble(0, 2) < 15.01, "R8-3: CTE DISTINCT agg");
+
+        c.Close();
+        CleanupDir(dir);
+        Console.WriteLine("[PASS] TestR8_3_DistinctAggregatesAcrossAllEngines");
+    }
+
+    private static void TestR8_4_InsertOrReplaceMultiConflictPkAndUnique() {
+        string dir = "/tmp/cube_r8_4_replace_multi_conflict";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        CubeSqlConnection c = CubeSqlConnection.Open(dir + "/db");
+        c.Execute("CREATE TABLE r(id INTEGER PRIMARY KEY, u TEXT UNIQUE, v INTEGER)", new DbParams());
+        c.Execute("INSERT INTO r(id, u, v) VALUES(1, 'a', 10), (2, 'b', 20), (3, 'c', 30)", new DbParams());
+
+        // 1. Autocommit 同时命中 PK(id=1) 与 UNIQUE(u='b', id=2)：两行冲突行均须清理，只留替换后新行
+        c.Execute("INSERT OR REPLACE INTO r(id, u, v) VALUES(1, 'b', 99)", new DbParams());
+        DbResult r1 = c.Query("SELECT id, u, v FROM r ORDER BY id ASC", new DbParams());
+        Assert(r1.RowCount() == 2, "R8-4: autocommit multi-conflict must leave 2 rows");
+        Assert(r1.GetInt(0, 0) == 1L && r1.GetString(0, 1) == "b" && r1.GetInt(0, 2) == 99L, "R8-4: replaced row (1,'b',99)");
+        Assert(r1.GetInt(1, 0) == 3L && r1.GetString(1, 1) == "c" && r1.GetInt(1, 2) == 30L, "R8-4: untouched row (3,'c',30)");
+
+        // 2. 显式事务中 PK 命中已提交行(id=3) + UNIQUE 命中本事务 staged 行(id=4)
+        c.Execute("BEGIN", new DbParams());
+        c.Execute("INSERT INTO r(id, u, v) VALUES(4, 'd', 40)", new DbParams());
+        c.Execute("INSERT OR REPLACE INTO r(id, u, v) VALUES(3, 'd', 333)", new DbParams());
+        c.Execute("COMMIT", new DbParams());
+        DbResult r2 = c.Query("SELECT id, u, v FROM r ORDER BY id ASC", new DbParams());
+        Assert(r2.RowCount() == 2, "R8-4: tx staged+committed multi-conflict must leave 2 rows");
+        Assert(r2.GetInt(0, 0) == 1L && r2.GetString(0, 1) == "b" && r2.GetInt(0, 2) == 99L, "R8-4: tx row 0");
+        Assert(r2.GetInt(1, 0) == 3L && r2.GetString(1, 1) == "d" && r2.GetInt(1, 2) == 333L, "R8-4: tx row 1 replaced");
+
+        // 3. 多行批内 INSERT OR REPLACE 跨行 PK + UNIQUE 双冲突
+        c.Execute("INSERT OR REPLACE INTO r(id, u, v) VALUES(10, 'x', 1), (11, 'y', 2), (10, 'y', 100)", new DbParams());
+        DbResult r3 = c.Query("SELECT id, u, v FROM r WHERE id >= 10 ORDER BY id ASC", new DbParams());
+        Assert(r3.RowCount() == 1 && r3.GetInt(0, 0) == 10L && r3.GetString(0, 1) == "y" && r3.GetInt(0, 2) == 100L, "R8-4: batch multi-conflict replace");
+
+        // 重开持久化一致
+        c.Close();
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dir + "/db");
+        DbResult rRe = c2.Query("SELECT COUNT(*) FROM r", new DbParams());
+        Assert(rRe.GetInt(0, 0) == 3L, "R8-4: reopen row count == 3");
+        c2.Close();
+        CleanupDir(dir);
+        Console.WriteLine("[PASS] TestR8_4_InsertOrReplaceMultiConflictPkAndUnique");
+    }
+
     public static void Main(string[] args) {
         if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
             RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
@@ -1805,6 +1973,10 @@ public class Program {
         TestR7_2_AdvancedThreeValuedLogicAndEmptySubquery();
         TestR7_3_AdvancedExprNullPropagationCaseAndHaving();
         TestR7_4_AdvancedJoinNullKeyAndLeftJoinNullPadding();
+        TestR8_1_SavepointExplicitUnsupportedAndOuterTxIntact();
+        TestR8_2_UpdateColumnCopySwapDivAndUnknownRhs();
+        TestR8_3_DistinctAggregatesAcrossAllEngines();
+        TestR8_4_InsertOrReplaceMultiConflictPkAndUnique();
         Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
     }
 }
