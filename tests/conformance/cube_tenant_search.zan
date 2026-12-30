@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Zan.Cube;
 using Zan.Cube.Search;
 using Zan.Json;
@@ -205,6 +206,39 @@ class CubeTenantSearchTest {
         Ok(reopened.DropTenant("tenant_beta"), "DropTenant physically removes tenant_beta");
         Ok(!Directory.Exists(root + "/saas_products/tenants/tenant_beta"), "tenant_beta directory completely removed");
         Ok(reopened.Search("tenant_alpha", new TenantSearchQuery("新爆品耳机", 5)).hits.Count == 1, "DropTenant does not affect tenant_alpha");
+
+        // 12. 跨租户并发重建与并发检索（验证租户级细粒度锁无死锁且隔离互不干扰）
+        List<TenantSearchDoc> heavyDocs = new List<TenantSearchDoc>();
+        for (int i = 0; i < 60; i = i + 1) {
+            heavyDocs.Add(new TenantSearchDoc("h-" + Convert.ToString(i), "shop:h")
+                .SetField("title", "重型重建文档 降噪耳机 批次 " + Convert.ToString(i))
+                .SetField("body", "跨租户并发重建测试内容 " + Convert.ToString(i))
+                .SetField("category", "audio")
+                .SetField("status", "active")
+                .WithVector(Vec(0.8f, 0.2f)));
+        }
+        AtomicInt rebuildDone = new AtomicInt(0);
+        AtomicInt searchOk = new AtomicInt(0);
+        AtomicInt searchBad = new AtomicInt(0);
+        Thread.Start(delegate() {
+            try {
+                string g = reopened.RebuildTenant("tenant_delta", heavyDocs, 1735300000L);
+                if (g == "gen_1") { rebuildDone.Store(1); } else { rebuildDone.Store(-1); }
+            } catch {
+                rebuildDone.Store(-1);
+            }
+        });
+        for (int s = 0; s < 20; s = s + 1) {
+            TenantSearchResult sr = reopened.Search("tenant_alpha", new TenantSearchQuery("新爆品耳机", 5));
+            if (sr.hits.Count == 1 && sr.hits[0].docId == "sku-2001") { searchOk.Add(1); } else { searchBad.Add(1); }
+        }
+        while (rebuildDone.Load() == 0) { Thread.Sleep(1); }
+        Ok(rebuildDone.Load() == 1, "concurrent RebuildTenant on tenant_delta succeeds");
+        Ok(searchOk.Load() == 20 && searchBad.Load() == 0, "concurrent Search on tenant_alpha stays 100% consistent during tenant_delta rebuild");
+        Ok(reopened.Search("tenant_delta", new TenantSearchQuery("重型重建文档", 10)).hits.Count == 10, "rebuilt tenant_delta searchable immediately");
+        rebuildDone.Dispose();
+        searchOk.Dispose();
+        searchBad.Dispose();
 
         reopened.Close();
         Directory.DeleteRecursive(root);

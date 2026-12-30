@@ -58,7 +58,7 @@ public partial class ZanDbServer {
         this.accepting = false;
         this.closed = false;
         this.acceptWaiters = null;
-        this.db = options.databasePassword == null
+        this.db = (options.databasePassword == null || options.databasePassword.Length == 0)
             ? ZanDatabase.Open(options.path, ZanStore.DUR_SYNC)
             : ZanDatabase.Open(options.path, options.databasePassword, ZanStore.DUR_SYNC);
         if (!this.db.IsOpen()) {

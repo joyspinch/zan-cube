@@ -6,10 +6,10 @@ using System.Threading;
 namespace Zan.Cube;
 
 // ZTAB v3 分块压缩大表存储引擎（Out-of-RAM Block-Compressed Storage）：
-// - 面向超出热表直读上限（directCapBytes）的大表，按 64 KiB 原始块切分并逐块 ZBit 压缩落盘；
-// - 尾部仅维护极小块目录（每 64 KiB 仅占 12 字节，50 万行目录仅 ~4 KiB），支持 O(1) 随机块定位；
-// - 随机点查通过 64 分片 BlockCache 缓存解压后的 64 KiB 块，命中零解压零读盘；
-// - 顺序扫描、聚合与建索引按压缩块流式读取解压，兼顾超低磁盘体积（比 SQLite 小 40%+）与极低 I/O 读量。
+// - 面向超出热表直读上限（directCapBytes）的大表，按 4 KiB 原始块（BLOCK_RAW_TARGET=4096）切分并逐块 ZBit 压缩落盘；
+// - 尾部维护紧凑块目录（每块 12 字节：8B offset + 4B compLen/rawFlag），支持 O(1) 随机块定位与脏块原地槽复用；
+// - 随机点查通过 64 分片 BlockCache 缓存解压后的 4 KiB 块，命中零解压零读盘；
+// - 顺序扫描、聚合与建索引按 256 KiB 连续压缩块批量预读解压，兼顾紧凑磁盘体积与低写放大。
 public partial class RecordTable {
     public static int VERSION_BLOCK_COMPACT = 3;
     public static const int BLOCK_RAW_TARGET = 4096;
@@ -353,7 +353,7 @@ public partial class RecordTable {
         return false;
     }
 
-    // 空表超大批量直写 ZTAB v3：按 64 KiB 块流式压缩、256 KiB 聚合写盘（恒定内存、免 WAL 双写）
+    // 空表超大批量直写 ZTAB v3：按 4 KiB 块流式压缩、256 KiB 聚合写盘（恒定内存、免 WAL 双写）
     internal bool WriteBlockCompactBulkFreshLocked(List<RecordRow> rows) {
         if (this.beforePersistenceIo != null || this.cipher != null || this.schema == null) { return false; }
         int n = rows.Count;

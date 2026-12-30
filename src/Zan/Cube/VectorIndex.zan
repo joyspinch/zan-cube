@@ -1325,7 +1325,7 @@ public class VectorIndex {
                     // 量化模式：float 块不驻留，码由暂存向量现建。墓碑槽
                     // 码全零、scale/offset 失效——零向量过不了余弦范数
                     // 校验，必须跳过校验（搜索不会把它当结果返回）。
-                    if (this.importScratch == null) { this.importScratch = new float[this.options.dimensions]; }
+                    if (this.importScratch == null || this.importScratch.Length < this.options.dimensions) { this.importScratch = new float[this.options.dimensions]; }
                     int rpos = b.ReadPos();
                     NativeMemory.Copy((nint)this.importScratch, b.Raw() + (nint)rpos, bytes);
                     b.SeekRead(rpos + bytes);

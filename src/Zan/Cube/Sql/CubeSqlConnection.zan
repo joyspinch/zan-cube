@@ -144,10 +144,18 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         string key = path;
         string tempDir = "";
         if (path == ":memory:") {
+            int seq = 0;
             lock (CubeSqlConnection.registryLock) {
                 CubeSqlConnection.memSeq = CubeSqlConnection.memSeq + 1;
-                tempDir = "/tmp/cube_sql_mem_" + Convert.ToString(CubeSqlConnection.memSeq);
+                seq = CubeSqlConnection.memSeq;
             }
+            string baseTmp = Path.GetTempPath();
+            if (baseTmp == null || baseTmp.Length == 0) { baseTmp = "/tmp"; }
+            baseTmp = Path.Normalize(baseTmp);
+            while (baseTmp.Length > 1 && baseTmp.EndsWith("/")) {
+                baseTmp = baseTmp.Substring(0, baseTmp.Length - 1);
+            }
+            tempDir = baseTmp + "/cube_sql_mem_" + Guid.New() + "_" + Convert.ToString(seq);
             if (Directory.Exists(tempDir)) { Directory.DeleteRecursive(tempDir); }
             Directory.CreateDirectory(tempDir);
             key = tempDir + "/mem";
