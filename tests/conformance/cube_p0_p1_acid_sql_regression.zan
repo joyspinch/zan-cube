@@ -1407,6 +1407,191 @@ public class Program {
         Console.WriteLine("PASS_R5_4_ORDER_BY_TOPK_DISTINCT_NULL");
     }
 
+    private static void TestR6_1_ThreeValuedLogicNotInLikeBetween() {
+        string dir = "/tmp/cube_r6_1_3vl";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, s TEXT)");
+        conn.Execute("INSERT INTO t (id, v, s) VALUES (1, NULL, NULL), (2, 1, 'apple'), (3, 5, 'banana'), (4, 15, 'cherry')");
+
+        // 1. NOT (v = 5) / NOT (v > 5) 遇到 NULL 必须为 UNKNOWN（不匹配 id=1）
+        DbResult rNotEq = conn.Query("SELECT id FROM t WHERE NOT (v = 5) ORDER BY id ASC");
+        Assert(rNotEq.RowCount() == 2 && rNotEq.GetInt(0, 0) == 2 && rNotEq.GetInt(1, 0) == 4,
+            "R6-1 NOT (v = 5) must exclude NULL row id=1, got " + Convert.ToString(rNotEq.RowCount()));
+
+        // 2. NOT IN / NOT BETWEEN / NOT LIKE 遇到 NULL 列必须为 UNKNOWN
+        DbResult rNotIn = conn.Query("SELECT id FROM t WHERE v NOT IN (1, 5) ORDER BY id ASC");
+        Assert(rNotIn.RowCount() == 1 && rNotIn.GetInt(0, 0) == 4, "R6-1 v NOT IN (1, 5) must exclude NULL row");
+
+        DbResult rNotBetween = conn.Query("SELECT id FROM t WHERE v NOT BETWEEN 1 AND 10 ORDER BY id ASC");
+        Assert(rNotBetween.RowCount() == 1 && rNotBetween.GetInt(0, 0) == 4, "R6-1 v NOT BETWEEN 1 AND 10 must exclude NULL row");
+
+        DbResult rNotLike = conn.Query("SELECT id FROM t WHERE s NOT LIKE 'a%' ORDER BY id ASC");
+        Assert(rNotLike.RowCount() == 2 && rNotLike.GetInt(0, 0) == 3 && rNotLike.GetInt(1, 0) == 4,
+            "R6-1 s NOT LIKE 'a%' must exclude NULL row");
+
+        // 3. v NOT IN (1, NULL)：任何不等于 1 的非 NULL 行在 IN (1, NULL) 下为 UNKNOWN，取 NOT 后仍为 UNKNOWN（0 行）
+        DbResult rNotInNull = conn.Query("SELECT id FROM t WHERE v NOT IN (1, NULL)");
+        Assert(rNotInNull.RowCount() == 0, "R6-1 v NOT IN (1, NULL) must return 0 rows, got " + Convert.ToString(rNotInNull.RowCount()));
+
+        // 4. 三值组合：NOT (v = 5 AND s = 'apple')：id=1(NULL,NULL) 为 UNKNOWN，id=2(1,'apple') 为 FALSE->NOT TRUE，id=3(5,'banana') 为 FALSE->NOT TRUE，id=4(15,'cherry') 为 FALSE->NOT TRUE
+        DbResult rNotAnd = conn.Query("SELECT id FROM t WHERE NOT (v = 5 AND s = 'apple') ORDER BY id ASC");
+        Assert(rNotAnd.RowCount() == 3 && rNotAnd.GetInt(0, 0) == 2 && rNotAnd.GetInt(1, 0) == 3 && rNotAnd.GetInt(2, 0) == 4,
+            "R6-1 NOT (v = 5 AND s = 'apple') must match ids 2,3,4 and exclude NULL id=1");
+
+        // 5. NOT (v = 1 OR s = 'banana')：id=1 为 UNKNOWN，id=2/3 为 TRUE->NOT FALSE，id=4 为 FALSE->NOT TRUE
+        DbResult rNotOr = conn.Query("SELECT id FROM t WHERE NOT (v = 1 OR s = 'banana') ORDER BY id ASC");
+        Assert(rNotOr.RowCount() == 1 && rNotOr.GetInt(0, 0) == 4,
+            "R6-1 NOT (v = 1 OR s = 'banana') must match only id=4");
+
+        // 6. NOT (v IS NULL) 必须匹配所有非 NULL 行
+        DbResult rNotIsNull = conn.Query("SELECT id FROM t WHERE NOT (v IS NULL) ORDER BY id ASC");
+        Assert(rNotIsNull.RowCount() == 3 && rNotIsNull.GetInt(0, 0) == 2 && rNotIsNull.GetInt(1, 0) == 3 && rNotIsNull.GetInt(2, 0) == 4,
+            "R6-1 NOT (v IS NULL) must match ids 2,3,4");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R6_1_THREE_VALUED_LOGIC");
+    }
+
+    private static void TestR6_2_RealAndTextAggregatesWithWhereAndGroupBy() {
+        string dir = "/tmp/cube_r6_2_real_text_agg";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE m (id INTEGER PRIMARY KEY, grp INTEGER, x REAL, name TEXT)");
+        conn.Execute("INSERT INTO m (id, grp, x, name) VALUES (1, 1, 1.5, 'beta'), (2, 1, 2.5, 'alpha'), (3, 1, NULL, NULL), (4, 2, 10.5, 'delta'), (5, 2, 20.5, 'gamma')");
+
+        // 1. 无 WHERE 全表快路径：REAL SUM/AVG/MIN/MAX + TEXT MIN/MAX
+        DbResult rFast = conn.Query("SELECT SUM(x), AVG(x), MIN(x), MAX(x), MIN(name), MAX(name) FROM m");
+        Assert(rFast.RowCount() == 1, "R6-2 fast agg row count");
+        double s1 = rFast.GetString(0, 0).ToDouble();
+        double a1 = rFast.GetString(0, 1).ToDouble();
+        double mn1 = rFast.GetString(0, 2).ToDouble();
+        double mx1 = rFast.GetString(0, 3).ToDouble();
+        Assert(s1 > 34.99 && s1 < 35.01, "R6-2 fast SUM(x) == 35.0, got " + rFast.GetString(0, 0));
+        Assert(a1 > 8.74 && a1 < 8.76, "R6-2 fast AVG(x) == 8.75, got " + rFast.GetString(0, 1));
+        Assert(mn1 > 1.49 && mn1 < 1.51, "R6-2 fast MIN(x) == 1.5");
+        Assert(mx1 > 20.49 && mx1 < 20.51, "R6-2 fast MAX(x) == 20.5");
+        Assert(rFast.GetString(0, 4) == "alpha" && rFast.GetString(0, 5) == "gamma",
+            "R6-2 fast TEXT MIN/MAX == alpha/gamma, got " + rFast.GetString(0, 4) + "/" + rFast.GetString(0, 5));
+
+        // 2. 含 WHERE 通用聚合路径：REAL SUM/AVG/MIN/MAX + TEXT MIN/MAX
+        DbResult rWhere = conn.Query("SELECT SUM(x), AVG(x), MIN(x), MAX(x), MIN(name), MAX(name) FROM m WHERE grp = 1");
+        Assert(rWhere.RowCount() == 1, "R6-2 where agg row count");
+        double s2 = rWhere.GetString(0, 0).ToDouble();
+        double a2 = rWhere.GetString(0, 1).ToDouble();
+        double mn2 = rWhere.GetString(0, 2).ToDouble();
+        double mx2 = rWhere.GetString(0, 3).ToDouble();
+        Assert(s2 > 3.99 && s2 < 4.01, "R6-2 where SUM(x) == 4.0, got " + rWhere.GetString(0, 0));
+        Assert(a2 > 1.99 && a2 < 2.01, "R6-2 where AVG(x) == 2.0, got " + rWhere.GetString(0, 1));
+        Assert(mn2 > 1.49 && mn2 < 1.51 && mx2 > 2.49 && mx2 < 2.51, "R6-2 where MIN/MAX(x) == 1.5/2.5");
+        Assert(rWhere.GetString(0, 4) == "alpha" && rWhere.GetString(0, 5) == "beta",
+            "R6-2 where TEXT MIN/MAX == alpha/beta, got " + rWhere.GetString(0, 4) + "/" + rWhere.GetString(0, 5));
+
+        // 3. 事务内（同样走 QueryGeneralAggregateLocked）：REAL & TEXT 聚合准确
+        conn.BeginTransaction();
+        DbResult rTx = conn.Query("SELECT SUM(x), MIN(name), MAX(name) FROM m WHERE grp = 2");
+        double sTx = rTx.GetString(0, 0).ToDouble();
+        Assert(sTx > 30.99 && sTx < 31.01 && rTx.GetString(0, 1) == "delta" && rTx.GetString(0, 2) == "gamma",
+            "R6-2 in-tx REAL/TEXT agg");
+        conn.Commit();
+
+        // 4. GROUP BY 聚合 + ORDER BY TEXT MIN(name)
+        DbResult rGrp = conn.Query("SELECT grp, SUM(x), MIN(name) AS min_n, MAX(name) AS max_n FROM m GROUP BY grp ORDER BY min_n DESC");
+        Assert(rGrp.RowCount() == 2, "R6-2 GROUP BY 2 groups");
+        Assert(rGrp.GetInt(0, 0) == 2 && rGrp.GetString(0, 2) == "delta" && rGrp.GetString(0, 3) == "gamma",
+            "R6-2 GROUP BY grp=2 first on min_n DESC");
+        Assert(rGrp.GetInt(1, 0) == 1 && rGrp.GetString(1, 2) == "alpha" && rGrp.GetString(1, 3) == "beta",
+            "R6-2 GROUP BY grp=1 second on min_n DESC");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R6_2_REAL_AND_TEXT_AGGREGATES");
+    }
+
+    private static void TestR6_3_JoinThreeValuedPostPredsAndFullAggregates() {
+        string dir = "/tmp/cube_r6_3_join_3vl_agg";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE a (id INTEGER PRIMARY KEY, b_id INTEGER)");
+        conn.Execute("CREATE TABLE b (id INTEGER PRIMARY KEY, val REAL, tag TEXT)");
+        conn.Execute("INSERT INTO a (id, b_id) VALUES (1, 1), (2, 2), (3, 3), (4, 99)");
+        conn.Execute("INSERT INTO b (id, val, tag) VALUES (1, 1.5, 'zeta'), (2, 3.5, 'alpha'), (3, NULL, NULL)");
+
+        // 1. LEFT JOIN + NOT (b.val = 1.5)：仅 b.id=2(3.5) 为 TRUE；b.id=3(NULL) 与未匹配行 a.id=4(rrow=null) 均为 UNKNOWN（排除）
+        DbResult rNot = conn.Query("SELECT a.id FROM a LEFT JOIN b ON a.b_id = b.id WHERE NOT (b.val = 1.5) ORDER BY a.id ASC");
+        Assert(rNot.RowCount() == 1 && rNot.GetInt(0, 0) == 2,
+            "R6-3 LEFT JOIN WHERE NOT (b.val = 1.5) must match only a.id=2, got " + Convert.ToString(rNot.RowCount()));
+
+        // 2. LEFT JOIN + 跨表 OR：b.val IS NULL OR a.id = 2 -> 匹配 a.id=2, 3, 4
+        DbResult rOr = conn.Query("SELECT a.id FROM a LEFT JOIN b ON a.b_id = b.id WHERE b.val IS NULL OR a.id = 2 ORDER BY a.id ASC");
+        Assert(rOr.RowCount() == 3 && rOr.GetInt(0, 0) == 2 && rOr.GetInt(1, 0) == 3 && rOr.GetInt(2, 0) == 4,
+            "R6-3 LEFT JOIN WHERE b.val IS NULL OR a.id = 2 must match ids 2,3,4");
+
+        // 3. JOIN 全聚合（SUM/AVG/MIN/MAX on REAL + MIN/MAX on TEXT）在非事务和事务内均准确
+        DbResult rAgg = conn.Query("SELECT COUNT(*), COUNT(b.val), SUM(b.val), AVG(b.val), MIN(b.val), MAX(b.val), MIN(b.tag), MAX(b.tag) FROM a LEFT JOIN b ON a.b_id = b.id");
+        Assert(rAgg.RowCount() == 1 && rAgg.GetInt(0, 0) == 4 && rAgg.GetInt(0, 1) == 2, "R6-3 JOIN COUNT(*)/COUNT(b.val)");
+        double jSum = rAgg.GetString(0, 2).ToDouble();
+        double jAvg = rAgg.GetString(0, 3).ToDouble();
+        double jMin = rAgg.GetString(0, 4).ToDouble();
+        double jMax = rAgg.GetString(0, 5).ToDouble();
+        Assert(jSum > 4.99 && jSum < 5.01 && jAvg > 2.49 && jAvg < 2.51, "R6-3 JOIN REAL SUM=5.0 AVG=2.5");
+        Assert(jMin > 1.49 && jMin < 1.51 && jMax > 3.49 && jMax < 3.51, "R6-3 JOIN REAL MIN=1.5 MAX=3.5");
+        Assert(rAgg.GetString(0, 6) == "alpha" && rAgg.GetString(0, 7) == "zeta", "R6-3 JOIN TEXT MIN/MAX == alpha/zeta");
+
+        conn.BeginTransaction();
+        DbResult rTxAgg = conn.Query("SELECT SUM(b.val), AVG(b.val), MIN(b.tag), MAX(b.tag) FROM a INNER JOIN b ON a.b_id = b.id");
+        double tSum = rTxAgg.GetString(0, 0).ToDouble();
+        double tAvg = rTxAgg.GetString(0, 1).ToDouble();
+        Assert(tSum > 4.99 && tSum < 5.01 && tAvg > 2.49 && tAvg < 2.51
+            && rTxAgg.GetString(0, 2) == "alpha" && rTxAgg.GetString(0, 3) == "zeta",
+            "R6-3 in-tx JOIN REAL/TEXT agg");
+        conn.Commit();
+
+        // 4. JOIN 聚合 LIMIT 0 / OFFSET 1 返回 0 行
+        Assert(conn.Query("SELECT COUNT(*) FROM a INNER JOIN b ON a.b_id = b.id LIMIT 0").RowCount() == 0,
+            "R6-3 JOIN agg LIMIT 0 must return 0 rows");
+        Assert(conn.Query("SELECT COUNT(*) FROM a INNER JOIN b ON a.b_id = b.id LIMIT 1 OFFSET 1").RowCount() == 0,
+            "R6-3 JOIN agg OFFSET 1 must return 0 rows");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R6_3_JOIN_3VL_AND_FULL_AGG");
+    }
+
+    private static void TestR6_4_CoveringCountLimitZeroAndOffset() {
+        string dir = "/tmp/cube_r6_4_cov_count";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE c (id INTEGER PRIMARY KEY, k INTEGER)");
+        conn.Execute("CREATE INDEX idx_c_k ON c (k)");
+        conn.Execute("INSERT INTO c (id, k) VALUES (1, 10), (2, 10), (3, 20)");
+
+        Assert(conn.Query("SELECT COUNT(*) FROM c WHERE k = 10").GetInt(0, 0) == 2, "R6-4 covering COUNT(*) == 2");
+        Assert(conn.Query("SELECT COUNT(*) FROM c WHERE k = 10 LIMIT 0").RowCount() == 0,
+            "R6-4 covering COUNT(*) LIMIT 0 must return 0 rows");
+        Assert(conn.Query("SELECT COUNT(*) FROM c WHERE k = 10 LIMIT 1 OFFSET 1").RowCount() == 0,
+            "R6-4 covering COUNT(*) OFFSET 1 must return 0 rows");
+        Assert(conn.Query("SELECT COUNT(*) FROM c WHERE id >= 1 LIMIT 0").RowCount() == 0,
+            "R6-4 PK-range covering COUNT(*) LIMIT 0 must return 0 rows");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R6_4_COVERING_COUNT_LIMIT_OFFSET");
+    }
+
     public static void Main(string[] args) {
         if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
             RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
@@ -1437,6 +1622,10 @@ public class Program {
         TestR5_2_GroupByNullKeyAndAggregates();
         TestR5_3_JoinNullKeyAndLeftJoinAggregates();
         TestR5_4_OrderByTopKDistinctNullSemantics();
+        TestR6_1_ThreeValuedLogicNotInLikeBetween();
+        TestR6_2_RealAndTextAggregatesWithWhereAndGroupBy();
+        TestR6_3_JoinThreeValuedPostPredsAndFullAggregates();
+        TestR6_4_CoveringCountLimitZeroAndOffset();
         Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
     }
 }
