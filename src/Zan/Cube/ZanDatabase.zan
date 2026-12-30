@@ -160,8 +160,10 @@ public partial class ZanDatabase : IDisposable {
         RecordTable rt = this.readOnly
             ? RecordTable.OpenReadOnlyCore(basePath, name, this.kv!.cipher)
             : RecordTable.OpenWithPersistenceIo(basePath, name, schema, null, this.kv!.cipher, skipInitialSync);
-        rt.ownerDb = this;
-        this.recordTables.Add(new RecordTableEntry(name, rt));
+        if (rt != null && rt.IsOpen()) {
+            rt.ownerDb = this;
+            this.recordTables.Add(new RecordTableEntry(name, rt));
+        }
         return rt;
     }
 

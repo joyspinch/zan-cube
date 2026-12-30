@@ -488,8 +488,50 @@ public class CubeSqlParser {
                 this.MatchPunct(",");
                 continue;
             }
-            // 跳过其他表级约束 UNIQUE(...), FOREIGN KEY(...), CHECK(...), CONSTRAINT ...
-            if (this.IsKw("UNIQUE") || this.IsKw("FOREIGN") || this.IsKw("CHECK") || this.IsKw("CONSTRAINT")) {
+            // 表级 CHECK 约束暂不支持：建表时明确拒绝，避免静默放行违规数据
+            if (this.IsKw("CHECK")) {
+                throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
+            }
+            // 表级 UNIQUE(col) 支持单列绑定；多列复合 UNIQUE(a,b) 暂不支持时明确拒绝
+            if (this.IsKw("UNIQUE")) {
+                this.Advance();
+                if (this.MatchPunct("(")) {
+                    List<string> ucols = new List<string>();
+                    while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                        ucols.Add(this.ExpectIdent());
+                        this.MatchKw("ASC");
+                        this.MatchKw("DESC");
+                        this.MatchPunct(",");
+                    }
+                    this.ExpectPunct(")");
+                    if (ucols.Count == 1) {
+                        string uLow = CubeSqlParser.AsciiLower(ucols[0]);
+                        for (int ui = 0; ui < cols.Count; ui = ui + 1) {
+                            if (CubeSqlParser.AsciiLower(cols[ui].name) == uLow) {
+                                cols[ui].isUnique = true;
+                                break;
+                            }
+                        }
+                    } else if (ucols.Count > 1) {
+                        throw new DbException("unsupported composite UNIQUE constraint", 1, DbProvider.SQLite);
+                    }
+                }
+                this.MatchPunct(",");
+                continue;
+            }
+            // 跳过 FOREIGN KEY(...) 与命名 CONSTRAINT（其中 CHECK / 复合 UNIQUE 同样拒绝）
+            if (this.IsKw("FOREIGN") || this.IsKw("CONSTRAINT")) {
+                bool isNamedConstraint = this.IsKw("CONSTRAINT");
+                this.Advance();
+                if (isNamedConstraint && this.curKind == CubeSqlParser.TOK_IDENT) {
+                    this.Advance();
+                    if (this.IsKw("CHECK")) {
+                        throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
+                    }
+                    if (this.IsKw("UNIQUE")) {
+                        throw new DbException("unsupported table-level UNIQUE constraint", 1, DbProvider.SQLite);
+                    }
+                }
                 int depth = 0;
                 while (this.curKind != CubeSqlParser.TOK_EOF) {
                     if (this.IsPunct("(")) { depth = depth + 1; this.Advance(); continue; }
@@ -551,6 +593,8 @@ public class CubeSqlParser {
                     if (this.MatchKw("NULL")) { notNull = true; }
                 } else if (this.MatchKw("UNIQUE")) {
                     isUnique = true;
+                } else if (this.MatchKw("CHECK")) {
+                    throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
                 } else if (this.MatchKw("DEFAULT")) {
                     hasDefault = true;
                     if (this.MatchPunct("(")) {

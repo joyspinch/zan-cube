@@ -62,14 +62,14 @@ public class Program {
                 rt.SetRowCacheCap(65536);
                 rt.SetBlockCompression(false);
             } else if (scenario == "p0_1_v2") {
-                rt.SetRowCacheCap(0);
+                // v2 默认热表压缩模式：不调用 SetRowCacheCap(0)
             } else {
                 rt.SetRowCacheCap(65536);
                 rt.SetBlockCompression(true);
             }
 
             conn.BeginTransaction();
-            for (int i = 1; i <= 2000; i = i + 1) {
+            for (int i = 1; i <= 12000; i = i + 1) {
                 conn.Execute("INSERT INTO acct (id, v) VALUES (?, 1)", DbParams.Of(i));
             }
             conn.Commit();
@@ -125,10 +125,12 @@ public class Program {
 
     private static void TestP0_1_AutoCheckpointCrash(string self) {
         string[] modes = new string[] { "p0_1_v1", "p0_1_v2", "p0_1_v3" };
+        int[] expectedVers = new int[] { 1, 2, 3 };
         int[] counts = new int[] { 63, 64, 65 };
         for (int mi = 0; mi < modes.Length; mi = mi + 1) {
             for (int ci = 0; ci < counts.Length; ci = ci + 1) {
                 string mode = modes[mi];
+                int expectedVer = expectedVers[mi];
                 int txCnt = counts[ci];
                 string dir = "/tmp/cube_p0_1_" + mode + "_" + Convert.ToString(txCnt);
                 CleanupDir(dir);
@@ -140,13 +142,23 @@ public class Program {
                 args.Add(mode);
                 args.Add(dbPath);
                 args.Add(Convert.ToString(txCnt));
-                Process.RunSafe(self, args);
+                int exitCode = Process.RunSafe(self, args);
+                Assert(exitCode == 99, mode + " tx=" + Convert.ToString(txCnt) + " expected exit 99, got " + Convert.ToString(exitCode));
 
-                long expectedSum = 2000L + (long)txCnt * (long)(txCnt + 1) / 2L;
+                string tabPath = dbPath + ".acct.ztab";
+                Assert(File.Exists(tabPath), mode + " .ztab file must exist");
+                byte[] hdr = File.ReadAllBytes(tabPath);
+                Assert(hdr.Length >= 5 && (hdr[0] & 255) == 90 && (hdr[1] & 255) == 84 && (hdr[2] & 255) == 65 && (hdr[3] & 255) == 66,
+                    mode + " invalid ZTAB magic");
+                int actualVer = hdr[4] & 255;
+                Assert(actualVer == expectedVer,
+                    mode + " tx=" + Convert.ToString(txCnt) + " ZTAB version mismatch: got v" + Convert.ToString(actualVer) + " expected v" + Convert.ToString(expectedVer));
+
+                long expectedSum = 12000L + (long)txCnt * (long)(txCnt + 1) / 2L;
                 CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
                 DbResult r = conn.Query("SELECT SUM(v), COUNT(*) FROM acct");
                 Assert(r.RowCount() == 1, mode + " tx=" + Convert.ToString(txCnt) + " agg row");
-                Assert(r.GetLong(0, 1) == 2000L, mode + " tx=" + Convert.ToString(txCnt) + " count");
+                Assert(r.GetLong(0, 1) == 12000L, mode + " tx=" + Convert.ToString(txCnt) + " count");
                 Assert(r.GetLong(0, 0) == expectedSum,
                     mode + " tx=" + Convert.ToString(txCnt) + " SUM mismatch: got " + r.GetString(0, 0) + " expected " + Convert.ToString(expectedSum));
                 conn.Close();
@@ -171,7 +183,8 @@ public class Program {
             args.Add(sc);
             args.Add(dbPath);
             args.Add("0");
-            Process.RunSafe(self, args);
+            int exitCode = Process.RunSafe(self, args);
+            Assert(exitCode == 99, sc + " expected exit 99, got " + Convert.ToString(exitCode));
 
             CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
             DbResult r = conn.Query("SELECT v FROM t WHERE id = 1");
@@ -403,6 +416,254 @@ public class Program {
         Console.WriteLine("PASS_P1_SQLITE_DIFF_MATRIX");
     }
 
+    private static void TestP0_5_DualConnectionPkCacheSync() {
+        string dir = "/tmp/cube_p0_5_dual_pk";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection a = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection b = CubeSqlConnection.Open(dbPath);
+        a.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+        a.Execute("INSERT INTO t (v) VALUES (10)");
+
+        // 连接 B 插入非顺序显式主键 42，使 idDense 失效
+        b.Execute("INSERT INTO t (id, v) VALUES (42, 20)");
+
+        // 连接 A 尝试更新不存在的 id=2：绝不能误改 id=42
+        int ch = a.Execute("UPDATE t SET v = 99 WHERE id = 2");
+        Assert(ch == 0, "dual conn UPDATE id=2 should affect 0 rows, got " + Convert.ToString(ch));
+        Assert(a.Query("SELECT v FROM t WHERE id = 2").RowCount() == 0, "dual conn SELECT id=2 must be empty");
+        Assert(a.Query("SELECT v FROM t WHERE id = 42").GetInt(0, 0) == 20, "dual conn id=42 must remain 20 on A");
+        Assert(b.Query("SELECT v FROM t WHERE id = 42").GetInt(0, 0) == 20, "dual conn id=42 must remain 20 on B");
+        int delCh = a.Execute("DELETE FROM t WHERE id = 2");
+        Assert(delCh == 0, "dual conn DELETE id=2 should affect 0 rows");
+        Assert(a.Query("SELECT COUNT(*) FROM t").GetInt(0, 0) == 2, "dual conn count must remain 2");
+
+        a.Close();
+        b.Close();
+
+        // 冷重开后再次核验
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        Assert(c.Query("SELECT v FROM t WHERE id = 42").GetInt(0, 0) == 20, "reopen id=42 must remain 20");
+        Assert(c.Query("SELECT v FROM t WHERE id = 1").GetInt(0, 0) == 10, "reopen id=1 must remain 10");
+        c.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_5_DUAL_CONN_PK_CACHE");
+    }
+
+    private static void TestP0_6_MultiRowInsertAtomicity() {
+        string dir = "/tmp/cube_p0_6_insert_atom";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)");
+
+        // 自动提交多行 INSERT 批内重复：整条语句原子失败，0 行落库
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO u (v) VALUES (1), (1)");
+        }, "UNIQUE", "multi-row INSERT intra-batch UNIQUE");
+        Assert(conn.Query("SELECT COUNT(*) FROM u").GetInt(0, 0) == 0, "autocommit failed multi-row INSERT must leave 0 rows");
+
+        // 与已有行冲突时，前面的新行也不能落库
+        conn.Execute("INSERT INTO u (v) VALUES (10)");
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO u (v) VALUES (20), (10)");
+        }, "UNIQUE", "multi-row INSERT conflict with existing row");
+        Assert(conn.Query("SELECT COUNT(*) FROM u").GetInt(0, 0) == 1, "row 20 must not persist when row 2 conflicts");
+
+        // 显式事务内多行 INSERT 冲突：staged 中也不能残留第一行
+        conn.BeginTransaction();
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO u (v) VALUES (30), (30)");
+        }, "UNIQUE", "tx multi-row INSERT intra-batch UNIQUE");
+        Assert(conn.Query("SELECT COUNT(*) FROM u").GetInt(0, 0) == 1, "tx failed multi-row INSERT must leave 1 row");
+        conn.Commit();
+        Assert(conn.Query("SELECT COUNT(*) FROM u").GetInt(0, 0) == 1, "after commit still 1 row");
+
+        // NOT NULL 失败在第二行时，第一行也不能落库
+        conn.Execute("CREATE TABLE nn (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO nn (v) VALUES (1), (NULL)");
+        }, "NOT NULL", "multi-row INSERT NOT NULL on 2nd row");
+        Assert(conn.Query("SELECT COUNT(*) FROM nn").GetInt(0, 0) == 0, "NOT NULL failure must leave 0 rows");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_6_MULTI_ROW_INSERT_ATOMICITY");
+    }
+
+    private static void TestP0_7_BatchUpdateUnique() {
+        string dir = "/tmp/cube_p0_7_upd_uniq";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE bu (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)");
+        conn.Execute("INSERT INTO bu (v) VALUES (1), (2), (3)");
+
+        // 自动提交批量 UPDATE 触发批内 UNIQUE 冲突：全部 3 行保持原值
+        AssertThrows(() => {
+            conn.Execute("UPDATE bu SET v = 7");
+        }, "UNIQUE", "batch UPDATE setting duplicate UNIQUE value");
+        Assert(conn.Query("SELECT SUM(v) FROM bu").GetInt(0, 0) == 6, "autocommit failed batch UPDATE must keep SUM=6");
+
+        // 显式事务内批量 UPDATE 触发 UNIQUE 冲突：全部保持原值
+        conn.BeginTransaction();
+        AssertThrows(() => {
+            conn.Execute("UPDATE bu SET v = 7");
+        }, "UNIQUE", "tx batch UPDATE duplicate UNIQUE");
+        Assert(conn.Query("SELECT SUM(v) FROM bu").GetInt(0, 0) == 6, "tx failed batch UPDATE must keep SUM=6");
+        conn.Rollback();
+
+        // 合法的整批偏移（新值彼此互异，即使与更新前其他行旧值重叠也应成功）
+        int upd = conn.Execute("UPDATE bu SET v = v + 1");
+        Assert(upd == 3, "valid shift UPDATE v=v+1 must update 3 rows");
+        Assert(conn.Query("SELECT SUM(v) FROM bu").GetInt(0, 0) == 9, "after v=v+1 SUM must be 9 (2,3,4)");
+
+        // 与未更新行冲突时必须拒绝
+        AssertThrows(() => {
+            conn.Execute("UPDATE bu SET v = 4 WHERE id = 1");
+        }, "UNIQUE", "subset UPDATE colliding with non-updated row");
+        Assert(conn.Query("SELECT v FROM bu WHERE id = 1").GetInt(0, 0) == 2, "id=1 must remain 2");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_7_BATCH_UPDATE_UNIQUE");
+    }
+
+    private static void TestP0_8_DropTableRollback() {
+        string dir = "/tmp/cube_p0_8_drop_rb";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE dt (id INTEGER PRIMARY KEY, v INTEGER)");
+        conn.Execute("INSERT INTO dt (v) VALUES (10), (20)");
+
+        conn.BeginTransaction();
+        conn.Execute("DROP TABLE dt");
+        Assert(conn.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'dt'").GetInt(0, 0) == 0,
+            "dropped table hidden from sqlite_master inside tx");
+        AssertThrows(() => {
+            conn.Query("SELECT * FROM dt");
+        }, "no such table", "dropped table unreadable inside tx");
+        conn.Rollback();
+
+        // ROLLBACK 后表与数据完好无损
+        DbResult r = conn.Query("SELECT SUM(v), COUNT(*) FROM dt");
+        Assert(r.RowCount() == 1 && r.GetInt(0, 0) == 30 && r.GetInt(0, 1) == 2, "after ROLLBACK dt must have SUM=30, COUNT=2");
+        Assert(conn.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'dt'").GetInt(0, 0) == 1,
+            "after ROLLBACK dt visible in sqlite_master");
+
+        // BEGIN + DROP TABLE + COMMIT 后表永久删除
+        conn.BeginTransaction();
+        conn.Execute("DROP TABLE dt");
+        conn.Commit();
+        Assert(conn.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'dt'").GetInt(0, 0) == 0,
+            "after COMMIT dt gone from sqlite_master");
+        AssertThrows(() => {
+            conn.Query("SELECT * FROM dt");
+        }, "no such table", "after COMMIT dt unreadable");
+        conn.Close();
+
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        Assert(c2.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'dt'").GetInt(0, 0) == 0,
+            "after reopen committed DROP TABLE remains dropped");
+        c2.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_8_DROP_TABLE_ROLLBACK");
+    }
+
+    private static void TestP0_9_MvccSnapshotViewConsistency() {
+        string dir = "/tmp/cube_p0_9_mvcc_view";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection a = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection b = CubeSqlConnection.Open(dbPath);
+        a.Execute("CREATE TABLE mv (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER)");
+        a.Execute("INSERT INTO mv (id, grp, v) VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3)");
+
+        a.BeginTransaction();
+        Assert(a.Query("SELECT SUM(v) FROM mv").GetInt(0, 0) == 6, "tx A initial SUM=6");
+
+        // 连接 B 删除 id=2 并提交
+        b.Execute("DELETE FROM mv WHERE id = 2");
+
+        // 连接 A 快照内所有路径必须完全一致（均能看到 id=2）
+        Assert(a.Query("SELECT v FROM mv WHERE id = 2").GetInt(0, 0) == 2, "tx A point lookup sees id=2");
+        DbResult agg = a.Query("SELECT SUM(v), COUNT(*) FROM mv");
+        Assert(agg.GetInt(0, 0) == 6 && agg.GetInt(0, 1) == 3,
+            "tx A SUM/COUNT must stay (6, 3), got (" + agg.GetString(0, 0) + ", " + agg.GetString(0, 1) + ")");
+        DbResult fagg = a.Query("SELECT SUM(v), COUNT(*) FROM mv WHERE id > 0");
+        Assert(fagg.GetInt(0, 0) == 6 && fagg.GetInt(0, 1) == 3, "tx A filtered SUM/COUNT must stay (6, 3)");
+        DbResult scan = a.Query("SELECT id, v FROM mv");
+        Assert(scan.RowCount() == 3, "tx A full scan must return 3 rows, got " + Convert.ToString(scan.RowCount()));
+        DbResult topk = a.Query("SELECT id, v FROM mv ORDER BY v DESC LIMIT 3");
+        Assert(topk.RowCount() == 3, "tx A ORDER BY LIMIT must return 3 rows");
+        DbResult grp = a.Query("SELECT grp, SUM(v) FROM mv GROUP BY grp ORDER BY grp ASC");
+        Assert(grp.RowCount() == 2 && grp.GetInt(0, 1) == 3 && grp.GetInt(1, 1) == 3,
+            "tx A GROUP BY must preserve deleted row in snapshot");
+        a.Commit();
+
+        // 提交后新查询应看到 B 的删除结果
+        DbResult after = a.Query("SELECT SUM(v), COUNT(*) FROM mv");
+        Assert(after.GetInt(0, 0) == 4 && after.GetInt(0, 1) == 2, "after commit SUM=4, COUNT=2");
+
+        a.Close();
+        b.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_9_MVCC_SNAPSHOT_CONSISTENCY");
+    }
+
+    private static void TestP1_RollbackCreateAndUnsupportedConstraints() {
+        string dir = "/tmp/cube_p1_rb_and_constraints";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+
+        // 1. 回滚 CREATE TABLE -> 查询失败 -> 再次 BEGIN 不能报已释放 RwLock
+        conn.BeginTransaction();
+        conn.Execute("CREATE TABLE x (id INTEGER PRIMARY KEY, v INTEGER)");
+        conn.Rollback();
+        AssertThrows(() => {
+            conn.Query("SELECT * FROM x");
+        }, "no such table", "query rolled-back x");
+
+        conn.BeginTransaction();
+        conn.Execute("CREATE TABLE y (id INTEGER PRIMARY KEY, v INTEGER)");
+        conn.Execute("INSERT INTO y (v) VALUES (42)");
+        conn.Commit();
+        Assert(conn.Query("SELECT v FROM y").GetInt(0, 0) == 42, "subsequent BEGIN/COMMIT after rolled-back table query must succeed");
+
+        // 2. 拒绝不支持的 CHECK(...) 与复合 UNIQUE(a, b)，支持单列表级 UNIQUE(a)
+        AssertThrows(() => {
+            conn.Execute("CREATE TABLE bad_chk (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0))");
+        }, "CHECK", "CHECK constraint must be rejected");
+
+        AssertThrows(() => {
+            conn.Execute("CREATE TABLE bad_u2 (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, UNIQUE (a, b))");
+        }, "UNIQUE", "composite UNIQUE(a,b) must be rejected");
+
+        conn.Execute("CREATE TABLE ok_u1 (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE (a))");
+        conn.Execute("INSERT INTO ok_u1 (a) VALUES (7)");
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO ok_u1 (a) VALUES (7)");
+        }, "UNIQUE", "single-col table-level UNIQUE(a) must be enforced");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P1_RB_BEGIN_AND_CONSTRAINTS");
+    }
+
     public static void Main(string[] args) {
         if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
             RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
@@ -414,6 +675,12 @@ public class Program {
         TestP0_3_BusinessIdAndExplicitPk();
         TestP0_4_MvccSnapshotAndSharedDurability();
         TestP1_SqliteDifferentialMatrix();
+        TestP0_5_DualConnectionPkCacheSync();
+        TestP0_6_MultiRowInsertAtomicity();
+        TestP0_7_BatchUpdateUnique();
+        TestP0_8_DropTableRollback();
+        TestP0_9_MvccSnapshotViewConsistency();
+        TestP1_RollbackCreateAndUnsupportedConstraints();
         Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
     }
 }

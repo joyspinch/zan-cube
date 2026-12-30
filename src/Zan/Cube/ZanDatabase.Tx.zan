@@ -129,7 +129,9 @@ public partial class ZanDatabase {
         if (rt.blobDirty) {
             rt.WriteBlobHeaderLocked();
             if (rt.blobFile != null && rt.blobFile!.IsOpen()) {
-                rt.blobFile!.Sync();
+                if (!rt.blobFile!.Sync()) {
+                    throw new IOException("failed to sync record table blob file: " + rt.name);
+                }
             }
             rt.blobDirty = false;
         }
@@ -138,7 +140,9 @@ public partial class ZanDatabase {
                 if (!rt.WriteCompactSnapshotLocked(true)) {
                     rt.MaterializeUncompressedLocked();
                     rt.WriteHeaderLocked();
-                    rt.file!.Sync();
+                    if (!rt.file!.Sync()) {
+                        throw new IOException("failed to sync materialized record table: " + rt.name);
+                    }
                 }
             }
         } else if (rt.isBlockCompact) {
@@ -147,7 +151,9 @@ public partial class ZanDatabase {
             }
         } else {
             rt.WriteHeaderLocked();
-            rt.file!.Sync();
+            if (!rt.file!.Sync()) {
+                throw new IOException("failed to sync record table: " + rt.name);
+            }
         }
         rt.tableDirty = false;
         rt.compactDirty = false;
@@ -190,6 +196,7 @@ public partial class ZanDatabase {
             for (int i = 0; i < this.recordTables.Count; i = i + 1) {
                 string tname = this.recordTables[i].name;
                 RecordTable rt = this.recordTables[i].table;
+                if (rt == null || !rt.IsOpen()) { continue; }
                 rt.tlock.EnterRead();
                 rt.mvccActive = true;
                 long rseq = rt.mvccSeq;
@@ -212,6 +219,7 @@ public partial class ZanDatabase {
             for (int i = 0; i < this.recordTables.Count; i = i + 1) {
                 string tname = this.recordTables[i].name;
                 RecordTable rt = this.recordTables[i].table;
+                if (rt == null || !rt.IsOpen()) { continue; }
                 rt.tlock.EnterRead();
                 rt.mvccActive = true;
                 long rseq = rt.mvccSeq;
@@ -357,7 +365,9 @@ public partial class ZanDatabase {
                     }
                     if (rt.blobDirty) {
                         rt.WriteBlobHeaderLocked();
-                        rt.blobFile!.Sync();
+                        if (!rt.blobFile!.Sync()) {
+                            throw new IOException("failed to sync record table blob file on commit: " + rt.name);
+                        }
                         rt.blobDirty = false;
                     }
 

@@ -480,31 +480,32 @@ public partial class CubeSqlConnection {
                         long kv = ordIsId ? (long)id : (oc!.dataType == RecordDataType.Int64 ? row.GetInt64Fast(oc!) : (long)row.GetInt32Fast(oc!));
                         hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, id, kv, desc);
                     }
-                } else {
-                    rt.ScanZeroAlloc((int id, RecordRow row) => {
-                        RecordRow useRow = row;
-                        if (curTx != null) {
-                            RecordRow? txRow = curTx.Get(plan.tableName, id);
-                            if (txRow == null) { return true; }
-                            useRow = txRow;
+                    if (curTx != null) {
+                        List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
+                        if (stg != null && stg.Count > 0) {
+                            int baseId = rt.TotalRows();
+                            for (int si = 0; si < stg.Count; si = si + 1) {
+                                int synId = baseId + 1 + si;
+                                if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
+                                long kv = ordIsId ? (long)synId : (oc!.dataType == RecordDataType.Int64 ? stg[si].GetInt64Fast(oc!) : (long)stg[si].GetInt32Fast(oc!));
+                                hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, synId, kv, desc);
+                            }
                         }
+                    }
+                } else if (curTx != null) {
+                    curTx.ScanVisible(plan.tableName, (int id, RecordRow useRow) => {
+                        if (!CubeSqlConnection.EvalPred(plan.wherePred, useRow, id, schema, prms)) { return true; }
+                        long kv = ordIsId ? (long)id : (oc!.dataType == RecordDataType.Int64 ? useRow.GetInt64Fast(oc!) : (long)useRow.GetInt32Fast(oc!));
+                        hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, id, kv, desc);
+                        return true;
+                    });
+                } else {
+                    rt.ScanZeroAlloc((int id, RecordRow useRow) => {
                         if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, useRow, id, schema, prms)) { return true; }
                         long kv = ordIsId ? (long)id : (oc!.dataType == RecordDataType.Int64 ? useRow.GetInt64Fast(oc!) : (long)useRow.GetInt32Fast(oc!));
                         hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, id, kv, desc);
                         return true;
                     });
-                }
-                if (curTx != null) {
-                    List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
-                    if (stg != null && stg.Count > 0) {
-                        int baseId = rt.TotalRows();
-                        for (int si = 0; si < stg.Count; si = si + 1) {
-                            int synId = baseId + 1 + si;
-                            if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
-                            long kv = ordIsId ? (long)synId : (oc!.dataType == RecordDataType.Int64 ? stg[si].GetInt64Fast(oc!) : (long)stg[si].GetInt32Fast(oc!));
-                            hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, synId, kv, desc);
-                        }
-                    }
                 }
 
                 // 对胜出的 hSize 个元素按最终顺序排序（插入/堆排序，hSize <= 4096）
@@ -554,35 +555,37 @@ public partial class CubeSqlConnection {
                 if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
                 gSize = CubeSqlConnection.TopKRowPush(gIds, gRows, gSize, k, id, row, schema, orders);
             }
-        } else {
-            rt.ScanZeroAlloc((int id, RecordRow row) => {
-                RecordRow useRow = row;
-                if (curTx != null) {
-                    RecordRow? txRow = curTx.Get(plan.tableName, id);
-                    if (txRow == null) { return true; }
-                    useRow = txRow;
+            if (curTx != null) {
+                List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
+                if (stg != null && stg.Count > 0) {
+                    int baseId = rt.TotalRows();
+                    for (int si = 0; si < stg.Count; si = si + 1) {
+                        int synId = baseId + 1 + si;
+                        if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
+                        gSize = CubeSqlConnection.TopKRowPush(gIds, gRows, gSize, k, synId, stg[si], schema, orders);
+                    }
                 }
+            }
+        } else if (curTx != null) {
+            curTx.ScanVisible(plan.tableName, (int id, RecordRow useRow) => {
+                if (!CubeSqlConnection.EvalPred(plan.wherePred, useRow, id, schema, prms)) { return true; }
+                if (gSize < k || CubeSqlConnection.CompareRows(useRow, id, gRows[0]!, gIds[0], schema, orders) < 0) {
+                    gSize = CubeSqlConnection.TopKRowPush(gIds, gRows, gSize, k, id, useRow, schema, orders);
+                }
+                return true;
+            });
+        } else {
+            rt.ScanZeroAlloc((int id, RecordRow useRow) => {
                 if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, useRow, id, schema, prms)) { return true; }
                 // 仅当有资格进入堆时才物化 RecordRow
                 if (gSize < k || CubeSqlConnection.CompareRows(useRow, id, gRows[0]!, gIds[0], schema, orders) < 0) {
-                    RecordRow? mat = curTx != null ? useRow : rt.Get(id);
+                    RecordRow? mat = rt.Get(id);
                     if (mat != null) {
                         gSize = CubeSqlConnection.TopKRowPush(gIds, gRows, gSize, k, id, mat, schema, orders);
                     }
                 }
                 return true;
             });
-        }
-        if (curTx != null) {
-            List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
-            if (stg != null && stg.Count > 0) {
-                int baseId = rt.TotalRows();
-                for (int si = 0; si < stg.Count; si = si + 1) {
-                    int synId = baseId + 1 + si;
-                    if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
-                    gSize = CubeSqlConnection.TopKRowPush(gIds, gRows, gSize, k, synId, stg[si], schema, orders);
-                }
-            }
         }
 
         List<int> finalIds = new List<int>(gSize);
@@ -725,29 +728,29 @@ public partial class CubeSqlConnection {
                 if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
                 CubeSqlConnection.AccumulateGroupRow(row, id, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
             }
-        } else {
-            rt.ScanZeroAlloc((int id, RecordRow row) => {
-                RecordRow useRow = row;
-                if (curTx != null) {
-                    RecordRow? txRow = curTx.Get(plan.tableName, id);
-                    if (txRow == null) { return true; }
-                    useRow = txRow;
+            if (curTx != null) {
+                List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
+                if (stg != null && stg.Count > 0) {
+                    int baseId = rt.TotalRows();
+                    for (int si = 0; si < stg.Count; si = si + 1) {
+                        int synId = baseId + 1 + si;
+                        if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
+                        CubeSqlConnection.AccumulateGroupRow(stg[si], synId, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
+                    }
                 }
+            }
+        } else if (curTx != null) {
+            curTx.ScanVisible(plan.tableName, (int id, RecordRow useRow) => {
+                if (!CubeSqlConnection.EvalPred(plan.wherePred, useRow, id, schema, prms)) { return true; }
+                CubeSqlConnection.AccumulateGroupRow(useRow, id, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
+                return true;
+            });
+        } else {
+            rt.ScanZeroAlloc((int id, RecordRow useRow) => {
                 if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, useRow, id, schema, prms)) { return true; }
                 CubeSqlConnection.AccumulateGroupRow(useRow, id, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
                 return true;
             });
-        }
-        if (curTx != null) {
-            List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
-            if (stg != null && stg.Count > 0) {
-                int baseId = rt.TotalRows();
-                for (int si = 0; si < stg.Count; si = si + 1) {
-                    int synId = baseId + 1 + si;
-                    if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
-                    CubeSqlConnection.AccumulateGroupRow(stg[si], synId, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
-                }
-            }
         }
 
         int numGroups = grpCounts.Count;
