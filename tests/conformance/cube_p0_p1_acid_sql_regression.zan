@@ -989,6 +989,211 @@ public class Program {
         Console.WriteLine("PASS_P1_UNIQUE_INDEX_ROLLBACK_AND_AUTO_PK");
     }
 
+    private static void TestR4_1_ConcurrentInsertNoPhantomDuplicateOwnRow() {
+        string dir = "/tmp/cube_r4_1_staged_id_collision";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection a = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection b = CubeSqlConnection.Open(dbPath);
+        a.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER)");
+        a.Execute("CREATE TABLE b (id INTEGER PRIMARY KEY, t_id INTEGER, tag TEXT)");
+        a.Execute("INSERT INTO t (id, grp, v) VALUES (1, 1, 10)");
+        a.Execute("INSERT INTO b (id, t_id, tag) VALUES (1, 1, 'ok'), (2, 2, 'own')");
+
+        // Conn A 开启事务并插入一条 staged 行（id=2, v=100）；同时 Conn B 自动提交插入新行推进 rt.TotalRows()
+        a.BeginTransaction();
+        a.Execute("INSERT INTO t (id, grp, v) VALUES (2, 1, 100)");
+        b.Execute("INSERT INTO t (id, grp, v) VALUES (50, 2, 200)");
+
+        // Conn A 各类查询必须恰好看到 (1,10) 与 (2,100) 各一次，既无重复幻读也看不到 Conn B 的 50
+        Assert(a.Query("SELECT COUNT(*) FROM t").GetInt(0, 0) == 2, "R4-1 COUNT(*) must be 2");
+        Assert(a.Query("SELECT SUM(v) FROM t").GetInt(0, 0) == 110, "R4-1 SUM(v) must be 110");
+        DbResult rScan = a.Query("SELECT id, v FROM t ORDER BY id ASC");
+        Assert(rScan.RowCount() == 2 && rScan.GetInt(0, 0) == 1 && rScan.GetInt(1, 0) == 2 && rScan.GetInt(1, 1) == 100,
+            "R4-1 full scan must return (1,10) and (2,100)");
+        DbResult rTop = a.Query("SELECT id, v FROM t ORDER BY v DESC LIMIT 5");
+        Assert(rTop.RowCount() == 2 && rTop.GetInt(0, 0) == 2 && rTop.GetInt(0, 1) == 100 && rTop.GetInt(1, 0) == 1,
+            "R4-1 TopK ORDER BY v DESC LIMIT 5 must return (2,100), (1,10)");
+        DbResult rGrp = a.Query("SELECT grp, SUM(v) FROM t GROUP BY grp");
+        Assert(rGrp.RowCount() == 1 && rGrp.GetInt(0, 0) == 1 && rGrp.GetInt(0, 1) == 110,
+            "R4-1 GROUP BY must return single group (1, 110)");
+        DbResult rJoin = a.Query("SELECT t.id, t.v, b.tag FROM t INNER JOIN b ON t.id = b.t_id ORDER BY t.id ASC");
+        Assert(rJoin.RowCount() == 2 && rJoin.GetInt(0, 0) == 1 && rJoin.GetInt(1, 0) == 2 && rJoin.GetString(1, 2) == "own",
+            "R4-1 JOIN must return 2 rows with own staged insert");
+
+        // 同事务内对 staged 行执行 UPDATE 与 DELETE，验证 insertedById 同步
+        a.Execute("UPDATE t SET v = 150 WHERE id = 2");
+        Assert(a.Query("SELECT v FROM t WHERE id = 2").GetInt(0, 0) == 150, "R4-1 same-tx UPDATE staged row");
+        Assert(a.Query("SELECT SUM(v) FROM t").GetInt(0, 0) == 160, "R4-1 SUM after staged UPDATE must be 160");
+        a.Execute("DELETE FROM t WHERE id = 2");
+        Assert(a.Query("SELECT COUNT(*) FROM t").GetInt(0, 0) == 1, "R4-1 COUNT after staged DELETE must be 1");
+        Assert(a.Query("SELECT SUM(v) FROM t").GetInt(0, 0) == 10, "R4-1 SUM after staged DELETE must be 10");
+        Assert(a.Query("SELECT v FROM t WHERE id = 2").RowCount() == 0, "R4-1 point lookup after staged DELETE must be empty");
+
+        a.Rollback();
+        Assert(a.Query("SELECT COUNT(*) FROM t").GetInt(0, 0) == 2, "R4-1 after rollback sees committed (1, 50)");
+
+        a.Close();
+        b.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R4_1_NO_PHANTOM_DUPLICATE_OWN_ROW");
+    }
+
+    private static void TestR4_2_BulkInsertVsConcurrentUpdateConflict() {
+        string dir = "/tmp/cube_r4_2_bulk_vs_update";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection a = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection b = CubeSqlConnection.Open(dbPath);
+        a.Execute("CREATE TABLE pk_b (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)");
+        a.Execute("INSERT INTO pk_b (id, u, v) VALUES (1, 100, 10)");
+
+        // 1. bulkRows 自动分配 id=2，同时 Conn B 把 id=1 UPDATE 为 id=2（TotalRows 保持为 1）
+        a.BeginTransaction();
+        a.Execute("INSERT INTO pk_b (u, v) VALUES (200, 20)");
+        b.Execute("UPDATE pk_b SET id = 2 WHERE id = 1");
+        AssertThrows(() => {
+            a.Commit();
+        }, "UNIQUE", "R4-2 bulkRows commit vs concurrent same-row-count PK UPDATE must throw UNIQUE");
+        DbResult r1 = a.Query("SELECT id, u, v FROM pk_b");
+        Assert(r1.RowCount() == 1 && r1.GetInt(0, 0) == 2 && r1.GetInt(0, 1) == 100 && r1.GetInt(0, 2) == 10,
+            "R4-2 after PK conflict only (2, 100, 10) may exist");
+
+        // 2. bulkRows 插入 u=300，同时 Conn B 把 id=2 的 u UPDATE 为 300（TotalRows 仍为 1）
+        a.BeginTransaction();
+        a.Execute("INSERT INTO pk_b (id, u, v) VALUES (3, 300, 30)");
+        b.Execute("UPDATE pk_b SET u = 300 WHERE id = 2");
+        AssertThrows(() => {
+            a.Commit();
+        }, "UNIQUE", "R4-2 bulkRows commit vs concurrent same-row-count UNIQUE UPDATE must throw UNIQUE");
+        DbResult r2 = a.Query("SELECT id, u, v FROM pk_b");
+        Assert(r2.RowCount() == 1 && r2.GetInt(0, 0) == 2 && r2.GetInt(0, 1) == 300 && r2.GetInt(0, 2) == 10,
+            "R4-2 after UNIQUE conflict only (2, 300, 10) may exist");
+
+        // 3. 同事务内 DELETE + INSERT 复用同一 UNIQUE 值后 COMMIT 必须成功
+        a.BeginTransaction();
+        a.Execute("DELETE FROM pk_b WHERE id = 2");
+        a.Execute("INSERT INTO pk_b (id, u, v) VALUES (5, 300, 50)");
+        a.Commit();
+        DbResult r3 = a.Query("SELECT id, u, v FROM pk_b");
+        Assert(r3.RowCount() == 1 && r3.GetInt(0, 0) == 5 && r3.GetInt(0, 1) == 300 && r3.GetInt(0, 2) == 50,
+            "R4-2 same-tx DELETE + INSERT reusing UNIQUE value must succeed");
+
+        a.Close();
+        b.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R4_2_BULK_INSERT_VS_CONCURRENT_UPDATE");
+    }
+
+    private static void TestR4_3_CrossTableAtomicSnapshotOnFreshOpen() {
+        string dir = "/tmp/cube_r4_3_cross_table_snap";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection init = CubeSqlConnection.Open(dbPath);
+        init.Execute("CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER)");
+        init.Execute("CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER)");
+        init.Execute("INSERT INTO a (id, v) VALUES (1, 10)");
+        init.Execute("INSERT INTO b (id, v) VALUES (1, 10)");
+        init.Close();
+
+        // 冷重开两个全新连接（此时 tableCache 均为空）
+        CubeSqlConnection c1 = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+
+        c1.BeginTransaction();
+        Assert(c1.Query("SELECT v FROM a WHERE id = 1").GetInt(0, 0) == 10, "R4-3 c1 sees a=10");
+
+        // c2 同时更新 a 与 b 并提交
+        c2.BeginTransaction();
+        c2.Execute("UPDATE a SET v = 99 WHERE id = 1");
+        c2.Execute("UPDATE b SET v = 99 WHERE id = 1");
+        c2.Commit();
+
+        // c1 此时首次读取 b，必须看到与 BEGIN 时刻一致的旧快照 10（绝不能撕裂看到 99）
+        Assert(c1.Query("SELECT v FROM b WHERE id = 1").GetInt(0, 0) == 10,
+            "R4-3 c1 fresh-open cross-table snapshot must see b=10, not 99");
+        Assert(c1.Query("SELECT SUM(v) FROM b").GetInt(0, 0) == 10,
+            "R4-3 c1 aggregate on b must also see 10");
+        c1.Commit();
+
+        Assert(c1.Query("SELECT v FROM b WHERE id = 1").GetInt(0, 0) == 99,
+            "R4-3 after commit c1 sees b=99");
+
+        c1.Close();
+        c2.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R4_3_CROSS_TABLE_ATOMIC_SNAPSHOT");
+    }
+
+    private static void TestR4_4_JoinOrderByLimitInAndOutOfTx() {
+        string dir = "/tmp/cube_r4_4_join_orderby";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection c1 = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        c1.Execute("CREATE TABLE a (id INTEGER PRIMARY KEY, b_id INTEGER, grp INTEGER)");
+        c1.Execute("CREATE TABLE b (id INTEGER PRIMARY KEY, val INTEGER)");
+        c1.Execute("INSERT INTO a (id, b_id, grp) VALUES (1, 1, 1), (2, 2, 1), (3, 3, 2), (4, 99, 2)");
+        c1.Execute("INSERT INTO b (id, val) VALUES (1, 30), (2, 10), (3, 20)");
+
+        // 1. 非事务路径：INNER JOIN + ORDER BY DESC + LIMIT/OFFSET + LIMIT 0
+        DbResult rDesc = c1.Query("SELECT a.id, b.val FROM a INNER JOIN b ON a.b_id = b.id ORDER BY b.val DESC LIMIT 2 OFFSET 1");
+        Assert(rDesc.RowCount() == 2 && rDesc.GetInt(0, 0) == 3 && rDesc.GetInt(0, 1) == 20 && rDesc.GetInt(1, 0) == 2 && rDesc.GetInt(1, 1) == 10,
+            "R4-4 non-tx INNER JOIN ORDER BY DESC LIMIT 2 OFFSET 1");
+
+        DbResult rLim0 = c1.Query("SELECT a.id, b.val FROM a INNER JOIN b ON a.b_id = b.id ORDER BY b.val DESC LIMIT 0");
+        Assert(rLim0.RowCount() == 0, "R4-4 non-tx JOIN LIMIT 0 must return 0 rows");
+
+        // 2. 非事务路径：LEFT JOIN NULL 排序（ASC NULL 在前，DESC NULL 在后）+ 多列排序
+        DbResult rLeftAsc = c1.Query("SELECT a.id, b.val FROM a LEFT JOIN b ON a.b_id = b.id ORDER BY b.val ASC");
+        Assert(rLeftAsc.RowCount() == 4 && rLeftAsc.GetInt(0, 0) == 4 && rLeftAsc.IsNull(0, 1)
+            && rLeftAsc.GetInt(1, 1) == 10 && rLeftAsc.GetInt(2, 1) == 20 && rLeftAsc.GetInt(3, 1) == 30,
+            "R4-4 LEFT JOIN ORDER BY b.val ASC NULL-first");
+
+        DbResult rLeftDesc = c1.Query("SELECT a.id, b.val FROM a LEFT JOIN b ON a.b_id = b.id ORDER BY b.val DESC");
+        Assert(rLeftDesc.RowCount() == 4 && rLeftDesc.GetInt(0, 1) == 30 && rLeftDesc.GetInt(1, 1) == 20
+            && rLeftDesc.GetInt(2, 1) == 10 && rLeftDesc.GetInt(3, 0) == 4 && rLeftDesc.IsNull(3, 1),
+            "R4-4 LEFT JOIN ORDER BY b.val DESC NULL-last");
+
+        DbResult rMulti = c1.Query("SELECT a.id, b.val FROM a LEFT JOIN b ON a.b_id = b.id ORDER BY a.grp ASC, b.val ASC");
+        Assert(rMulti.RowCount() == 4 && rMulti.GetInt(0, 0) == 2 && rMulti.GetInt(1, 0) == 1
+            && rMulti.GetInt(2, 0) == 4 && rMulti.IsNull(2, 1) && rMulti.GetInt(3, 0) == 3,
+            "R4-4 LEFT JOIN multi-column ORDER BY a.grp ASC, b.val ASC");
+
+        // 3. 事务 MVCC 路径：并发写入期间 JOIN ORDER BY LIMIT 保持快照一致
+        c1.BeginTransaction();
+        c2.Execute("UPDATE b SET val = 999 WHERE id = 2");
+        c2.Execute("DELETE FROM b WHERE id = 3");
+
+        DbResult rTxDesc = c1.Query("SELECT a.id, b.val FROM a INNER JOIN b ON a.b_id = b.id ORDER BY b.val DESC LIMIT 2 OFFSET 1");
+        Assert(rTxDesc.RowCount() == 2 && rTxDesc.GetInt(0, 0) == 3 && rTxDesc.GetInt(0, 1) == 20 && rTxDesc.GetInt(1, 0) == 2 && rTxDesc.GetInt(1, 1) == 10,
+            "R4-4 tx MVCC INNER JOIN ORDER BY DESC LIMIT 2 OFFSET 1");
+
+        DbResult rTxLeft = c1.Query("SELECT a.id, b.val FROM a LEFT JOIN b ON a.b_id = b.id ORDER BY b.val DESC LIMIT 2");
+        Assert(rTxLeft.RowCount() == 2 && rTxLeft.GetInt(0, 0) == 1 && rTxLeft.GetInt(0, 1) == 30 && rTxLeft.GetInt(1, 0) == 3 && rTxLeft.GetInt(1, 1) == 20,
+            "R4-4 tx MVCC LEFT JOIN ORDER BY DESC LIMIT 2");
+
+        c1.Commit();
+
+        // 提交后看到 c2 的新数据
+        DbResult rAfter = c1.Query("SELECT a.id, b.val FROM a INNER JOIN b ON a.b_id = b.id ORDER BY b.val DESC LIMIT 2");
+        Assert(rAfter.RowCount() == 2 && rAfter.GetInt(0, 0) == 2 && rAfter.GetInt(0, 1) == 999 && rAfter.GetInt(1, 0) == 1 && rAfter.GetInt(1, 1) == 30,
+            "R4-4 post-commit INNER JOIN ORDER BY DESC sees c2 updates");
+
+        c1.Close();
+        c2.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R4_4_JOIN_ORDER_BY_LIMIT");
+    }
+
     public static void Main(string[] args) {
         if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
             RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
@@ -1011,6 +1216,10 @@ public class Program {
         TestP0_12_UncommittedCreateTableIsolationAndCrash(self);
         TestP0_13_JoinMvccSnapshotConsistency();
         TestP1_UniqueIndexRollbackAndAutoPkResidue();
+        TestR4_1_ConcurrentInsertNoPhantomDuplicateOwnRow();
+        TestR4_2_BulkInsertVsConcurrentUpdateConflict();
+        TestR4_3_CrossTableAtomicSnapshotOnFreshOpen();
+        TestR4_4_JoinOrderByLimitInAndOutOfTx();
         Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
     }
 }

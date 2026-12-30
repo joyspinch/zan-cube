@@ -331,11 +331,13 @@ public partial class CubeSqlConnection {
             if (!this.inTxn) {
                 this.inTxn = true;
                 this.activeTxHasOps = false;
+                this.EnsureAllCommittedTablesOpenedLocked();
                 this.activeTx = this.db!.BeginDbTransaction();
                 this.bulkTable = null;
                 this.bulkTableName = "";
                 this.bulkRows = null;
                 this.bulkBaseTotalRows = 0;
+                this.bulkBaseWriteVersion = 0;
                 this.txnCreatedTables = null;
                 this.txnDroppedTables = null;
                 this.txnIdMax = null;
@@ -1506,7 +1508,7 @@ public partial class CubeSqlConnection {
                 int sIdx = -replaceHitId - 1;
                 CubeDbTableStage? st = this.activeTx!.EnsureStage(plan.tableName);
                 if (sIdx >= 0 && sIdx < st!.inserts.Count) {
-                    st!.inserts[sIdx] = CubeSqlConnection.CloneRow(row, schema, rt);
+                    this.activeTx!.Update(plan.tableName, st!.inserts[sIdx].id, row);
                 }
                 if (hasAssignedIntPk) {
                     this.lastInsertId = assignedIntPk;
@@ -1538,6 +1540,7 @@ public partial class CubeSqlConnection {
                     this.bulkTable = rt;
                     this.bulkTableName = plan.tableName;
                     this.bulkBaseTotalRows = rt.TotalRows();
+                    this.bulkBaseWriteVersion = this.sharedEntry != null ? (int)this.sharedEntry!.writeVersion.Load() : 0;
                 }
                 curBr.Add(row);
                 long lid = hasAssignedIntPk ? assignedIntPk : (long)(rt.TotalRows() + curBr.Count);
@@ -1574,6 +1577,9 @@ public partial class CubeSqlConnection {
 
         if (autoBatch != null && autoBatch.Count > 0) {
             int _added = rt.AddBulk(autoBatch);
+        }
+        if (!this.inTxn && inserted > 0) {
+            this.BumpSharedWriteVersionLocked();
         }
 
         this.lastChanges = inserted;
@@ -1719,7 +1725,7 @@ public partial class CubeSqlConnection {
                                     this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
                                 }
                             }
-                            stg[sIdx] = cand;
+                            tx.Update(plan.tableName, stg[sIdx].id, cand);
                             this.lastChanges = 1;
                             return 1;
                         }
@@ -1756,6 +1762,7 @@ public partial class CubeSqlConnection {
                             }
                         }
                         rt.UpdateFast(id, row, idxAffected);
+                        this.BumpSharedWriteVersionLocked();
                     }
                     this.lastChanges = 1;
                     return 1;
@@ -1832,9 +1839,8 @@ public partial class CubeSqlConnection {
             // 同事务内尚未提交的新插入行同样收集为副本，待整批校验通过后再写回
             List<RecordRow>? stg = tx.GetStagedInserts(plan.tableName);
             if (stg != null && stg.Count > 0) {
-                int baseId = rt.TotalRows();
                 for (int si = 0; si < stg.Count; si = si + 1) {
-                    int synId = baseId + 1 + si;
+                    int synId = stg[si].id;
                     if (CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) {
                         RecordRow cand = CubeSqlConnection.CloneRow(stg[si], schema, rt);
                         CubeSqlConnection.ApplySetItems(cand, schema, setItems, prms);
@@ -1951,6 +1957,7 @@ public partial class CubeSqlConnection {
             } else if (updIds.Count > 1) {
                 updated = rt.UpdateBulk(updIds, updRows);
             }
+            if (updated > 0) { this.BumpSharedWriteVersionLocked(); }
         } else {
             for (int i = 0; i < updIds.Count; i = i + 1) {
                 tx.Update(plan.tableName, updIds[i], updRows[i]);
@@ -1960,7 +1967,7 @@ public partial class CubeSqlConnection {
                 List<RecordRow>? stg = tx.GetStagedInserts(plan.tableName);
                 if (stg != null) {
                     for (int i = 0; i < updStgIdxs.Count; i = i + 1) {
-                        stg[updStgIdxs[i]] = updStgRows[i];
+                        tx.Update(plan.tableName, stg[updStgIdxs[i]].id, updStgRows[i]);
                         updated = updated + 1;
                     }
                 }
@@ -1971,7 +1978,17 @@ public partial class CubeSqlConnection {
     }
 
     private int ExecDeleteLocked(CubeSqlPlan plan, DbParams prms) {
-        RecordTable rt = this.RequireTableLocked(plan.tableName);
+        if (!this.inTxn && this.sharedEntry != null) {
+            lock (this.sharedEntry!.sqlCommitLock) {
+                return this.ExecDeleteCoreLocked(plan, prms, true);
+            }
+        }
+        return this.ExecDeleteCoreLocked(plan, prms, false);
+    }
+
+    private int ExecDeleteCoreLocked(CubeSqlPlan plan, DbParams prms, bool holdingCommitLock) {
+        if (holdingCommitLock) { this.SyncSharedMetaCacheLocked(); }
+        RecordTable rt = this.RequireTableInternalLocked(plan.tableName, holdingCommitLock);
         RecordSchema schema = rt.Schema();
         if (this.inTxn) { this.EnsureActiveTxLocked(); }
         CubeDbTx? tx = this.activeTx;
@@ -2001,13 +2018,14 @@ public partial class CubeSqlConnection {
                                 denseId = false;
                                 denseMismatch = true;
                             } else {
-                                stg.RemoveAt(sIdx);
+                                tx.Delete(plan.tableName, stg[sIdx].id);
                                 ok = true;
                             }
                         }
                     }
                 } else if (row != null) {
                     ok = rt.Delete(id);
+                    if (ok) { this.BumpSharedWriteVersionLocked(); }
                 }
                 if (!denseMismatch) {
                     this.lastChanges = ok ? 1 : 0;
@@ -2056,15 +2074,17 @@ public partial class CubeSqlConnection {
                 }
             }
         }
+        if (tx == null && deleted > 0) {
+            this.BumpSharedWriteVersionLocked();
+        }
         // 同事务内尚未提交的新插入行同样可被 DELETE 命中
         if (tx != null) {
             List<RecordRow>? stg = tx.GetStagedInserts(plan.tableName);
             if (stg != null && stg.Count > 0) {
-                int baseId = rt.TotalRows();
                 for (int si = stg.Count - 1; si >= 0; si = si - 1) {
-                    int synId = baseId + 1 + si;
+                    int synId = stg[si].id;
                     if (CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) {
-                        stg.RemoveAt(si);
+                        tx.Delete(plan.tableName, synId);
                         deleted = deleted + 1;
                     }
                 }
@@ -2375,10 +2395,9 @@ public partial class CubeSqlConnection {
                 if (curTx != null && (limit < 0 || emitted < limit)) {
                     List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
                     if (stg != null && stg.Count > 0) {
-                        int baseId = rt.TotalRows();
                         for (int si = 0; si < stg.Count; si = si + 1) {
                             if (limit >= 0 && emitted >= limit) { break; }
-                            int synId = baseId + 1 + si;
+                            int synId = stg[si].id;
                             if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
                             if (seen < offset) { seen = seen + 1; continue; }
                             this.AppendProjectedRow(result, sel, schema, stg[si], synId);
@@ -2432,9 +2451,8 @@ public partial class CubeSqlConnection {
             if (curTx != null) {
                 List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
                 if (stg != null && stg.Count > 0) {
-                    int baseId = rt.TotalRows();
                     for (int si = 0; si < stg.Count; si = si + 1) {
-                        int synId = baseId + 1 + si;
+                        int synId = stg[si].id;
                         if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
                         matchIds.Add(synId);
                         matchRows.Add(stg[si]);
@@ -2798,9 +2816,8 @@ public partial class CubeSqlConnection {
                 if (curTx2 != null) {
                     List<RecordRow>? stg = curTx2.GetStagedInserts(plan.tableName);
                     if (stg != null && stg.Count > 0) {
-                        int baseId = rt.TotalRows();
                         for (int si = 0; si < stg.Count; si = si + 1) {
-                            int synId = baseId + 1 + si;
+                            int synId = stg[si].id;
                             if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
                             CubeSqlConnection.AccumulateAggRow(stg[si], synId, schema, sel, intSums, fltSums, cnts, hasExt, intExt);
                         }

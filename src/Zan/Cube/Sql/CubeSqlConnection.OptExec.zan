@@ -477,17 +477,16 @@ public partial class CubeSqlConnection {
                         RecordRow? row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
                         if (row == null) { continue; }
                         if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
-                        long kv = ordIsId ? (long)id : (oc!.dataType == RecordDataType.Int64 ? row.GetInt64Fast(oc!) : (long)row.GetInt32Fast(oc!));
+                        long kv = (ordIsId && oc == null) ? (long)id : (oc!.dataType == RecordDataType.Int64 ? row.GetInt64Fast(oc!) : (long)row.GetInt32Fast(oc!));
                         hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, id, kv, desc);
                     }
                     if (curTx != null) {
                         List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
                         if (stg != null && stg.Count > 0) {
-                            int baseId = rt.TotalRows();
                             for (int si = 0; si < stg.Count; si = si + 1) {
-                                int synId = baseId + 1 + si;
+                                int synId = stg[si].id;
                                 if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
-                                long kv = ordIsId ? (long)synId : (oc!.dataType == RecordDataType.Int64 ? stg[si].GetInt64Fast(oc!) : (long)stg[si].GetInt32Fast(oc!));
+                                long kv = (ordIsId && oc == null) ? (long)synId : (oc!.dataType == RecordDataType.Int64 ? stg[si].GetInt64Fast(oc!) : (long)stg[si].GetInt32Fast(oc!));
                                 hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, synId, kv, desc);
                             }
                         }
@@ -495,14 +494,14 @@ public partial class CubeSqlConnection {
                 } else if (curTx != null) {
                     curTx.ScanVisible(plan.tableName, (int id, RecordRow useRow) => {
                         if (!CubeSqlConnection.EvalPred(plan.wherePred, useRow, id, schema, prms)) { return true; }
-                        long kv = ordIsId ? (long)id : (oc!.dataType == RecordDataType.Int64 ? useRow.GetInt64Fast(oc!) : (long)useRow.GetInt32Fast(oc!));
+                        long kv = (ordIsId && oc == null) ? (long)id : (oc!.dataType == RecordDataType.Int64 ? useRow.GetInt64Fast(oc!) : (long)useRow.GetInt32Fast(oc!));
                         hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, id, kv, desc);
                         return true;
                     });
                 } else {
                     rt.ScanZeroAlloc((int id, RecordRow useRow) => {
                         if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, useRow, id, schema, prms)) { return true; }
-                        long kv = ordIsId ? (long)id : (oc!.dataType == RecordDataType.Int64 ? useRow.GetInt64Fast(oc!) : (long)useRow.GetInt32Fast(oc!));
+                        long kv = (ordIsId && oc == null) ? (long)id : (oc!.dataType == RecordDataType.Int64 ? useRow.GetInt64Fast(oc!) : (long)useRow.GetInt32Fast(oc!));
                         hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, id, kv, desc);
                         return true;
                     });
@@ -523,17 +522,9 @@ public partial class CubeSqlConnection {
                 }
 
                 int emitted = 0;
-                int baseRows = rt.TotalRows();
-                List<RecordRow>? stgOut = curTx != null ? curTx.GetStagedInserts(plan.tableName) : null;
                 for (int i = ep.offset; i < hSize && emitted < ep.limit; i = i + 1) {
                     int id = hIds[i];
-                    RecordRow? row = null;
-                    if (curTx != null && id > baseRows && stgOut != null) {
-                        int sIdx = id - baseRows - 1;
-                        if (sIdx >= 0 && sIdx < stgOut.Count) { row = stgOut[sIdx]; }
-                    } else {
-                        row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
-                    }
+                    RecordRow? row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
                     if (row == null) { continue; }
                     this.AppendProjectedRow(result, sel, schema, row, id);
                     emitted = emitted + 1;
@@ -558,9 +549,8 @@ public partial class CubeSqlConnection {
             if (curTx != null) {
                 List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
                 if (stg != null && stg.Count > 0) {
-                    int baseId = rt.TotalRows();
                     for (int si = 0; si < stg.Count; si = si + 1) {
-                        int synId = baseId + 1 + si;
+                        int synId = stg[si].id;
                         if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
                         gSize = CubeSqlConnection.TopKRowPush(gIds, gRows, gSize, k, synId, stg[si], schema, orders);
                     }
@@ -731,9 +721,8 @@ public partial class CubeSqlConnection {
             if (curTx != null) {
                 List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
                 if (stg != null && stg.Count > 0) {
-                    int baseId = rt.TotalRows();
                     for (int si = 0; si < stg.Count; si = si + 1) {
-                        int synId = baseId + 1 + si;
+                        int synId = stg[si].id;
                         if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
                         CubeSqlConnection.AccumulateGroupRow(stg[si], synId, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
                     }
@@ -855,7 +844,7 @@ public partial class CubeSqlConnection {
         int nSel = sel.Count;
         int gIdx = -1;
         if (gIsInt) {
-            long gk = gIsId ? (long)id : (gCol!.dataType == RecordDataType.Int64 ? row.GetInt64Fast(gCol!) : (gCol!.dataType == RecordDataType.Bool ? (row.GetBool(gCol!.name) ? 1L : 0L) : (long)row.GetInt32Fast(gCol!)));
+            long gk = (gIsId && gCol == null) ? (long)id : (gCol!.dataType == RecordDataType.Int64 ? row.GetInt64Fast(gCol!) : (gCol!.dataType == RecordDataType.Bool ? (row.GetBool(gCol!.name) ? 1L : 0L) : (long)row.GetInt32Fast(gCol!)));
             int found = 0;
             if (intMap.TryGetValue(gk, out found)) {
                 gIdx = found;
@@ -996,7 +985,20 @@ public partial class CubeSqlConnection {
 
         int limit = plan.hasLimit && plan.limitVal != null ? (int)CubeSqlConnection.EvalInt(plan.limitVal!, prms) : -1;
         int offset = plan.hasOffset && plan.offsetVal != null ? (int)CubeSqlConnection.EvalInt(plan.offsetVal!, prms) : 0;
+        if (offset < 0) { offset = 0; }
+        if (!plan.hasAggregate && limit == 0) { return result; }
         bool isLeft = plan.joinType == CubeSqlPlan.JOIN_LEFT;
+
+        List<CubeSqlOrderItem>? joinOrders = plan.orderItems;
+        bool hasJoinOrder = !plan.hasAggregate && joinOrders != null && joinOrders!.Count > 0;
+        int scanLimit = hasJoinOrder ? -1 : limit;
+        int scanOffset = hasJoinOrder ? 0 : offset;
+        List<List<DbCell>>? sortCells = hasJoinOrder ? new List<List<DbCell>>() : null;
+        List<List<string>>? sortTexts = hasJoinOrder ? new List<List<string>>() : null;
+        List<int>? sortKinds = hasJoinOrder ? new List<int>() : null;
+        List<long>? sortInts = hasJoinOrder ? new List<long>() : null;
+        List<double>? sortFlts = hasJoinOrder ? new List<double>() : null;
+        List<string>? sortStrs = hasJoinOrder ? new List<string>() : null;
 
         long[] aggSum = new long[sel.Count];
         long[] aggCnt = new long[sel.Count];
@@ -1036,7 +1038,7 @@ public partial class CubeSqlConnection {
             });
 
             curTx.ScanVisible(plan.tableName, (int lid, RecordRow lrow) => {
-                if (!plan.hasAggregate && limit >= 0 && emitted >= limit) { return false; }
+                if (!plan.hasAggregate && scanLimit >= 0 && emitted >= scanLimit) { return false; }
                 if (leftOnlyPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(leftOnlyPreds, lrow, lid, lSchema, prms)) { return true; }
                 bool lKeyNull = lJCol != null && lrow.IsNullCol(lJCol.colIndex);
                 List<int>? matches = null;
@@ -1053,12 +1055,12 @@ public partial class CubeSqlConnection {
                 }
                 if (matches != null && matches.Count > 0) {
                     for (int m = 0; m < matches.Count; m = m + 1) {
-                        if (!plan.hasAggregate && limit >= 0 && emitted >= limit) { return false; }
+                        if (!plan.hasAggregate && scanLimit >= 0 && emitted >= scanLimit) { return false; }
                         int rIdx = matches[m];
-                        CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rVisRows[rIdx], rVisIds[rIdx], rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+                        CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rVisRows[rIdx], rVisIds[rIdx], rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, scanLimit, scanOffset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
                     }
                 } else if (isLeft) {
-                    CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, null, 0, rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+                    CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, null, 0, rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, scanLimit, scanOffset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
                 }
                 return true;
             });
@@ -1075,6 +1077,8 @@ public partial class CubeSqlConnection {
                     }
                 }
                 result.AddRowCells(txCells, txTexts);
+            } else if (hasJoinOrder) {
+                CubeSqlConnection.FinalizeJoinOrderBy(result, joinOrders!, sortCells!, sortTexts!, sortKinds!, sortInts!, sortFlts!, sortStrs!, limit, offset);
             }
             return result;
         }
@@ -1084,12 +1088,12 @@ public partial class CubeSqlConnection {
             if (lJIsId && rRt.Count() < lRt.Count()) {
                 // 左表为 PK 且右表更小：扫小右表 O(1) 点查左表 PK，零哈希表分配
                 rRt.ScanZeroAlloc((int rid, RecordRow rrow) => {
-                    if (!plan.hasAggregate && limit >= 0 && emitted >= limit) { return false; }
+                    if (!plan.hasAggregate && scanLimit >= 0 && emitted >= scanLimit) { return false; }
                     long rk = rJCol!.dataType == RecordDataType.Int64 ? rrow.GetInt64Fast(rJCol!) : (long)rrow.GetInt32Fast(rJCol!);
                     RecordRow? lrow = lRt.Get((int)rk);
                     if (lrow == null) { return true; }
                     if (leftOnlyPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(leftOnlyPreds, lrow, (int)rk, lSchema, prms)) { return true; }
-                    CubeSqlConnection.EmitJoinedPair(lrow, (int)rk, lSchema, lAlias, lNameLow, rrow, rid, rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+                    CubeSqlConnection.EmitJoinedPair(lrow, (int)rk, lSchema, lAlias, lNameLow, rrow, rid, rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, scanLimit, scanOffset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
                     return true;
                 });
                 if (plan.hasAggregate) {
@@ -1100,6 +1104,8 @@ public partial class CubeSqlConnection {
                         c0.Add(c); t0.Add("");
                     }
                     result.AddRowCells(c0, t0);
+                } else if (hasJoinOrder) {
+                    CubeSqlConnection.FinalizeJoinOrderBy(result, joinOrders!, sortCells!, sortTexts!, sortKinds!, sortInts!, sortFlts!, sortStrs!, limit, offset);
                 }
                 return result;
             }
@@ -1129,7 +1135,7 @@ public partial class CubeSqlConnection {
                     });
                 }
                 rRt.ScanZeroAlloc((int rid, RecordRow rrow) => {
-                    if (!plan.hasAggregate && limit >= 0 && emitted >= limit) { return false; }
+                    if (!plan.hasAggregate && scanLimit >= 0 && emitted >= scanLimit) { return false; }
                     List<int>? lMatches = null;
                     if (joinInt && lHashInt != null) {
                         long rk = rJCol!.dataType == RecordDataType.Int64 ? rrow.GetInt64Fast(rJCol!) : (long)rrow.GetInt32Fast(rJCol!);
@@ -1142,11 +1148,11 @@ public partial class CubeSqlConnection {
                     }
                     if (lMatches != null) {
                         for (int m = 0; m < lMatches.Count; m = m + 1) {
-                            if (!plan.hasAggregate && limit >= 0 && emitted >= limit) { return false; }
+                            if (!plan.hasAggregate && scanLimit >= 0 && emitted >= scanLimit) { return false; }
                             int lid = lMatches[m];
                             RecordRow? lrow = lRt.Get(lid);
                             if (lrow == null) { continue; }
-                            CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rrow, rid, rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+                            CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rrow, rid, rSchema, rAlias, rNameLow, postPreds, sel, plan.hasAggregate, prms, scanLimit, scanOffset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
                         }
                     }
                     return true;
@@ -1159,6 +1165,8 @@ public partial class CubeSqlConnection {
                         c1.Add(c); t1.Add("");
                     }
                     result.AddRowCells(c1, t1);
+                } else if (hasJoinOrder) {
+                    CubeSqlConnection.FinalizeJoinOrderBy(result, joinOrders!, sortCells!, sortTexts!, sortKinds!, sortInts!, sortFlts!, sortStrs!, limit, offset);
                 }
                 return result;
             }
@@ -1278,7 +1286,7 @@ public partial class CubeSqlConnection {
         if (leftCandIds != null) {
             List<CubeSqlPred> resPreds = leftEp != null ? leftEp.residualPreds : leftOnlyPreds;
             for (int i = 0; i < leftCandIds.Count; i = i + 1) {
-                if (!plan.hasAggregate && limit >= 0 && emitted >= limit) { break; }
+                if (!plan.hasAggregate && scanLimit >= 0 && emitted >= scanLimit) { break; }
                 int lid = leftCandIds[i];
                 RecordRow? lrow = lRt.Get(lid);
                 if (lrow == null) { continue; }
@@ -1286,18 +1294,20 @@ public partial class CubeSqlConnection {
                 CubeSqlConnection.ProbeJoinRightRow(
                     lrow, lid, lSchema, lAlias, lNameLow, lJCol, lJIsId,
                     rRt, rSchema, rAlias, rNameLow, rJIsId, joinInt, rHashInt, rHashStr,
-                    isLeft, postPreds, sel, plan.hasAggregate, prms, limit, offset,
-                    ref seen, ref emitted, aggSum, aggCnt, result);
+                    isLeft, postPreds, sel, plan.hasAggregate, prms, scanLimit, scanOffset,
+                    ref seen, ref emitted, aggSum, aggCnt, result,
+                    joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
             }
         } else {
             lRt.ScanZeroAlloc((int lid, RecordRow lrow) => {
-                if (!plan.hasAggregate && limit >= 0 && emitted >= limit) { return false; }
+                if (!plan.hasAggregate && scanLimit >= 0 && emitted >= scanLimit) { return false; }
                 if (leftOnlyPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(leftOnlyPreds, lrow, lid, lSchema, prms)) { return true; }
                 CubeSqlConnection.ProbeJoinRightRow(
                     lrow, lid, lSchema, lAlias, lNameLow, lJCol, lJIsId,
                     rRt, rSchema, rAlias, rNameLow, rJIsId, joinInt, rHashInt, rHashStr,
-                    isLeft, postPreds, sel, plan.hasAggregate, prms, limit, offset,
-                    ref seen, ref emitted, aggSum, aggCnt, result);
+                    isLeft, postPreds, sel, plan.hasAggregate, prms, scanLimit, scanOffset,
+                    ref seen, ref emitted, aggSum, aggCnt, result,
+                    joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
                 return true;
             });
         }
@@ -1314,6 +1324,8 @@ public partial class CubeSqlConnection {
                 }
             }
             result.AddRowCells(cells, texts);
+        } else if (hasJoinOrder) {
+            CubeSqlConnection.FinalizeJoinOrderBy(result, joinOrders!, sortCells!, sortTexts!, sortKinds!, sortInts!, sortFlts!, sortStrs!, limit, offset);
         }
         return result;
     }
@@ -1323,14 +1335,16 @@ public partial class CubeSqlConnection {
         RecordTable rRt, RecordSchema rSchema, string rAlias, string rNameLow, bool rJIsId, bool joinInt,
         Dict<long, List<int>>? rHashInt, Dict<string, List<int>>? rHashStr,
         bool isLeft, List<CubeSqlPred> postPreds, List<CubeSqlSelectItem> sel, bool hasAgg, DbParams prms,
-        int limit, int offset, ref int seen, ref int emitted, long[] aggSum, long[] aggCnt, DbResult result) {
+        int limit, int offset, ref int seen, ref int emitted, long[] aggSum, long[] aggCnt, DbResult result,
+        List<CubeSqlOrderItem>? joinOrders, List<List<DbCell>>? sortCells, List<List<string>>? sortTexts,
+        List<int>? sortKinds, List<long>? sortInts, List<double>? sortFlts, List<string>? sortStrs) {
         if (rJIsId) {
             long lk = lJIsId ? (long)lid : (lJCol!.dataType == RecordDataType.Int64 ? lrow.GetInt64Fast(lJCol!) : (long)lrow.GetInt32Fast(lJCol!));
             RecordRow? rrow = rRt.Get((int)lk);
             if (rrow != null) {
-                CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rrow, (int)lk, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+                CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rrow, (int)lk, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
             } else if (isLeft) {
-                CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, null, 0, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+                CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, null, 0, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
             }
             return;
         }
@@ -1352,10 +1366,10 @@ public partial class CubeSqlConnection {
                 int rid = matches[m];
                 RecordRow? rrow = rRt.Get(rid);
                 if (rrow == null) { continue; }
-                CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rrow, rid, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+                CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, rrow, rid, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
             }
         } else if (isLeft) {
-            CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, null, 0, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result);
+            CubeSqlConnection.EmitJoinedPair(lrow, lid, lSchema, lAlias, lNameLow, null, 0, rSchema, rAlias, rNameLow, postPreds, sel, hasAgg, prms, limit, offset, ref seen, ref emitted, aggSum, aggCnt, result, joinOrders, sortCells, sortTexts, sortKinds, sortInts, sortFlts, sortStrs);
         }
     }
 
@@ -1363,7 +1377,9 @@ public partial class CubeSqlConnection {
         RecordRow lrow, int lid, RecordSchema lSchema, string lAlias, string lNameLow,
         RecordRow? rrow, int rid, RecordSchema rSchema, string rAlias, string rNameLow,
         List<CubeSqlPred> postPreds, List<CubeSqlSelectItem> sel, bool hasAgg, DbParams prms,
-        int limit, int offset, ref int seen, ref int emitted, long[] aggSum, long[] aggCnt, DbResult result) {
+        int limit, int offset, ref int seen, ref int emitted, long[] aggSum, long[] aggCnt, DbResult result,
+        List<CubeSqlOrderItem>? joinOrders, List<List<DbCell>>? sortCells, List<List<string>>? sortTexts,
+        List<int>? sortKinds, List<long>? sortInts, List<double>? sortFlts, List<string>? sortStrs) {
         // 校验跨表/右表 WHERE 谓词
         for (int i = 0; i < postPreds.Count; i = i + 1) {
             CubeSqlPred p = postPreds[i];
@@ -1447,8 +1463,137 @@ public partial class CubeSqlConnection {
                 }
             }
         }
-        result.AddRowCells(cells, texts);
+        if (sortCells != null && joinOrders != null) {
+            sortCells.Add(cells);
+            sortTexts!.Add(texts);
+            for (int oi = 0; oi < joinOrders.Count; oi = oi + 1) {
+                CubeSqlOrderItem ord = joinOrders[oi];
+                string oq = CubeSqlParser.AsciiLower(ord.tableQual);
+                bool useRight = (oq.Length > 0 && (oq == rAlias || oq == rNameLow)) || (oq.Length == 0 && lSchema.FindColumn(ord.colName) == null && (rSchema.FindColumn(ord.colName) != null || CubeSqlConnection.IsRowIdCol(ord.colName)));
+                RecordRow? srcRow = useRight ? rrow : lrow;
+                int srcId = useRight ? rid : lid;
+                RecordSchema srcSchema = useRight ? rSchema : lSchema;
+                int kKind = 0;
+                long kInt = 0L;
+                double kFlt = 0.0;
+                string kStr = "";
+                if (srcRow != null) {
+                    RecordColumn? rc = srcSchema.FindColumn(ord.colName);
+                    if (rc == null && CubeSqlConnection.IsRowIdCol(ord.colName)) {
+                        kKind = 1;
+                        kInt = (long)srcId;
+                    } else if (rc != null && !srcRow.IsNullCol(rc.colIndex)) {
+                        if (rc.dataType == RecordDataType.Int64) { kKind = 1; kInt = srcRow.GetInt64Fast(rc); }
+                        else if (rc.dataType == RecordDataType.Int32) { kKind = 1; kInt = (long)srcRow.GetInt32Fast(rc); }
+                        else if (rc.dataType == RecordDataType.Bool) { kKind = 1; kInt = srcRow.GetBool(rc.name) ? 1L : 0L; }
+                        else if (rc.dataType == RecordDataType.Float64) { kKind = 2; kFlt = srcRow.GetFloat64(rc.name); }
+                        else if (rc.dataType == RecordDataType.Float32) { kKind = 2; kFlt = (double)srcRow.GetFloat32(rc.name); }
+                        else { kKind = 3; kStr = srcRow.GetStr(rc.name); }
+                    }
+                }
+                sortKinds!.Add(kKind);
+                sortInts!.Add(kInt);
+                sortFlts!.Add(kFlt);
+                sortStrs!.Add(kStr);
+            }
+        } else {
+            result.AddRowCells(cells, texts);
+        }
         emitted = emitted + 1;
         seen = seen + 1;
+    }
+
+    private static int CompareJoinSortRows(
+        int rowA, int rowB, int nOrd, List<CubeSqlOrderItem> joinOrders,
+        List<int> sortKinds, List<long> sortInts, List<double> sortFlts, List<string> sortStrs) {
+        int baseA = rowA * nOrd;
+        int baseB = rowB * nOrd;
+        for (int oi = 0; oi < nOrd; oi = oi + 1) {
+            int ka = sortKinds[baseA + oi];
+            int kb = sortKinds[baseB + oi];
+            int cmp = 0;
+            if (ka == 0 && kb == 0) {
+                cmp = 0;
+            } else if (ka == 0) {
+                cmp = -1;
+            } else if (kb == 0) {
+                cmp = 1;
+            } else if (ka == 1 && kb == 1) {
+                long va = sortInts[baseA + oi];
+                long vb = sortInts[baseB + oi];
+                cmp = va < vb ? -1 : (va > vb ? 1 : 0);
+            } else if (ka == 2 && kb == 2) {
+                double va = sortFlts[baseA + oi];
+                double vb = sortFlts[baseB + oi];
+                cmp = va < vb ? -1 : (va > vb ? 1 : 0);
+            } else {
+                cmp = string.CompareOrdinal(sortStrs[baseA + oi], sortStrs[baseB + oi]);
+            }
+            if (cmp != 0) {
+                return joinOrders[oi].desc ? -cmp : cmp;
+            }
+        }
+        return 0;
+    }
+
+    private static void FinalizeJoinOrderBy(
+        DbResult result, List<CubeSqlOrderItem> joinOrders,
+        List<List<DbCell>> sortCells, List<List<string>> sortTexts,
+        List<int> sortKinds, List<long> sortInts, List<double> sortFlts, List<string> sortStrs,
+        int limit, int offset) {
+        int nRows = sortCells.Count;
+        if (nRows == 0) { return; }
+        int nOrd = joinOrders.Count;
+        int[] idx = new int[nRows];
+        for (int i = 0; i < nRows; i = i + 1) { idx[i] = i; }
+        if (nRows > 1) {
+            int[] loStack = new int[64];
+            int[] hiStack = new int[64];
+            int sp = 0;
+            loStack[sp] = 0;
+            hiStack[sp] = nRows - 1;
+            sp = 1;
+            while (sp > 0) {
+                sp = sp - 1;
+                int lo = loStack[sp];
+                int hi = hiStack[sp];
+                while (hi - lo > 12) {
+                    int mid = lo + ((hi - lo) >> 1);
+                    int pivot = idx[mid];
+                    int i = lo;
+                    int j = hi;
+                    while (i <= j) {
+                        while (CubeSqlConnection.CompareJoinSortRows(idx[i], pivot, nOrd, joinOrders, sortKinds, sortInts, sortFlts, sortStrs) < 0) { i = i + 1; }
+                        while (CubeSqlConnection.CompareJoinSortRows(idx[j], pivot, nOrd, joinOrders, sortKinds, sortInts, sortFlts, sortStrs) > 0) { j = j - 1; }
+                        if (i <= j) {
+                            int ti = idx[i]; idx[i] = idx[j]; idx[j] = ti;
+                            i = i + 1; j = j - 1;
+                        }
+                    }
+                    if (j - lo < hi - i) {
+                        if (i < hi) { loStack[sp] = i; hiStack[sp] = hi; sp = sp + 1; }
+                        hi = j;
+                    } else {
+                        if (lo < j) { loStack[sp] = lo; hiStack[sp] = j; sp = sp + 1; }
+                        lo = i;
+                    }
+                }
+                for (int a = lo + 1; a <= hi; a = a + 1) {
+                    int ki = idx[a];
+                    int b = a - 1;
+                    while (b >= lo && CubeSqlConnection.CompareJoinSortRows(idx[b], ki, nOrd, joinOrders, sortKinds, sortInts, sortFlts, sortStrs) > 0) {
+                        idx[b + 1] = idx[b];
+                        b = b - 1;
+                    }
+                    idx[b + 1] = ki;
+                }
+            }
+        }
+        int emitted = 0;
+        for (int i = offset; i < nRows; i = i + 1) {
+            if (limit >= 0 && emitted >= limit) { break; }
+            result.AddRowCells(sortCells[idx[i]], sortTexts[idx[i]]);
+            emitted = emitted + 1;
+        }
     }
 }

@@ -10,6 +10,7 @@ namespace Zan.Cube;
 // - 两阶段预校验：先跨全表校验 MVCC 行版本冲突与唯一索引约束，任意一表冲突则全库零写入回滚；
 // - 统一库级 WAL（.tx.zwal）：单帧 CRC32 覆盖全部参与表变更，落盘即提交点，崩溃重启自动跨表恢复。
 public class CubeDbTx {
+    internal static const int STAGED_ID_BASE = 1073741824;
     internal ZanDatabase db;
     public bool readOnly;
     public bool committed;
@@ -48,10 +49,14 @@ public class CubeDbTx {
     public RecordRow? Get(string tableName, int id) {
         if (this.aborted) { throw new InvalidOperationException("database transaction is aborted"); }
         CubeDbTableStage? st = this.EnsureStage(tableName);
+        if (id >= CubeDbTx.STAGED_ID_BASE) {
+            RecordRow stagedRow;
+            if (st!.insertedById != null && st!.insertedById.TryGetValue(id, out stagedRow)) { return stagedRow; }
+            return null;
+        }
         if (st!.deletes != null && st!.deletes.Contains(id)) { return null; }
         RecordRow local;
         if (st!.updates != null && st!.updates.TryGetValue(id, out local)) { return local; }
-        if (st!.insertedById != null && st!.insertedById.TryGetValue(id, out local)) { return local; }
         return st!.table.GetAtSeq(id, st!.readSeq);
     }
 

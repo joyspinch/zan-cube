@@ -21,7 +21,7 @@ internal class CubeDbTableStage {
         this.tableName = tableName;
         this.table = table;
         this.readSeq = readSeq;
-        this.nextStagedId = (table != null ? table.totalRows : 0) + 1;
+        this.nextStagedId = CubeDbTx.STAGED_ID_BASE;
         this.updates = readOnly ? null : new Dictionary<int, RecordRow>();
         this.deletes = readOnly ? null : new HashSet<int>();
         this.inserts = readOnly ? null : new List<RecordRow>();

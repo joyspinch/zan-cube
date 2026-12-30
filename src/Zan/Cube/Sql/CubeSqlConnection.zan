@@ -14,6 +14,7 @@ internal class CubeSharedDbEntry {
     public int groupCount;
     public int noneCount;
     public AtomicInt metaVersion;
+    public AtomicInt writeVersion;
     public object sqlCommitLock;
     public Dict<string, CubeSqlConnection> uncommittedTables;
 
@@ -25,6 +26,7 @@ internal class CubeSharedDbEntry {
         this.groupCount = 0;
         this.noneCount = 0;
         this.metaVersion = new AtomicInt(1);
+        this.writeVersion = new AtomicInt(1);
         this.sqlCommitLock = new object();
         this.uncommittedTables = new Dict<string, CubeSqlConnection>();
     }
@@ -119,6 +121,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private string bulkTableName;
     private List<RecordRow>? bulkRows;
     private int bulkBaseTotalRows;
+    private int bulkBaseWriteVersion;
     private int durMode;
     private long lastInsertId;
     private int lastChanges;
@@ -151,6 +154,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.bulkTableName = "";
         this.bulkRows = null;
         this.bulkBaseTotalRows = 0;
+        this.bulkBaseWriteVersion = 0;
         this.durMode = RecordTable.DUR_SYNC;
         this.lastInsertId = 0L;
         this.lastChanges = 0;
@@ -274,17 +278,41 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         d.kv!.Checkpoint();
     }
 
+    private void EnsureAllCommittedTablesOpenedLocked() {
+        ZanDatabase? d = this.db;
+        if (d == null) { return; }
+        List<string> allTables = d.ListRecordTables();
+        CubeSharedDbEntry? se = this.sharedEntry;
+        for (int i = 0; i < allTables.Count; i = i + 1) {
+            string tn = allTables[i];
+            if (this.IsTableDroppedInTxLocked(tn)) { continue; }
+            if (se != null && se.IsTableHiddenFromConn(tn, this)) { continue; }
+            if (!this.tableCache.ContainsKey(tn)) {
+                RecordTable rt = d.GetRecordTable(tn);
+                if (rt != null && rt.IsOpen()) {
+                    int eff = this.GetEffectiveSharedDurModeLocked();
+                    if (eff != RecordTable.DUR_SYNC) {
+                        rt.SetDurability(eff, 1024);
+                    }
+                    this.tableCache[tn] = rt;
+                }
+            }
+        }
+    }
+
     public void BeginTransaction() {
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
             if (this.inTxn) { return; }
             this.inTxn = true;
             this.activeTxHasOps = false;
+            this.EnsureAllCommittedTablesOpenedLocked();
             this.activeTx = this.db!.BeginDbTransaction();
             this.bulkTable = null;
             this.bulkTableName = "";
             this.bulkRows = null;
             this.bulkBaseTotalRows = 0;
+            this.bulkBaseWriteVersion = 0;
             this.txnCreatedTables = null;
             this.txnDroppedTables = null;
             this.txnIdMax = null;
@@ -459,6 +487,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.txnDisableDenseTables = null;
             this.txnPendingUniqueKeys = null;
             this.bulkBaseTotalRows = 0;
+            this.bulkBaseWriteVersion = 0;
             this.planCache.Clear();
             this.tableCache.Clear();
             this.pkColsCache.Clear();
@@ -577,6 +606,15 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             se.metaVersion.Store(next);
         }
         this.seenMetaVersion = next;
+    }
+
+    private void BumpSharedWriteVersionLocked() {
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se == null) { return; }
+        lock (CubeSqlConnection.registryLock) {
+            int next = (int)se.writeVersion.Load() + 1;
+            se.writeVersion.Store(next);
+        }
     }
 
     private bool IsTableDroppedInTxLocked(string name) {
@@ -809,6 +847,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.bulkTable = null;
         this.bulkTableName = "";
         this.bulkBaseTotalRows = 0;
+        this.bulkBaseWriteVersion = 0;
         this.idMaxCache.Clear();
         this.idDenseCache.Clear();
         this.colMetaCache.Clear();
@@ -850,11 +889,12 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         List<RecordRow>? br = this.bulkRows;
         string btName = this.bulkTableName;
         int baseRows = this.bulkBaseTotalRows;
+        int baseWriteVer = this.bulkBaseWriteVersion;
 
         if (!this.activeTxHasOps && bt != null && br != null && br.Count > 0) {
-            // 纯单表批量插入事务快路径：在全局提交锁下核验并发写入冲突，无冲突直走 256 KiB 分块 AddBulk！
+            // 纯单表批量插入事务快路径：在全局提交锁下核验并发写入冲突（含同行数 UPDATE），无冲突直走 256 KiB 分块 AddBulk！
             CubeDbTx? emptyTx = this.activeTx;
-            if (bt.TotalRows() != baseRows || (pendingUniq != null && pendingUniq.Count > 0)) {
+            if (this.sharedEntry == null || (int)this.sharedEntry!.writeVersion.Load() != baseWriteVer || bt.TotalRows() != baseRows || (pendingUniq != null && pendingUniq.Count > 0)) {
                 try {
                     this.ValidateRowsAgainstCommittedLocked(bt, btName, bt.Schema(), br, null, pendingUniq);
                 } catch (Exception ex) {
@@ -867,10 +907,12 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 this.activeTx = null;
             }
             int _added = bt.AddBulk(br);
+            this.BumpSharedWriteVersionLocked();
             this.bulkRows = null;
             this.bulkTable = null;
             this.bulkTableName = "";
             this.bulkBaseTotalRows = 0;
+            this.bulkBaseWriteVersion = 0;
             this.FinalizeCommitMetaAndDdlLocked(created, dropped, idMaxMap, disableDense, pendingUniq, holdingCommitLock);
             return;
         }
@@ -880,6 +922,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.activeTx = null;
         this.activeTxHasOps = false;
         this.bulkBaseTotalRows = 0;
+        this.bulkBaseWriteVersion = 0;
 
         if (tx != null) {
             try {
@@ -918,6 +961,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 this.lastError = "transaction conflict";
                 throw new DbException("database transaction conflict", 5, DbProvider.SQLite);
             }
+            this.BumpSharedWriteVersionLocked();
         } else if (pendingUniq != null && pendingUniq.Count > 0) {
             try {
                 this.ValidatePendingUniqueIndexesForCommitLocked(null, pendingUniq);
@@ -936,6 +980,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.bulkTable = null;
         this.bulkTableName = "";
         this.bulkBaseTotalRows = 0;
+        this.bulkBaseWriteVersion = 0;
         this.txnDroppedTables = null;
         this.txnIdMax = null;
         this.txnDisableDenseTables = null;
