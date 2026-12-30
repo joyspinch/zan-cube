@@ -335,8 +335,12 @@ public partial class CubeSqlConnection {
                 this.bulkTable = null;
                 this.bulkTableName = "";
                 this.bulkRows = null;
+                this.bulkBaseTotalRows = 0;
                 this.txnCreatedTables = null;
                 this.txnDroppedTables = null;
+                this.txnIdMax = null;
+                this.txnDisableDenseTables = null;
+                this.txnPendingUniqueKeys = null;
             }
             return 0;
         }
@@ -430,7 +434,22 @@ public partial class CubeSqlConnection {
     }
 
     private void SetTableIdDenseLocked(string tableName, bool dense) {
+        this.SetTableIdDenseCoreLocked(tableName, dense, !this.inTxn);
+    }
+
+    private void SetTableIdDenseCoreLocked(string tableName, bool dense, bool persistNow) {
         this.idDenseCache[tableName] = dense;
+        if (!persistNow && this.inTxn && !dense) {
+            if (this.txnDisableDenseTables == null) {
+                this.txnDisableDenseTables = new List<string>();
+            }
+            bool exists = false;
+            for (int i = 0; i < this.txnDisableDenseTables!.Count; i = i + 1) {
+                if (this.txnDisableDenseTables![i] == tableName) { exists = true; break; }
+            }
+            if (!exists) { this.txnDisableDenseTables!.Add(tableName); }
+            return;
+        }
         this.db!.kv!.Put("__sql_id_dense:" + tableName, dense ? "1" : "0");
         this.BumpSharedMetaVersionLocked();
     }
@@ -492,11 +511,21 @@ public partial class CubeSqlConnection {
     }
 
     private long GetTableIdMaxLocked(string tableName, RecordTable rt) {
+        long v = 0L;
         long cached;
-        if (this.idMaxCache.TryGetValue(tableName, out cached)) { return cached; }
-        string raw = this.db!.kv!.Get("__sql_id_max:" + tableName);
-        long v = (raw != null && raw.Length > 0) ? Convert.ToInt64(raw) : (long)rt.TotalRows();
-        this.idMaxCache[tableName] = v;
+        if (this.idMaxCache.TryGetValue(tableName, out cached)) {
+            v = cached;
+        } else {
+            string raw = this.db!.kv!.Get("__sql_id_max:" + tableName);
+            v = (raw != null && raw.Length > 0) ? Convert.ToInt64(raw) : (long)rt.TotalRows();
+            this.idMaxCache[tableName] = v;
+        }
+        if (this.inTxn && this.txnIdMax != null) {
+            long txMax;
+            if (this.txnIdMax!.TryGetValue(tableName, out txMax) && txMax > v) {
+                v = txMax;
+            }
+        }
         return v;
     }
 
@@ -505,7 +534,21 @@ public partial class CubeSqlConnection {
         bool has = this.idMaxCache.TryGetValue(tableName, out cur);
         if (!has || idVal > cur) {
             this.idMaxCache[tableName] = idVal;
-            if (persistNow) {
+        }
+        if (this.inTxn) {
+            if (this.txnIdMax == null) {
+                this.txnIdMax = new Dict<string, long>();
+            }
+            long prevTx = 0L;
+            if (!this.txnIdMax!.TryGetValue(tableName, out prevTx) || idVal > prevTx) {
+                this.txnIdMax![tableName] = idVal;
+            }
+            return;
+        }
+        if (persistNow) {
+            string raw = this.db!.kv!.Get("__sql_id_max:" + tableName);
+            long committed = (raw != null && raw.Length > 0) ? Convert.ToInt64(raw) : 0L;
+            if (idVal > committed) {
                 this.db!.kv!.Put("__sql_id_max:" + tableName, Convert.ToString(idVal));
                 this.BumpSharedMetaVersionLocked();
             }
@@ -626,10 +669,24 @@ public partial class CubeSqlConnection {
             this.lastError = "cannot recreate dropped table in same transaction: " + plan.tableName;
             throw new DbException(this.lastError!, 1, DbProvider.SQLite);
         }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null && se.IsTableHiddenFromConn(plan.tableName, this)) {
+            this.lastError = "database is locked: " + plan.tableName;
+            throw new DbException(this.lastError!, 5, DbProvider.SQLite);
+        }
         if (this.TableExistsLocked(plan.tableName)) {
             if (plan.ifNotExists) { return; }
             this.lastError = "table already exists: " + plan.tableName;
             throw new DbException("table already exists: " + plan.tableName, 1, DbProvider.SQLite);
+        }
+        if (this.inTxn) {
+            this.db!.kv!.Put("__sql_uncommitted_tbl:" + plan.tableName, "1");
+            this.db!.kv!.Checkpoint();
+            if (se != null) {
+                lock (se.sqlCommitLock) {
+                    se.uncommittedTables[plan.tableName] = this;
+                }
+            }
         }
         RecordSchema schema = new RecordSchema();
         List<CubeSqlColDef>? defs = plan.colDefs;
@@ -698,7 +755,7 @@ public partial class CubeSqlConnection {
             this.db!.kv!.Put("__sql_int_pk:" + plan.tableName, intPkCol);
             this.intPkColCache[plan.tableName] = intPkCol;
         }
-        this.SetTableIdDenseLocked(plan.tableName, isDenseIdPk);
+        this.SetTableIdDenseCoreLocked(plan.tableName, isDenseIdPk, true);
         this.idMaxCache[plan.tableName] = 0L;
         this.hasNullsCache[plan.tableName] = false;
 
@@ -937,28 +994,63 @@ public partial class CubeSqlConnection {
             throw new DbException("no such column: " + plan.indexCol, 1, DbProvider.SQLite);
         }
         if (plan.isUniqueIndex) {
-            Dict<string, bool> seen = new Dict<string, bool>();
-            bool hasDup = false;
-            rt.ScanZeroAlloc((int _id, RecordRow row) => {
-                if (row.IsNullCol(col.colIndex)) { return true; }
-                string k = col.dataType == RecordDataType.Int64 ? Convert.ToString(row.GetInt64Fast(col))
-                    : (col.dataType == RecordDataType.Int32 ? Convert.ToString(row.GetInt32Fast(col)) : row.GetStr(col.name));
-                if (seen.ContainsKey(k)) { hasDup = true; return false; }
-                seen[k] = true;
-                return true;
-            });
-            if (hasDup) {
-                this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + col.name;
-                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            if (this.inTxn) {
+                this.FlushBulkToActiveTxLocked();
+                Dict<string, bool> seen = new Dict<string, bool>();
+                bool hasDup = false;
+                if (this.activeTx != null) {
+                    this.activeTx!.ScanVisible(plan.tableName, (int _id, RecordRow row) => {
+                        if (row.IsNullCol(col.colIndex)) { return true; }
+                        string k = CubeSqlConnection.ColValueKey(row, col);
+                        if (seen.ContainsKey(k)) { hasDup = true; return false; }
+                        seen[k] = true;
+                        return true;
+                    });
+                } else {
+                    rt.ScanZeroAlloc((int _id, RecordRow row) => {
+                        if (row.IsNullCol(col.colIndex)) { return true; }
+                        string k = CubeSqlConnection.ColValueKey(row, col);
+                        if (seen.ContainsKey(k)) { hasDup = true; return false; }
+                        seen[k] = true;
+                        return true;
+                    });
+                }
+                if (hasDup) {
+                    this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + col.name;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+                List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(plan.tableName);
+                CubeSqlColMeta? m = CubeSqlConnection.FindColMeta(metas, col.name);
+                if (m == null) {
+                    m = new CubeSqlColMeta(col.name);
+                    metas.Add(m);
+                }
+                m.isUnique = true;
+                this.colMetaCache[plan.tableName] = metas;
+                if (this.txnPendingUniqueKeys == null) {
+                    this.txnPendingUniqueKeys = new List<string>();
+                }
+                string entry = plan.tableName + "\x1f" + col.name;
+                bool dupPending = false;
+                for (int pi = 0; pi < this.txnPendingUniqueKeys!.Count; pi = pi + 1) {
+                    if (this.txnPendingUniqueKeys![pi] == entry) { dupPending = true; break; }
+                }
+                if (!dupPending) { this.txnPendingUniqueKeys!.Add(entry); }
+                if (col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Int32) {
+                    rt.EnsurePagedIndex(col.name, 8L * 1024L * 1024L);
+                } else {
+                    rt.EnsureIndex(col.name);
+                }
+                return;
             }
-            List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(plan.tableName);
-            CubeSqlColMeta? m = CubeSqlConnection.FindColMeta(metas, col.name);
-            if (m == null) {
-                m = new CubeSqlColMeta(col.name);
-                metas.Add(m);
+            CubeSharedDbEntry? se = this.sharedEntry;
+            if (se != null) {
+                lock (se.sqlCommitLock) {
+                    this.ExecCreateUniqueIndexAutoCommitLocked(rt, plan.tableName, col);
+                }
+            } else {
+                this.ExecCreateUniqueIndexAutoCommitLocked(rt, plan.tableName, col);
             }
-            m.isUnique = true;
-            this.SaveTableColMetaLocked(plan.tableName, metas);
         }
         if (col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Int32) {
             rt.EnsurePagedIndex(col.name, 8L * 1024L * 1024L);
@@ -966,6 +1058,30 @@ public partial class CubeSqlConnection {
             rt.EnsureIndex(col.name);
         }
         this.BumpSharedMetaVersionLocked();
+    }
+
+    private void ExecCreateUniqueIndexAutoCommitLocked(RecordTable rt, string tableName, RecordColumn col) {
+        Dict<string, bool> seen = new Dict<string, bool>();
+        bool hasDup = false;
+        rt.ScanZeroAlloc((int _id, RecordRow row) => {
+            if (row.IsNullCol(col.colIndex)) { return true; }
+            string k = CubeSqlConnection.ColValueKey(row, col);
+            if (seen.ContainsKey(k)) { hasDup = true; return false; }
+            seen[k] = true;
+            return true;
+        });
+        if (hasDup) {
+            this.lastError = "UNIQUE constraint failed: " + tableName + "." + col.name;
+            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+        }
+        List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(tableName);
+        CubeSqlColMeta? m = CubeSqlConnection.FindColMeta(metas, col.name);
+        if (m == null) {
+            m = new CubeSqlColMeta(col.name);
+            metas.Add(m);
+        }
+        m.isUnique = true;
+        this.SaveTableColMetaLocked(tableName, metas);
     }
 
     private void ValidateRowConstraintsLocked(
@@ -1020,7 +1136,17 @@ public partial class CubeSqlConnection {
     }
 
     private int ExecInsertLocked(CubeSqlPlan plan, DbParams prms) {
-        RecordTable rt = this.RequireTableLocked(plan.tableName);
+        if (!this.inTxn && this.sharedEntry != null) {
+            lock (this.sharedEntry!.sqlCommitLock) {
+                return this.ExecInsertCoreLocked(plan, prms, true);
+            }
+        }
+        return this.ExecInsertCoreLocked(plan, prms, false);
+    }
+
+    private int ExecInsertCoreLocked(CubeSqlPlan plan, DbParams prms, bool holdingCommitLock) {
+        if (holdingCommitLock) { this.SyncSharedMetaCacheLocked(); }
+        RecordTable rt = this.RequireTableInternalLocked(plan.tableName, holdingCommitLock);
         RecordSchema schema = rt.Schema();
         List<List<CubeSqlVal>>? vrows = plan.insertRows;
         if (vrows == null || vrows.Count == 0) { return 0; }
@@ -1357,12 +1483,12 @@ public partial class CubeSqlConnection {
             if (this.inTxn && this.bulkRows != null && this.bulkRows!.Count > 0) {
                 this.FlushBulkToActiveTxLocked();
             }
-            this.SetTableIdDenseLocked(plan.tableName, false);
+            this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
             idDense = false;
             hasNonDensePk = true;
             canBufferBulk = false;
             canAutoBatch = false;
-            if (intPkCol != null) {
+            if (!this.inTxn && intPkCol != null) {
                 rt.EnsurePagedIndex(intPkCol.name, 8L * 1024L * 1024L);
             }
         }
@@ -1384,7 +1510,7 @@ public partial class CubeSqlConnection {
                 }
                 if (hasAssignedIntPk) {
                     this.lastInsertId = assignedIntPk;
-                    this.UpdateTableIdMaxLocked(plan.tableName, assignedIntPk, !idDense);
+                    this.UpdateTableIdMaxLocked(plan.tableName, assignedIntPk, !this.inTxn && !idDense);
                 }
                 inserted = inserted + 1;
                 continue;
@@ -1398,7 +1524,7 @@ public partial class CubeSqlConnection {
                     rt.Update(replaceHitId, row);
                 }
                 this.lastInsertId = hasAssignedIntPk ? assignedIntPk : (long)replaceHitId;
-                if (hasAssignedIntPk) { this.UpdateTableIdMaxLocked(plan.tableName, assignedIntPk, !idDense); }
+                if (hasAssignedIntPk) { this.UpdateTableIdMaxLocked(plan.tableName, assignedIntPk, !this.inTxn && !idDense); }
                 inserted = inserted + 1;
                 continue;
             }
@@ -1411,6 +1537,7 @@ public partial class CubeSqlConnection {
                     this.bulkRows = curBr;
                     this.bulkTable = rt;
                     this.bulkTableName = plan.tableName;
+                    this.bulkBaseTotalRows = rt.TotalRows();
                 }
                 curBr.Add(row);
                 long lid = hasAssignedIntPk ? assignedIntPk : (long)(rt.TotalRows() + curBr.Count);
@@ -1522,13 +1649,27 @@ public partial class CubeSqlConnection {
     }
 
     private int ExecUpdateLocked(CubeSqlPlan plan, DbParams prms) {
-        RecordTable rt = this.RequireTableLocked(plan.tableName);
+        if (!this.inTxn && this.sharedEntry != null) {
+            lock (this.sharedEntry!.sqlCommitLock) {
+                return this.ExecUpdateCoreLocked(plan, prms, true);
+            }
+        }
+        return this.ExecUpdateCoreLocked(plan, prms, false);
+    }
+
+    private int ExecUpdateCoreLocked(CubeSqlPlan plan, DbParams prms, bool holdingCommitLock) {
+        if (holdingCommitLock) { this.SyncSharedMetaCacheLocked(); }
+        RecordTable rt = this.RequireTableInternalLocked(plan.tableName, holdingCommitLock);
         RecordSchema schema = rt.Schema();
         List<CubeSqlSetItem>? setItems = plan.setItems;
         if (setItems == null || setItems.Count == 0) { return 0; }
 
+        string intPkColName = this.GetTableIntPkColLocked(plan.tableName);
+        RecordColumn? intPkCol = intPkColName.Length > 0 ? schema.FindColumn(intPkColName) : null;
+
         // 严格校验 SET 目标列存在
         bool updatesIdCol = false;
+        bool updatesIntPk = false;
         for (int i = 0; i < setItems.Count; i = i + 1) {
             RecordColumn? sc = schema.FindColumn(setItems[i].colName);
             if (sc == null) {
@@ -1536,6 +1677,7 @@ public partial class CubeSqlConnection {
                 throw new DbException(this.lastError!, 1, DbProvider.SQLite);
             }
             if (CubeSqlParser.AsciiLower(sc.name) == "id") { updatesIdCol = true; }
+            if (intPkCol != null && sc.colIndex == intPkCol.colIndex) { updatesIntPk = true; }
         }
 
         if (this.inTxn) { this.EnsureActiveTxLocked(); }
@@ -1543,7 +1685,7 @@ public partial class CubeSqlConnection {
         bool denseId = this.IsTableIdDenseLocked(plan.tableName);
         List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(plan.tableName);
         List<string> pkCols = this.GetTablePkColsLocked(plan.tableName);
-        bool hasConstraints = metas.Count > 0 || (updatesIdCol && pkCols.Count > 0);
+        bool hasConstraints = metas.Count > 0 || ((updatesIdCol || updatesIntPk) && pkCols.Count > 0);
 
         // O(1) 主键更新快路径：仅限真正的稠密 id 主键，且纵深核验行内实际 id 列值
         if (plan.fastPkEq && plan.fastPkVal != null && this.IsDenseIdFastPathLocked(plan.tableName, schema, plan.fastPkCol)) {
@@ -1551,7 +1693,7 @@ public partial class CubeSqlConnection {
             RecordRow? row = tx != null ? tx.Get(plan.tableName, id) : rt.Get(id);
             bool denseMismatch = false;
             if (row != null && !CubeSqlConnection.VerifyDenseIdRow(row, id, schema)) {
-                this.SetTableIdDenseLocked(plan.tableName, false);
+                this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
                 denseId = false;
                 denseMismatch = true;
             }
@@ -1561,7 +1703,7 @@ public partial class CubeSqlConnection {
                     int sIdx = id - rt.TotalRows() - 1;
                     if (stg != null && sIdx >= 0 && sIdx < stg.Count) {
                         if (!CubeSqlConnection.VerifyDenseIdRow(stg[sIdx], id, schema)) {
-                            this.SetTableIdDenseLocked(plan.tableName, false);
+                            this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
                             denseId = false;
                             denseMismatch = true;
                         } else {
@@ -1569,6 +1711,13 @@ public partial class CubeSqlConnection {
                             CubeSqlConnection.ApplySetItems(cand, schema, setItems, prms);
                             if (hasConstraints) {
                                 this.ValidateRowConstraintsLocked(rt, plan.tableName, schema, cand, metas, pkCols, id, tx);
+                            }
+                            if (updatesIntPk && intPkCol != null && !cand.IsNullCol(intPkCol.colIndex)) {
+                                long newPk = intPkCol.dataType == RecordDataType.Int64 ? cand.GetInt64Fast(intPkCol) : (long)cand.GetInt32Fast(intPkCol);
+                                this.UpdateTableIdMaxLocked(plan.tableName, newPk, !this.inTxn);
+                                if (updatesIdCol && denseId && newPk != (long)id) {
+                                    this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
+                                }
                             }
                             stg[sIdx] = cand;
                             this.lastChanges = 1;
@@ -1585,9 +1734,13 @@ public partial class CubeSqlConnection {
                     if (updatesIdCol && denseId) {
                         RecordColumn? idc = schema.FindColumn("id");
                         if (idc != null && row.GetInt64Fast(idc) != (long)id) {
-                            this.SetTableIdDenseLocked(plan.tableName, false);
-                            rt.EnsurePagedIndex(idc.name, 8L * 1024L * 1024L);
+                            this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
+                            if (!this.inTxn) { rt.EnsurePagedIndex(idc.name, 8L * 1024L * 1024L); }
                         }
+                    }
+                    if (updatesIntPk && intPkCol != null && !row.IsNullCol(intPkCol.colIndex)) {
+                        long newPk = intPkCol.dataType == RecordDataType.Int64 ? row.GetInt64Fast(intPkCol) : (long)row.GetInt32Fast(intPkCol);
+                        this.UpdateTableIdMaxLocked(plan.tableName, newPk, !this.inTxn);
                     }
                     if (tx != null) {
                         tx.Update(plan.tableName, id, row);
@@ -1769,10 +1922,24 @@ public partial class CubeSqlConnection {
             if (idc != null) {
                 for (int i = 0; i < updIds.Count; i = i + 1) {
                     if (updRows[i].GetInt64Fast(idc) != (long)updIds[i]) {
-                        this.SetTableIdDenseLocked(plan.tableName, false);
-                        rt.EnsurePagedIndex(idc.name, 8L * 1024L * 1024L);
+                        this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
+                        if (!this.inTxn) { rt.EnsurePagedIndex(idc.name, 8L * 1024L * 1024L); }
                         break;
                     }
+                }
+            }
+        }
+        if (updatesIntPk && intPkCol != null) {
+            for (int i = 0; i < updRows.Count; i = i + 1) {
+                if (!updRows[i].IsNullCol(intPkCol.colIndex)) {
+                    long newPk = intPkCol.dataType == RecordDataType.Int64 ? updRows[i].GetInt64Fast(intPkCol) : (long)updRows[i].GetInt32Fast(intPkCol);
+                    this.UpdateTableIdMaxLocked(plan.tableName, newPk, !this.inTxn);
+                }
+            }
+            for (int i = 0; i < updStgRows.Count; i = i + 1) {
+                if (!updStgRows[i].IsNullCol(intPkCol.colIndex)) {
+                    long newPk = intPkCol.dataType == RecordDataType.Int64 ? updStgRows[i].GetInt64Fast(intPkCol) : (long)updStgRows[i].GetInt32Fast(intPkCol);
+                    this.UpdateTableIdMaxLocked(plan.tableName, newPk, !this.inTxn);
                 }
             }
         }
@@ -2395,9 +2562,10 @@ public partial class CubeSqlConnection {
                     if (this.TableExistsLocked(filterName)) { matched.Add(filterName); }
                 } else {
                     ZanDatabase d = this.db!;
+                    CubeSharedDbEntry? se2 = this.sharedEntry;
                     for (int t = 0; t < d.recordTables.Count; t = t + 1) {
                         string tn = d.recordTables[t].name;
-                        if (!this.IsTableDroppedInTxLocked(tn)) {
+                        if (!this.IsTableDroppedInTxLocked(tn) && (se2 == null || !se2.IsTableHiddenFromConn(tn, this))) {
                             matched.Add(tn);
                         }
                     }

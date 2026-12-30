@@ -14,6 +14,8 @@ internal class CubeSharedDbEntry {
     public int groupCount;
     public int noneCount;
     public AtomicInt metaVersion;
+    public object sqlCommitLock;
+    public Dict<string, CubeSqlConnection> uncommittedTables;
 
     public CubeSharedDbEntry(ZanDatabase db, string tempDir) {
         this.db = db;
@@ -23,6 +25,22 @@ internal class CubeSharedDbEntry {
         this.groupCount = 0;
         this.noneCount = 0;
         this.metaVersion = new AtomicInt(1);
+        this.sqlCommitLock = new object();
+        this.uncommittedTables = new Dict<string, CubeSqlConnection>();
+    }
+
+    public bool IsTableHiddenFromConnNoLock(string name, CubeSqlConnection conn) {
+        CubeSqlConnection owner;
+        if (this.uncommittedTables.TryGetValue(name, out owner)) {
+            return owner != conn;
+        }
+        return false;
+    }
+
+    public bool IsTableHiddenFromConn(string name, CubeSqlConnection conn) {
+        lock (this.sqlCommitLock) {
+            return this.IsTableHiddenFromConnNoLock(name, conn);
+        }
     }
 
     public int EffectiveDurMode() {
@@ -94,9 +112,13 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private bool activeTxHasOps;
     private List<string>? txnCreatedTables;
     private List<string>? txnDroppedTables;
+    private Dict<string, long>? txnIdMax;
+    private List<string>? txnDisableDenseTables;
+    private List<string>? txnPendingUniqueKeys;
     private RecordTable? bulkTable;
     private string bulkTableName;
     private List<RecordRow>? bulkRows;
+    private int bulkBaseTotalRows;
     private int durMode;
     private long lastInsertId;
     private int lastChanges;
@@ -122,9 +144,13 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.activeTxHasOps = false;
         this.txnCreatedTables = null;
         this.txnDroppedTables = null;
+        this.txnIdMax = null;
+        this.txnDisableDenseTables = null;
+        this.txnPendingUniqueKeys = null;
         this.bulkTable = null;
         this.bulkTableName = "";
         this.bulkRows = null;
+        this.bulkBaseTotalRows = 0;
         this.durMode = RecordTable.DUR_SYNC;
         this.lastInsertId = 0L;
         this.lastChanges = 0;
@@ -191,6 +217,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 ZanDatabase opened = (password != null && password.Length > 0)
                     ? ZanDatabase.Open(key, password)
                     : ZanDatabase.Open(key);
+                CubeSqlConnection.CleanupUncommittedTablesOnOpen(opened);
                 CubeSharedDbEntry createdEntry = new CubeSharedDbEntry(opened, tempDir);
                 map[key] = createdEntry;
                 target = opened;
@@ -224,6 +251,29 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         return this.lastError!;
     }
 
+    private static void CleanupUncommittedTablesOnOpen(ZanDatabase d) {
+        if (d.kv == null) { return; }
+        List<KvEntry> entries = new List<KvEntry>();
+        int n = d.kv!.ScanPrefix("__sql_uncommitted_tbl:", 0, entries);
+        if (n <= 0) { return; }
+        string prefix = "__sql_uncommitted_tbl:";
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            string k = entries[i].key;
+            if (k.Length <= prefix.Length) { continue; }
+            string tname = k.Substring(prefix.Length);
+            d.kv!.Delete("__sql_pk:" + tname);
+            d.kv!.Delete("__sql_has_id:" + tname);
+            d.kv!.Delete("__sql_int_pk:" + tname);
+            d.kv!.Delete("__sql_id_dense:" + tname);
+            d.kv!.Delete("__sql_id_max:" + tname);
+            d.kv!.Delete("__sql_meta:" + tname);
+            d.kv!.Delete("__sql_has_nulls:" + tname);
+            d.kv!.Delete(k);
+            d.DropRecordTable(tname);
+        }
+        d.kv!.Checkpoint();
+    }
+
     public void BeginTransaction() {
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
@@ -234,8 +284,12 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.bulkTable = null;
             this.bulkTableName = "";
             this.bulkRows = null;
+            this.bulkBaseTotalRows = 0;
             this.txnCreatedTables = null;
             this.txnDroppedTables = null;
+            this.txnIdMax = null;
+            this.txnDisableDenseTables = null;
+            this.txnPendingUniqueKeys = null;
         }
     }
 
@@ -401,6 +455,10 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.db = null;
             this.sharedEntry = null;
             this.txnDroppedTables = null;
+            this.txnIdMax = null;
+            this.txnDisableDenseTables = null;
+            this.txnPendingUniqueKeys = null;
+            this.bulkBaseTotalRows = 0;
             this.planCache.Clear();
             this.tableCache.Clear();
             this.pkColsCache.Clear();
@@ -531,7 +589,21 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     }
 
     private void PhysicalDropTableLocked(string name) {
+        this.PhysicalDropTableCoreLocked(name, false);
+    }
+
+    private void PhysicalDropTableCoreLocked(string name, bool holdingCommitLock) {
         this.ClearTableMetaCachesLocked(name);
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            if (holdingCommitLock) {
+                se.uncommittedTables.Remove(name);
+            } else {
+                lock (se.sqlCommitLock) {
+                    se.uncommittedTables.Remove(name);
+                }
+            }
+        }
         if (this.db != null && this.db!.kv != null) {
             this.db!.kv!.Delete("__sql_pk:" + name);
             this.db!.kv!.Delete("__sql_has_id:" + name);
@@ -540,22 +612,256 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.db!.kv!.Delete("__sql_id_max:" + name);
             this.db!.kv!.Delete("__sql_meta:" + name);
             this.db!.kv!.Delete("__sql_has_nulls:" + name);
+            this.db!.kv!.Delete("__sql_uncommitted_tbl:" + name);
             this.db!.DropRecordTable(name);
         }
         this.BumpSharedMetaVersionLocked();
     }
 
+    private List<CubeSqlColMeta> LoadFreshCommittedColMetaLocked(string tableName) {
+        this.colMetaCache.Remove(tableName);
+        return this.GetTableColMetaLocked(tableName);
+    }
+
+    private List<CubeSqlColMeta> BuildEffectiveCommitMetasLocked(string tableName, List<string>? pendingUniq) {
+        List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(tableName);
+        if (pendingUniq != null) {
+            for (int i = 0; i < pendingUniq.Count; i = i + 1) {
+                List<string> parts = pendingUniq[i].Split("\x1f");
+                if (parts.Count >= 2 && parts[0] == tableName) {
+                    CubeSqlColMeta? m = CubeSqlConnection.FindColMeta(metas, parts[1]);
+                    if (m == null) {
+                        m = new CubeSqlColMeta(parts[1]);
+                        metas.Add(m);
+                    }
+                    m.isUnique = true;
+                }
+            }
+        }
+        return metas;
+    }
+
+    private void ValidateRowsAgainstCommittedLocked(
+        RecordTable rt, string tableName, RecordSchema schema,
+        List<RecordRow> candRows, Dict<int, bool>? excludeSet,
+        List<string>? pendingUniq) {
+        if (candRows.Count == 0) { return; }
+        this.pkColsCache.Remove(tableName);
+        List<string> pkCols = this.GetTablePkColsLocked(tableName);
+        List<CubeSqlColMeta> metas = this.BuildEffectiveCommitMetasLocked(tableName, pendingUniq);
+        bool hasAnyUnique = false;
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (metas[i].isUnique) { hasAnyUnique = true; break; }
+        }
+        if (pkCols.Count == 0 && !hasAnyUnique) { return; }
+
+        for (int r = 0; r < candRows.Count; r = r + 1) {
+            RecordRow row = candRows[r];
+            if (pkCols.Count > 0) {
+                int pkHit = this.FindExistingRowByPkLocked(rt, tableName, schema, row, pkCols, null, 0, excludeSet);
+                if (pkHit > 0) {
+                    this.lastError = "UNIQUE constraint failed: " + tableName;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+            if (hasAnyUnique) {
+                for (int mi = 0; mi < metas.Count; mi = mi + 1) {
+                    CubeSqlColMeta cm = metas[mi];
+                    if (!cm.isUnique) { continue; }
+                    RecordColumn? col = schema.FindColumn(cm.name);
+                    if (col == null || row.IsNullCol(col.colIndex)) { continue; }
+                    int uHit = this.FindExistingRowByColLocked(rt, tableName, col, row, 0, null, excludeSet);
+                    if (uHit > 0) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + col.name;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+            }
+        }
+    }
+
+    private void ValidatePendingUniqueIndexesForCommitLocked(CubeDbTx? tx, List<string>? pendingUniq) {
+        if (pendingUniq == null || pendingUniq.Count == 0) { return; }
+        for (int i = 0; i < pendingUniq.Count; i = i + 1) {
+            List<string> parts = pendingUniq[i].Split("\x1f");
+            if (parts.Count < 2) { continue; }
+            string tname = parts[0];
+            string cname = parts[1];
+            if (this.IsTableDroppedInTxLocked(tname)) { continue; }
+            RecordTable rt = this.RequireTableInternalLocked(tname, true);
+            RecordSchema schema = rt.Schema();
+            RecordColumn? col = schema.FindColumn(cname);
+            if (col == null) { continue; }
+            CubeDbTableStage? st = null;
+            if (tx != null && tx.stages != null) {
+                CubeDbTableStage found;
+                if (tx.stages.TryGetValue(tname, out found)) { st = found; }
+            }
+            Dict<string, bool> seen = new Dict<string, bool>();
+            bool hasDup = false;
+            rt.ScanZeroAlloc((int id, RecordRow row) => {
+                if (st != null && st.deletes != null && st.deletes.Contains(id)) { return true; }
+                RecordRow useRow = row;
+                if (st != null && st.updates != null) {
+                    RecordRow upd;
+                    if (st.updates.TryGetValue(id, out upd)) { useRow = upd; }
+                }
+                if (useRow.IsNullCol(col.colIndex)) { return true; }
+                string k = CubeSqlConnection.ColValueKey(useRow, col);
+                if (seen.ContainsKey(k)) { hasDup = true; return false; }
+                seen[k] = true;
+                return true;
+            });
+            if (!hasDup && st != null && st.inserts != null) {
+                for (int si = 0; si < st.inserts.Count; si = si + 1) {
+                    RecordRow irow = st.inserts[si];
+                    if (irow.IsNullCol(col.colIndex)) { continue; }
+                    string k = CubeSqlConnection.ColValueKey(irow, col);
+                    if (seen.ContainsKey(k)) { hasDup = true; break; }
+                    seen[k] = true;
+                }
+            }
+            if (hasDup) {
+                this.lastError = "UNIQUE constraint failed: " + tname + "." + cname;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+    }
+
+    private void FinalizeCommitMetaAndDdlLocked(
+        List<string>? created, List<string>? dropped,
+        Dict<string, long>? idMaxMap, List<string>? disableDense,
+        List<string>? pendingUniq, bool holdingCommitLock) {
+        bool anyMetaChange = false;
+        if (disableDense != null && disableDense.Count > 0) {
+            for (int i = 0; i < disableDense.Count; i = i + 1) {
+                string tn = disableDense[i];
+                this.idDenseCache[tn] = false;
+                this.db!.kv!.Put("__sql_id_dense:" + tn, "0");
+                string intPkColName = this.GetTableIntPkColLocked(tn);
+                if (intPkColName.Length > 0 && this.TableExistsInternalLocked(tn, holdingCommitLock)) {
+                    RecordTable rt = this.RequireTableInternalLocked(tn, holdingCommitLock);
+                    rt.EnsurePagedIndex(intPkColName, 8L * 1024L * 1024L);
+                }
+            }
+            anyMetaChange = true;
+        }
+        if (idMaxMap != null && idMaxMap.Count > 0) {
+            foreach (string tn in idMaxMap) {
+                long txMax = idMaxMap[tn];
+                string raw = this.db!.kv!.Get("__sql_id_max:" + tn);
+                long cur = (raw != null && raw.Length > 0) ? Convert.ToInt64(raw) : 0L;
+                if (txMax > cur) {
+                    this.idMaxCache[tn] = txMax;
+                    this.db!.kv!.Put("__sql_id_max:" + tn, Convert.ToString(txMax));
+                    anyMetaChange = true;
+                }
+            }
+        }
+        if (pendingUniq != null && pendingUniq.Count > 0) {
+            for (int i = 0; i < pendingUniq.Count; i = i + 1) {
+                List<string> parts = pendingUniq[i].Split("\x1f");
+                if (parts.Count < 2) { continue; }
+                string tn = parts[0];
+                string cn = parts[1];
+                if (!this.TableExistsInternalLocked(tn, holdingCommitLock)) { continue; }
+                List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(tn);
+                CubeSqlColMeta? m = CubeSqlConnection.FindColMeta(metas, cn);
+                if (m == null) {
+                    m = new CubeSqlColMeta(cn);
+                    metas.Add(m);
+                }
+                m.isUnique = true;
+                this.SaveTableColMetaLocked(tn, metas);
+                anyMetaChange = true;
+            }
+        }
+        if (created != null && created.Count > 0) {
+            CubeSharedDbEntry? se = this.sharedEntry;
+            for (int i = 0; i < created.Count; i = i + 1) {
+                string tn = created[i];
+                this.db!.kv!.Delete("__sql_uncommitted_tbl:" + tn);
+                if (se != null) {
+                    se.uncommittedTables.Remove(tn);
+                }
+            }
+            this.db!.kv!.Checkpoint();
+            anyMetaChange = true;
+        }
+        if (dropped != null && dropped.Count > 0) {
+            for (int i = 0; i < dropped.Count; i = i + 1) {
+                this.PhysicalDropTableCoreLocked(dropped[i], holdingCommitLock);
+            }
+            anyMetaChange = true;
+        }
+        if (anyMetaChange) {
+            this.BumpSharedMetaVersionLocked();
+        }
+    }
+
+    private void AbortCommitCleanupLocked(CubeDbTx? tx, List<string>? created, bool holdingCommitLock) {
+        if (tx != null) {
+            tx.Rollback();
+        }
+        this.activeTx = null;
+        this.activeTxHasOps = false;
+        this.bulkRows = null;
+        this.bulkTable = null;
+        this.bulkTableName = "";
+        this.bulkBaseTotalRows = 0;
+        this.idMaxCache.Clear();
+        this.idDenseCache.Clear();
+        this.colMetaCache.Clear();
+        if (created != null && created.Count > 0 && this.db != null) {
+            for (int i = created.Count - 1; i >= 0; i = i - 1) {
+                this.PhysicalDropTableCoreLocked(created[i], holdingCommitLock);
+            }
+            this.db!.kv!.Checkpoint();
+        }
+    }
+
     private void CommitTxLocked() {
         if (!this.inTxn) { return; }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.CommitTxCoreLocked(true);
+            }
+        } else {
+            this.CommitTxCoreLocked(false);
+        }
+    }
+
+    private void CommitTxCoreLocked(bool holdingCommitLock) {
+        if (!this.inTxn) { return; }
         this.inTxn = false;
+        List<string>? created = this.txnCreatedTables;
         this.txnCreatedTables = null;
         List<string>? dropped = this.txnDroppedTables;
         this.txnDroppedTables = null;
+        Dict<string, long>? idMaxMap = this.txnIdMax;
+        this.txnIdMax = null;
+        List<string>? disableDense = this.txnDisableDenseTables;
+        this.txnDisableDenseTables = null;
+        List<string>? pendingUniq = this.txnPendingUniqueKeys;
+        this.txnPendingUniqueKeys = null;
+
         RecordTable? bt = this.bulkTable;
         List<RecordRow>? br = this.bulkRows;
+        string btName = this.bulkTableName;
+        int baseRows = this.bulkBaseTotalRows;
+
         if (!this.activeTxHasOps && bt != null && br != null && br.Count > 0) {
-            // 纯单表批量插入事务快路径：释放空快照后直走 256 KiB 分块 AddBulk！
+            // 纯单表批量插入事务快路径：在全局提交锁下核验并发写入冲突，无冲突直走 256 KiB 分块 AddBulk！
             CubeDbTx? emptyTx = this.activeTx;
+            if (bt.TotalRows() != baseRows || (pendingUniq != null && pendingUniq.Count > 0)) {
+                try {
+                    this.ValidateRowsAgainstCommittedLocked(bt, btName, bt.Schema(), br, null, pendingUniq);
+                } catch (Exception ex) {
+                    this.AbortCommitCleanupLocked(emptyTx, created, holdingCommitLock);
+                    throw ex;
+                }
+            }
             if (emptyTx != null) {
                 emptyTx.Rollback();
                 this.activeTx = null;
@@ -564,28 +870,63 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.bulkRows = null;
             this.bulkTable = null;
             this.bulkTableName = "";
-            if (dropped != null) {
-                for (int i = 0; i < dropped.Count; i = i + 1) {
-                    this.PhysicalDropTableLocked(dropped[i]);
-                }
-            }
+            this.bulkBaseTotalRows = 0;
+            this.FinalizeCommitMetaAndDdlLocked(created, dropped, idMaxMap, disableDense, pendingUniq, holdingCommitLock);
             return;
         }
+
         this.FlushBulkToActiveTxLocked();
         CubeDbTx? tx = this.activeTx;
+        this.activeTx = null;
         this.activeTxHasOps = false;
+        this.bulkBaseTotalRows = 0;
+
         if (tx != null) {
-            this.activeTx = null;
+            try {
+                if (tx.stages != null) {
+                    foreach (string tname in tx.stages) {
+                        CubeDbTableStage st = tx.stages[tname];
+                        if (st.OpCount() == 0) { continue; }
+                        RecordTable rt = st.table;
+                        RecordSchema schema = rt.Schema();
+                        Dict<int, bool> excludeSet = new Dict<int, bool>();
+                        if (st.updates != null) {
+                            foreach (int uid in st.updates) { excludeSet[uid] = true; }
+                        }
+                        if (st.deletes != null) {
+                            foreach (int did in st.deletes) { excludeSet[did] = true; }
+                        }
+                        List<RecordRow> candRows = new List<RecordRow>();
+                        if (st.updates != null) {
+                            foreach (int uid in st.updates) { candRows.Add(st.updates[uid]); }
+                        }
+                        if (st.inserts != null) {
+                            for (int k = 0; k < st.inserts.Count; k = k + 1) {
+                                candRows.Add(st.inserts[k]);
+                            }
+                        }
+                        this.ValidateRowsAgainstCommittedLocked(rt, tname, schema, candRows, excludeSet, pendingUniq);
+                    }
+                }
+                this.ValidatePendingUniqueIndexesForCommitLocked(tx, pendingUniq);
+            } catch (Exception ex) {
+                this.AbortCommitCleanupLocked(tx, created, holdingCommitLock);
+                throw ex;
+            }
             if (!tx.Commit()) {
+                this.AbortCommitCleanupLocked(tx, created, holdingCommitLock);
                 this.lastError = "transaction conflict";
                 throw new DbException("database transaction conflict", 5, DbProvider.SQLite);
             }
-        }
-        if (dropped != null) {
-            for (int i = 0; i < dropped.Count; i = i + 1) {
-                this.PhysicalDropTableLocked(dropped[i]);
+        } else if (pendingUniq != null && pendingUniq.Count > 0) {
+            try {
+                this.ValidatePendingUniqueIndexesForCommitLocked(null, pendingUniq);
+            } catch (Exception ex) {
+                this.AbortCommitCleanupLocked(null, created, holdingCommitLock);
+                throw ex;
             }
         }
+        this.FinalizeCommitMetaAndDdlLocked(created, dropped, idMaxMap, disableDense, pendingUniq, holdingCommitLock);
     }
 
     private void RollbackTxLocked() {
@@ -594,7 +935,14 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.bulkRows = null;
         this.bulkTable = null;
         this.bulkTableName = "";
+        this.bulkBaseTotalRows = 0;
         this.txnDroppedTables = null;
+        this.txnIdMax = null;
+        this.txnDisableDenseTables = null;
+        this.txnPendingUniqueKeys = null;
+        this.idMaxCache.Clear();
+        this.idDenseCache.Clear();
+        this.colMetaCache.Clear();
         CubeDbTx? tx = this.activeTx;
         if (tx != null) {
             tx.Rollback();
@@ -602,10 +950,11 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         }
         List<string>? created = this.txnCreatedTables;
         this.txnCreatedTables = null;
-        if (created != null && this.db != null) {
+        if (created != null && created.Count > 0 && this.db != null) {
             for (int i = created.Count - 1; i >= 0; i = i - 1) {
-                this.PhysicalDropTableLocked(created[i]);
+                this.PhysicalDropTableCoreLocked(created[i], false);
             }
+            this.db!.kv!.Checkpoint();
         }
     }
 
@@ -634,7 +983,12 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     }
 
     private RecordTable RequireTableLocked(string name) {
-        if (this.IsTableDroppedInTxLocked(name)) {
+        return this.RequireTableInternalLocked(name, false);
+    }
+
+    private RecordTable RequireTableInternalLocked(string name, bool holdingCommitLock) {
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (this.IsTableDroppedInTxLocked(name) || (se != null && (holdingCommitLock ? se.IsTableHiddenFromConnNoLock(name, this) : se.IsTableHiddenFromConn(name, this)))) {
             this.lastError = "no such table: " + name;
             throw new DbException("no such table: " + name, 1, DbProvider.SQLite);
         }
@@ -657,7 +1011,15 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     }
 
     private bool TableExistsLocked(string name) {
+        return this.TableExistsInternalLocked(name, false);
+    }
+
+    private bool TableExistsInternalLocked(string name, bool holdingCommitLock) {
+        CubeSharedDbEntry? se = this.sharedEntry;
         if (this.IsTableDroppedInTxLocked(name)) { return false; }
+        if (se != null && (holdingCommitLock ? se.IsTableHiddenFromConnNoLock(name, this) : se.IsTableHiddenFromConn(name, this))) {
+            return false;
+        }
         RecordTable cached;
         if (this.tableCache.TryGetValue(name, out cached) && cached.IsOpen()) {
             return true;

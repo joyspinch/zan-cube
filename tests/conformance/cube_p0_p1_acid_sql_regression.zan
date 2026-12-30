@@ -120,6 +120,13 @@ public class Program {
                 }
             }
             ExitHard(99);
+        } else if (scenario == "p0_12_uncommitted_create_crash") {
+            CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+            conn.Execute("PRAGMA synchronous = FULL");
+            conn.BeginTransaction();
+            conn.Execute("CREATE TABLE ghost_t (id INTEGER PRIMARY KEY, v INTEGER)");
+            conn.Execute("INSERT INTO ghost_t (v) VALUES (10), (20)");
+            ExitHard(77);
         }
     }
 
@@ -664,6 +671,324 @@ public class Program {
         Console.WriteLine("PASS_P1_RB_BEGIN_AND_CONSTRAINTS");
     }
 
+    private static void TestP0_10_ConcurrentTxDuplicatePk() {
+        string dir = "/tmp/cube_p0_10_conc_pk";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection a = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection b = CubeSqlConnection.Open(dbPath);
+        a.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+
+        // 1. 两个并发事务各自自动分配主键 id=1：先提交成功，后提交必须被拒绝
+        a.BeginTransaction();
+        b.BeginTransaction();
+        a.Execute("INSERT INTO t (v) VALUES (1)");
+        b.Execute("INSERT INTO t (v) VALUES (2)");
+        a.Commit();
+        Assert(a.Query("SELECT last_insert_rowid()").GetLong(0, 0) == 1L, "conn A last_insert_rowid must be 1");
+        AssertThrows(() => {
+            b.Commit();
+        }, "UNIQUE", "concurrent tx B auto-PK duplicate commit must throw UNIQUE");
+
+        // 确认仅存在 1 行 (id=1, v=1)，且连接 B 在提交失败后状态干净可继续使用
+        DbResult r1 = a.Query("SELECT id, v FROM t");
+        Assert(r1.RowCount() == 1 && r1.GetInt(0, 0) == 1 && r1.GetInt(0, 1) == 1, "only conn A row (1,1) may exist");
+        b.Execute("INSERT INTO t (v) VALUES (3)");
+        Assert(b.Query("SELECT last_insert_rowid()").GetLong(0, 0) == 2L, "conn B next auto-PK after conflict must be 2");
+
+        // 2. 并发显式主键冲突：A 与 B 同时插入 id=10
+        a.BeginTransaction();
+        b.BeginTransaction();
+        a.Execute("INSERT INTO t (id, v) VALUES (10, 100)");
+        b.Execute("INSERT INTO t (id, v) VALUES (10, 200)");
+        a.Commit();
+        AssertThrows(() => {
+            b.Commit();
+        }, "UNIQUE", "concurrent tx B explicit PK duplicate commit must throw UNIQUE");
+        Assert(a.Query("SELECT v FROM t WHERE id = 10").GetInt(0, 0) == 100, "explicit PK 10 must keep conn A value 100");
+
+        // 3. 事务 vs 自动提交并发分配同一主键 id=11
+        a.BeginTransaction();
+        a.Execute("INSERT INTO t (v) VALUES (111)");
+        b.Execute("INSERT INTO t (v) VALUES (222)");
+        AssertThrows(() => {
+            a.Commit();
+        }, "UNIQUE", "tx A colliding with autocommit B auto-PK must throw UNIQUE");
+        Assert(b.Query("SELECT v FROM t WHERE id = 11").GetInt(0, 0) == 222, "autocommit B row (11, 222) preserved");
+
+        a.Close();
+        b.Close();
+
+        // 冷重开后验证无任何重复主键
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        DbResult all = c.Query("SELECT id, v FROM t ORDER BY id ASC");
+        Assert(all.RowCount() == 4, "reopen must have 4 rows, got " + Convert.ToString(all.RowCount()));
+        Assert(all.GetInt(0, 0) == 1 && all.GetInt(1, 0) == 2 && all.GetInt(2, 0) == 10 && all.GetInt(3, 0) == 11,
+            "reopen PKs must be strictly unique (1, 2, 10, 11)");
+        c.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_10_CONCURRENT_TX_DUPLICATE_PK");
+    }
+
+    private static void TestP0_11_ConcurrentTxUniqueViolation() {
+        string dir = "/tmp/cube_p0_11_conc_uniq";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection a = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection b = CubeSqlConnection.Open(dbPath);
+        a.Execute("CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE)");
+
+        // 1. 两个并发事务插入相同 UNIQUE 值
+        a.BeginTransaction();
+        b.BeginTransaction();
+        a.Execute("INSERT INTO u (id, k) VALUES (1, 100)");
+        b.Execute("INSERT INTO u (id, k) VALUES (2, 100)");
+        a.Commit();
+        AssertThrows(() => {
+            b.Commit();
+        }, "UNIQUE", "concurrent tx B duplicate UNIQUE INSERT must throw");
+        Assert(a.Query("SELECT COUNT(*) FROM u WHERE k = 100").GetInt(0, 0) == 1, "only one k=100 row may exist");
+
+        // 2. 两个并发事务将不同行 UPDATE 为相同 UNIQUE 值
+        a.Execute("INSERT INTO u (id, k) VALUES (2, 200), (3, 300)");
+        a.BeginTransaction();
+        b.BeginTransaction();
+        a.Execute("UPDATE u SET k = 999 WHERE id = 2");
+        b.Execute("UPDATE u SET k = 999 WHERE id = 3");
+        a.Commit();
+        AssertThrows(() => {
+            b.Commit();
+        }, "UNIQUE", "concurrent tx B duplicate UNIQUE UPDATE must throw");
+        Assert(a.Query("SELECT k FROM u WHERE id = 2").GetInt(0, 0) == 999, "id=2 updated to 999");
+        Assert(a.Query("SELECT k FROM u WHERE id = 3").GetInt(0, 0) == 300, "id=3 kept at 300");
+
+        // 3. 并发 INSERT 与 UPDATE 碰撞同一 UNIQUE 值
+        a.BeginTransaction();
+        b.BeginTransaction();
+        a.Execute("INSERT INTO u (id, k) VALUES (4, 777)");
+        b.Execute("UPDATE u SET k = 777 WHERE id = 3");
+        a.Commit();
+        AssertThrows(() => {
+            b.Commit();
+        }, "UNIQUE", "concurrent tx B UPDATE colliding with committed INSERT must throw");
+
+        a.Close();
+        b.Close();
+
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        Assert(c.Query("SELECT COUNT(*) FROM u").GetInt(0, 0) == 4, "reopen unique table has 4 rows");
+        Assert(c.Query("SELECT COUNT(*) FROM u WHERE k = 999").GetInt(0, 0) == 1, "reopen only 1 k=999");
+        Assert(c.Query("SELECT COUNT(*) FROM u WHERE k = 777").GetInt(0, 0) == 1, "reopen only 1 k=777");
+        c.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_11_CONCURRENT_TX_UNIQUE");
+    }
+
+    private static void TestP0_12_UncommittedCreateTableIsolationAndCrash(string self) {
+        string dir = "/tmp/cube_p0_12_uncommitted_ddl";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        // Part A: 双连接未提交 CREATE TABLE 隔离 + ROLLBACK 清理 + COMMIT 可见
+        CubeSqlConnection a = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection b = CubeSqlConnection.Open(dbPath);
+
+        a.BeginTransaction();
+        a.Execute("CREATE TABLE hidden_t (id INTEGER PRIMARY KEY, v INTEGER)");
+        a.Execute("INSERT INTO hidden_t (v) VALUES (42)");
+
+        // 连接 A 自己可见
+        Assert(a.Query("SELECT v FROM hidden_t").GetInt(0, 0) == 42, "conn A sees its own uncommitted table");
+        Assert(a.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hidden_t'").GetInt(0, 0) == 1,
+            "conn A sees hidden_t in sqlite_master");
+
+        // 连接 B 绝对不可见，不可读写，不可重名建表
+        Assert(b.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hidden_t'").GetInt(0, 0) == 0,
+            "conn B must NOT see uncommitted hidden_t in sqlite_master");
+        AssertThrows(() => {
+            b.Query("SELECT * FROM hidden_t");
+        }, "no such table", "conn B SELECT on uncommitted table must fail");
+        AssertThrows(() => {
+            b.Execute("INSERT INTO hidden_t (v) VALUES (99)");
+        }, "no such table", "conn B INSERT on uncommitted table must fail");
+        AssertThrows(() => {
+            b.Execute("CREATE TABLE hidden_t (id INTEGER PRIMARY KEY, v INTEGER)");
+        }, "locked", "conn B duplicate CREATE TABLE while A uncommitted must fail");
+
+        // 连接 A ROLLBACK 后彻底清理，连接 B 可以重新创建同名表
+        a.Rollback();
+        Assert(a.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hidden_t'").GetInt(0, 0) == 0,
+            "conn A after rollback hidden_t gone");
+        Assert(b.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hidden_t'").GetInt(0, 0) == 0,
+            "conn B after rollback hidden_t gone");
+        b.Execute("CREATE TABLE hidden_t (id INTEGER PRIMARY KEY, v INTEGER)");
+        b.Execute("INSERT INTO hidden_t (v) VALUES (88)");
+        Assert(a.Query("SELECT v FROM hidden_t").GetInt(0, 0) == 88, "conn A sees B committed hidden_t");
+
+        // 连接 A BEGIN + CREATE TABLE + COMMIT -> 连接 B 立即可见
+        a.BeginTransaction();
+        a.Execute("CREATE TABLE vis_t (id INTEGER PRIMARY KEY, v INTEGER)");
+        a.Execute("INSERT INTO vis_t (v) VALUES (7)");
+        a.Commit();
+        Assert(b.Query("SELECT v FROM vis_t").GetInt(0, 0) == 7, "conn B sees A committed vis_t");
+
+        a.Close();
+        b.Close();
+        CleanupDir(dir);
+
+        // Part B: 真实 _exit(77) 崩溃后重开，未提交建表自动清理
+        string crashDir = "/tmp/cube_p0_12_crash";
+        CleanupDir(crashDir);
+        Directory.CreateDirectory(crashDir);
+        string crashDb = crashDir + "/db";
+
+        List<string> args = new List<string>();
+        args.Add("--worker");
+        args.Add("p0_12_uncommitted_create_crash");
+        args.Add(crashDb);
+        args.Add("0");
+        int exitCode = Process.RunSafe(self, args);
+        Assert(exitCode == 77, "uncommitted CREATE TABLE crash worker expected exit 77, got " + Convert.ToString(exitCode));
+
+        CubeSqlConnection rec = CubeSqlConnection.Open(crashDb);
+        Assert(rec.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ghost_t'").GetInt(0, 0) == 0,
+            "after crash reopen uncommitted ghost_t must be absent from sqlite_master");
+        AssertThrows(() => {
+            rec.Query("SELECT * FROM ghost_t");
+        }, "no such table", "after crash reopen querying ghost_t must throw");
+        rec.Execute("CREATE TABLE ghost_t (id INTEGER PRIMARY KEY, v INTEGER)");
+        rec.Execute("INSERT INTO ghost_t (v) VALUES (55)");
+        Assert(rec.Query("SELECT v FROM ghost_t").GetInt(0, 0) == 55, "recreating ghost_t after crash cleanup must work");
+        rec.Close();
+        CleanupDir(crashDir);
+        Console.WriteLine("PASS_P0_12_UNCOMMITTED_CREATE_ISOLATION_AND_CRASH");
+    }
+
+    private static void TestP0_13_JoinMvccSnapshotConsistency() {
+        string dir = "/tmp/cube_p0_13_join_mvcc";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection c1 = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        c1.Execute("CREATE TABLE a (id INTEGER PRIMARY KEY, b_id INTEGER, name TEXT)");
+        c1.Execute("CREATE TABLE b (id INTEGER PRIMARY KEY, val INTEGER)");
+        c1.Execute("INSERT INTO a (id, b_id, name) VALUES (1, 1, 'x'), (2, 2, 'y')");
+        c1.Execute("INSERT INTO b (id, val) VALUES (1, 10), (2, 20)");
+
+        c1.BeginTransaction();
+        Assert(c1.Query("SELECT COUNT(*) FROM a").GetInt(0, 0) == 2, "c1 initial a count == 2");
+        Assert(c1.Query("SELECT a.id, b.val FROM a INNER JOIN b ON a.b_id = b.id").RowCount() == 2, "c1 initial inner join == 2");
+
+        // 并发连接 c2 修改 b 和 a：删除 b.id=2、修改 b.id=1 为 100、新增 b(3,30) 与 a(3,3,'z')
+        c2.Execute("DELETE FROM b WHERE id = 2");
+        c2.Execute("UPDATE b SET val = 100 WHERE id = 1");
+        c2.Execute("INSERT INTO b (id, val) VALUES (3, 30)");
+        c2.Execute("INSERT INTO a (id, b_id, name) VALUES (3, 3, 'z')");
+
+        // c1 事务内单表与 INNER JOIN / LEFT JOIN / JOIN 聚合必须全部保持快照一致（2 行，10 与 20，合计 30）
+        Assert(c1.Query("SELECT COUNT(*) FROM a").GetInt(0, 0) == 2, "c1 tx a count must stay 2");
+        Assert(c1.Query("SELECT COUNT(*) FROM b").GetInt(0, 0) == 2, "c1 tx b count must stay 2");
+        DbResult ij = c1.Query("SELECT a.id, b.val FROM a INNER JOIN b ON a.b_id = b.id");
+        Assert(ij.RowCount() == 2, "c1 tx INNER JOIN must return 2 rows, got " + Convert.ToString(ij.RowCount()));
+        int ijSum = ij.GetInt(0, 1) + ij.GetInt(1, 1);
+        Assert(ijSum == 30, "c1 tx INNER JOIN val sum must be 30, got " + Convert.ToString(ijSum));
+
+        DbResult lj = c1.Query("SELECT a.id, b.val FROM a LEFT JOIN b ON a.b_id = b.id");
+        Assert(lj.RowCount() == 2, "c1 tx LEFT JOIN must return 2 rows");
+        Assert(!lj.IsNull(0, 1) && !lj.IsNull(1, 1), "c1 tx LEFT JOIN must see b.id=2 in snapshot (not NULL)");
+        Assert(lj.GetInt(0, 1) + lj.GetInt(1, 1) == 30, "c1 tx LEFT JOIN val sum must be 30");
+
+        DbResult jagg = c1.Query("SELECT SUM(b.val), COUNT(*) FROM a INNER JOIN b ON a.b_id = b.id");
+        Assert(jagg.RowCount() == 1 && jagg.GetInt(0, 0) == 30 && jagg.GetInt(0, 1) == 2,
+            "c1 tx JOIN aggregate must stay (30, 2)");
+
+        c1.Commit();
+
+        // 提交后新查询应看到 c2 的最新提交
+        DbResult ijAfter = c1.Query("SELECT a.id, b.val FROM a INNER JOIN b ON a.b_id = b.id");
+        Assert(ijAfter.RowCount() == 2, "after commit INNER JOIN has 2 rows (1 and 3)");
+        Assert(ijAfter.GetInt(0, 1) + ijAfter.GetInt(1, 1) == 130, "after commit INNER JOIN sum == 130");
+        DbResult ljAfter = c1.Query("SELECT a.id, b.val FROM a LEFT JOIN b ON a.b_id = b.id");
+        Assert(ljAfter.RowCount() == 3, "after commit LEFT JOIN has 3 rows");
+
+        c1.Close();
+        c2.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_13_JOIN_MVCC_SNAPSHOT");
+    }
+
+    private static void TestP1_UniqueIndexRollbackAndAutoPkResidue() {
+        string dir = "/tmp/cube_p1_idx_rb_and_pk";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+
+        // 1. CREATE UNIQUE INDEX + ROLLBACK 不能残留唯一约束
+        conn.Execute("CREATE TABLE uir (id INTEGER PRIMARY KEY, v INTEGER)");
+        conn.Execute("INSERT INTO uir (v) VALUES (1), (2)");
+        conn.BeginTransaction();
+        conn.Execute("CREATE UNIQUE INDEX idx_uir_v ON uir (v)");
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO uir (v) VALUES (1)");
+        }, "UNIQUE", "inside tx unique index must reject duplicate");
+        conn.Rollback();
+
+        // ROLLBACK 后允许插入重复值（含重开验证）
+        conn.Execute("INSERT INTO uir (v) VALUES (1)");
+        Assert(conn.Query("SELECT COUNT(*) FROM uir WHERE v = 1").GetInt(0, 0) == 2, "after unique index rollback duplicate insert allowed");
+        conn.Close();
+
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        c2.Execute("INSERT INTO uir (v) VALUES (2)");
+        Assert(c2.Query("SELECT COUNT(*) FROM uir WHERE v = 2").GetInt(0, 0) == 2, "after reopen rolled-back unique index must not persist");
+
+        // 清理重复值后正式 COMMIT 创建唯一索引，重开后应持久生效
+        c2.Execute("DELETE FROM uir WHERE id > 2");
+        c2.BeginTransaction();
+        c2.Execute("CREATE UNIQUE INDEX idx_uir_v ON uir (v)");
+        c2.Commit();
+        c2.Close();
+
+        CubeSqlConnection c3 = CubeSqlConnection.Open(dbPath);
+        AssertThrows(() => {
+            c3.Execute("INSERT INTO uir (v) VALUES (1)");
+        }, "UNIQUE", "committed unique index must persist after reopen");
+
+        // 2. UPDATE 修改主键值后，下次自动主键推进到 max+1（42 -> 43）
+        c3.Execute("CREATE TABLE pk_upd (id INTEGER PRIMARY KEY, v INTEGER)");
+        c3.Execute("INSERT INTO pk_upd (v) VALUES (10)");
+        c3.Execute("UPDATE pk_upd SET id = 42 WHERE id = 1");
+        c3.Execute("INSERT INTO pk_upd (v) VALUES (20)");
+        Assert(c3.Query("SELECT last_insert_rowid()").GetLong(0, 0) == 43L,
+            "after UPDATE id=42 next auto-PK must be 43");
+
+        // 3. 空表事务内插入显式主键 42 再 ROLLBACK，下次自动主键必须为 1（不能残留 43）
+        c3.Execute("CREATE TABLE pk_rb (id INTEGER PRIMARY KEY, v INTEGER)");
+        c3.BeginTransaction();
+        c3.Execute("INSERT INTO pk_rb (id, v) VALUES (42, 1)");
+        c3.Rollback();
+        c3.Execute("INSERT INTO pk_rb (v) VALUES (2)");
+        long nextId = c3.Query("SELECT last_insert_rowid()").GetLong(0, 0);
+        Assert(nextId == 1L, "after empty-table PK=42 rollback next auto-PK must be 1, got " + Convert.ToString(nextId));
+        c3.Close();
+
+        CubeSqlConnection c4 = CubeSqlConnection.Open(dbPath);
+        DbResult rPk = c4.Query("SELECT id, v FROM pk_rb");
+        Assert(rPk.RowCount() == 1 && rPk.GetInt(0, 0) == 1 && rPk.GetInt(0, 1) == 2, "reopen pk_rb has (1, 2)");
+        c4.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P1_UNIQUE_INDEX_ROLLBACK_AND_AUTO_PK");
+    }
+
     public static void Main(string[] args) {
         if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
             RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
@@ -681,6 +1006,11 @@ public class Program {
         TestP0_8_DropTableRollback();
         TestP0_9_MvccSnapshotViewConsistency();
         TestP1_RollbackCreateAndUnsupportedConstraints();
+        TestP0_10_ConcurrentTxDuplicatePk();
+        TestP0_11_ConcurrentTxUniqueViolation();
+        TestP0_12_UncommittedCreateTableIsolationAndCrash(self);
+        TestP0_13_JoinMvccSnapshotConsistency();
+        TestP1_UniqueIndexRollbackAndAutoPkResidue();
         Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
     }
 }
