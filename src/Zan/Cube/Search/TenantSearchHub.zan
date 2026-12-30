@@ -152,6 +152,7 @@ public class TenantSearchHub : IDisposable {
         Mutex.Lock(this.mtx);
         try {
             TenantSearchPartition p = this.GetPartitionLocked(tenantId, true);
+            if (p == null) { throw new InvalidOperationException("TenantSearchPartition unavailable for tenant: " + tenantId); }
             return p.UpsertDoc(doc);
         } finally { Mutex.Unlock(this.mtx); }
     }
@@ -162,6 +163,7 @@ public class TenantSearchHub : IDisposable {
         Mutex.Lock(this.mtx);
         try {
             TenantSearchPartition p = this.GetPartitionLocked(tenantId, true);
+            if (p == null) { throw new InvalidOperationException("TenantSearchPartition unavailable for tenant: " + tenantId); }
             int n = p.UpsertBatch(docs);
             if (newWatermark >= 0L) {
                 p.SetWatermark(newWatermark);
@@ -207,6 +209,7 @@ public class TenantSearchHub : IDisposable {
         Mutex.Lock(this.mtx);
         try {
             TenantSearchPartition p = this.GetPartitionLocked(tenantId, true);
+            if (p == null) { throw new InvalidOperationException("TenantSearchPartition unavailable for tenant: " + tenantId); }
             p.SetWatermark(watermark);
         } finally { Mutex.Unlock(this.mtx); }
     }
