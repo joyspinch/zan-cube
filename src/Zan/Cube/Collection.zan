@@ -373,8 +373,12 @@ public partial class Collection {
     public JsonValue CacheGet(int id) {
         Mutex.Lock(this.cacheMtx);
         try {
+        if (this.kv!.InTransaction() || this.docCacheCapacity <= 0) {
+            JsonValue? miss = null;
+            return miss!;
+        }
         JsonValue cached;
-        if (this.kv!.InTransaction() || this.docCacheCapacity <= 0 || !this.docCache.TryGetValue(id, out cached)) {
+        if (!this.docCache.TryGetValue(id, out cached)) {
             JsonValue? miss = null;
             return miss!;
         }

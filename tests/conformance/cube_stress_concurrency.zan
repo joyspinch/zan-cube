@@ -1,0 +1,285 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeStressConcurrency;
+
+[ThreadSafe]
+internal class StressStats {
+    private object mtx;
+    private List<long> latencies;
+    private int[] writerCommits;
+
+    public StressStats(int numWriters) {
+        this.mtx = new object();
+        this.latencies = new List<long>();
+        this.writerCommits = new int[numWriters];
+    }
+
+    public void RecordLatency(long ms) {
+        lock (this.mtx) {
+            this.latencies.Add(ms);
+        }
+    }
+
+    public void SetWriterCommits(int wid, int count) {
+        lock (this.mtx) {
+            this.writerCommits[wid] = count;
+        }
+    }
+
+    public int GetWriterCommits(int wid) {
+        lock (this.mtx) {
+            return this.writerCommits[wid];
+        }
+    }
+
+    public List<long> SnapshotSortedLatencies() {
+        lock (this.mtx) {
+            List<long> copy = new List<long>(this.latencies.Count);
+            for (int i = 0; i < this.latencies.Count; i = i + 1) { copy.Add(this.latencies[i]); }
+            for (int i = 1; i < copy.Count; i = i + 1) {
+                long key = copy[i];
+                int j = i - 1;
+                while (j >= 0 && copy[j] > key) {
+                    copy[j + 1] = copy[j];
+                    j = j - 1;
+                }
+                copy[j + 1] = key;
+            }
+            return copy;
+        }
+    }
+}
+
+// 高并发 SQL 事务压力测试（16 并发连接、资金守恒、随机提交/回滚、断连重连、主键/唯一键争抢、P50/P95/P99 延迟）
+public class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void CleanupDir(string dir) {
+        if (Directory.Exists(dir)) {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    private static void TestBankTransferConservation(int itersPerWriter) {
+        string dir = "/tmp/cube_stress_bank";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        int numAccounts = 50;
+        long initBal = 1000L;
+        long expectedTotal = (long)numAccounts * initBal;
+
+        CubeSqlConnection setup = CubeSqlConnection.Open(dbPath);
+        setup.Execute("PRAGMA synchronous = NORMAL", new DbParams());
+        setup.Execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)", new DbParams());
+        setup.BeginTransaction();
+        for (int i = 1; i <= numAccounts; i = i + 1) {
+            setup.Execute("INSERT INTO accounts (id, balance) VALUES (?, ?)", DbParams.Of(i, initBal));
+        }
+        setup.Commit();
+        setup.Close();
+
+        int numWriters = 12;
+        int numReaders = 4;
+        using (AtomicInt writersDone = new AtomicInt(0))
+        using (AtomicInt readersDone = new AtomicInt(0))
+        using (AtomicInt committedTx = new AtomicInt(0))
+        using (AtomicInt rolledBackTx = new AtomicInt(0))
+        using (AtomicInt conflictedTx = new AtomicInt(0))
+        using (AtomicInt badSnapshots = new AtomicInt(0))
+        using (AtomicInt readerChecks = new AtomicInt(0))
+        using (AtomicInt writerErrors = new AtomicInt(0)) {
+            StressStats stats = new StressStats(numWriters);
+            long t0 = Stopwatch.GetMilliseconds();
+
+            for (int w = 0; w < numWriters; w = w + 1) {
+                int wid = w;
+                Thread.Start(delegate() {
+                    CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+                    int seed = (wid + 1) * 7919 + 13;
+                    int localCommits = 0;
+                    for (int it = 0; it < itersPerWriter; it = it + 1) {
+                        if (it > 0 && it % 20 == 0) {
+                            conn.Close();
+                            conn = CubeSqlConnection.Open(dbPath);
+                        }
+                        seed = (seed * 1103515245 + 12345) & 2147483647;
+                        int fromId = (seed % numAccounts) + 1;
+                        seed = (seed * 1103515245 + 12345) & 2147483647;
+                        int toId = (seed % numAccounts) + 1;
+                        if (toId == fromId) { toId = (toId % numAccounts) + 1; }
+                        long amt = (long)((seed % 25) + 1);
+                        bool doRollback = (it % 7 == 0);
+
+                        long opStart = Stopwatch.GetMilliseconds();
+                        bool done = false;
+                        for (int attempt = 0; attempt < 16 && !done; attempt = attempt + 1) {
+                            try {
+                                conn.BeginTransaction();
+                                conn.Execute("UPDATE accounts SET balance = balance - ? WHERE id = ?", DbParams.Of(amt, fromId));
+                                conn.Execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", DbParams.Of(amt, toId));
+                                if (doRollback) {
+                                    conn.Rollback();
+                                    rolledBackTx.Increment();
+                                } else {
+                                    conn.Commit();
+                                    committedTx.Increment();
+                                    localCommits = localCommits + 1;
+                                }
+                                done = true;
+                            } catch (Exception) {
+                                try { if (conn.inTxn) { conn.Rollback(); } } catch (Exception) { }
+                                conflictedTx.Increment();
+                                Thread.Sleep(1);
+                            }
+                        }
+                        if (!done) { writerErrors.Increment(); }
+                        stats.RecordLatency(Stopwatch.GetMilliseconds() - opStart);
+                    }
+                    stats.SetWriterCommits(wid, localCommits);
+                    conn.Close();
+                    writersDone.Increment();
+                });
+            }
+
+            for (int r = 0; r < numReaders; r = r + 1) {
+                Thread.Start(delegate() {
+                    CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+                    while (writersDone.Load() < numWriters || readerChecks.Load() < 20) {
+                        try {
+                            conn.BeginTransaction();
+                            DbResult agg = conn.Query("SELECT COUNT(*), SUM(balance) FROM accounts", new DbParams());
+                            long cnt = agg.GetInt(0, 0);
+                            long sum = agg.GetInt(0, 1);
+                            if (cnt != (long)numAccounts || sum != expectedTotal) {
+                                badSnapshots.Increment();
+                            }
+                            conn.Commit();
+                            readerChecks.Increment();
+                        } catch (Exception) {
+                            try { if (conn.inTxn) { conn.Rollback(); } } catch (Exception) { }
+                        }
+                        Thread.Sleep(1);
+                    }
+                    conn.Close();
+                    readersDone.Increment();
+                });
+            }
+
+            while (writersDone.Load() < numWriters || readersDone.Load() < numReaders) {
+                Thread.Sleep(5);
+            }
+            long totalMs = Stopwatch.GetMilliseconds() - t0;
+            if (totalMs <= 0L) { totalMs = 1L; }
+
+            Assert(badSnapshots.Load() == 0, "MVCC snapshot balance conservation violated: bad=" + Convert.ToString(badSnapshots.Load()));
+            Assert(writerErrors.Load() == 0, "Writer starvation/exhausted retries: errors=" + Convert.ToString(writerErrors.Load()));
+            for (int w = 0; w < numWriters; w = w + 1) {
+                Assert(stats.GetWriterCommits(w) > 0, "Writer #" + Convert.ToString(w) + " starved (0 commits)");
+            }
+
+            CubeSqlConnection verify = CubeSqlConnection.Open(dbPath);
+            DbResult vr = verify.Query("SELECT COUNT(*), SUM(balance) FROM accounts", new DbParams());
+            Assert(vr.RowCount() == 1 && vr.GetInt(0, 0) == (long)numAccounts && vr.GetInt(0, 1) == expectedTotal,
+                "Reopen conservation mismatch: cnt=" + vr.GetString(0, 0) + " sum=" + vr.GetString(0, 1));
+            verify.Close();
+
+            List<long> latencies = stats.SnapshotSortedLatencies();
+            int nLat = latencies.Count;
+            long p50 = nLat > 0 ? latencies[(nLat * 50) / 100] : 0L;
+            long p95 = nLat > 0 ? latencies[(nLat * 95) / 100] : 0L;
+            long p99 = nLat > 0 ? latencies[(nLat * 99) / 100] : 0L;
+            long totalOps = committedTx.Load() + rolledBackTx.Load() + readerChecks.Load();
+            long opsSec = (totalOps * 1000L) / totalMs;
+            Console.WriteLine("STRESS_BANK_OK writers=12 readers=4 committed=" + Convert.ToString(committedTx.Load())
+                + " rollbacks=" + Convert.ToString(rolledBackTx.Load())
+                + " retries=" + Convert.ToString(conflictedTx.Load())
+                + " snapshots=" + Convert.ToString(readerChecks.Load())
+                + " elapsed_ms=" + Convert.ToString(totalMs)
+                + " ops_s=" + Convert.ToString(opsSec)
+                + " p50_ms=" + Convert.ToString(p50)
+                + " p95_ms=" + Convert.ToString(p95)
+                + " p99_ms=" + Convert.ToString(p99));
+        }
+
+        CleanupDir(dir);
+    }
+
+    private static void TestPkUniqueContentionStorm() {
+        string dir = "/tmp/cube_stress_pk_uniq";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection setup = CubeSqlConnection.Open(dbPath);
+        setup.Execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT UNIQUE, worker INTEGER)", new DbParams());
+        setup.Close();
+
+        int numWorkers = 16;
+        int numKeys = 40;
+        using (AtomicInt doneCount = new AtomicInt(0))
+        using (AtomicInt totalInserted = new AtomicInt(0))
+        using (AtomicInt totalRejected = new AtomicInt(0)) {
+            for (int w = 0; w < numWorkers; w = w + 1) {
+                int wid = w;
+                Thread.Start(delegate() {
+                    CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+                    for (int k = 1; k <= numKeys; k = k + 1) {
+                        int key = ((k + wid * 7) % numKeys) + 1;
+                        string code = "ORD-" + Convert.ToString(key);
+                        try {
+                            conn.BeginTransaction();
+                            conn.Execute("INSERT INTO orders (id, code, worker) VALUES (?, ?, ?)", DbParams.Of(key, code, wid));
+                            conn.Commit();
+                            totalInserted.Increment();
+                        } catch (Exception) {
+                            try { if (conn.inTxn) { conn.Rollback(); } } catch (Exception) { }
+                            totalRejected.Increment();
+                        }
+                    }
+                    conn.Close();
+                    doneCount.Increment();
+                });
+            }
+
+            while (doneCount.Load() < numWorkers) {
+                Thread.Sleep(5);
+            }
+
+            Assert(totalInserted.Load() == (long)numKeys, "Expected exactly " + Convert.ToString(numKeys) + " winners, got " + Convert.ToString(totalInserted.Load()));
+            Assert(totalRejected.Load() == (long)(numWorkers * numKeys - numKeys), "Expected exact rejection count");
+
+            CubeSqlConnection verify = CubeSqlConnection.Open(dbPath);
+            DbResult r = verify.Query("SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT code) FROM orders", new DbParams());
+            Assert(r.GetInt(0, 0) == (long)numKeys && r.GetInt(0, 1) == (long)numKeys && r.GetInt(0, 2) == (long)numKeys,
+                "Reopen PK/UNIQUE uniqueness violation");
+            verify.Close();
+
+            Console.WriteLine("STRESS_PK_UNIQUE_OK workers=16 keys=40 winners=" + Convert.ToString(totalInserted.Load())
+                + " rejected=" + Convert.ToString(totalRejected.Load()));
+        }
+        CleanupDir(dir);
+    }
+
+    public static void Main(string[] args) {
+        int iters = 40;
+        if (Environment.ArgCount() >= 2 && Environment.ArgAt(0) == "--iters") {
+            iters = (int)Convert.ToInt64(Environment.ArgAt(1));
+        }
+        TestBankTransferConservation(iters);
+        TestPkUniqueContentionStorm();
+        Console.WriteLine("ALL_STRESS_CONCURRENCY_PASSED");
+    }
+}

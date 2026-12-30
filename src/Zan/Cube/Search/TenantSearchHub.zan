@@ -323,7 +323,7 @@ public class TenantSearchHub : IDisposable {
 
     public void CheckpointAll() {
         if (this.config.readOnly) { return; }
-        string[] openIds;
+        string[] openIds = new string[0];
         Mutex.Lock(this.mtx);
         try {
             if (this.closed) { return; }

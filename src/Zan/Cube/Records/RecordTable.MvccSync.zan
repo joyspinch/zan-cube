@@ -296,10 +296,13 @@ public partial class RecordTable {
         this.tlock.EnterRead();
         try {
             List<int> res = new List<int>();
+            if (this.nativeIntIndexes == null) {
+                throw new InvalidOperationException("native int index not found on column: " + colName);
+            }
             NativeInt64Index nidx;
-            if (this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
+            if (!this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
                 RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
-                if (col == null || this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
+                if (col == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
                     throw new InvalidOperationException("native int index not found on column: " + colName);
                 }
             }
@@ -323,10 +326,13 @@ public partial class RecordTable {
         try {
             List<int> res = new List<int>();
             if (lo > hi) { return res; }
+            if (this.nativeIntIndexes == null) {
+                throw new InvalidOperationException("native int index not found on column: " + colName);
+            }
             NativeInt64Index nidx;
-            if (this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
+            if (!this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
                 RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
-                if (col == null || this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
+                if (col == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
                     throw new InvalidOperationException("native int index not found on column: " + colName);
                 }
             }
@@ -378,9 +384,13 @@ public partial class RecordTable {
         this.EnterTableRead(id);
         try {
             if (!this.IsOpen() || id <= 0) { return null; }
-            MvccVersion head;
-            if (this.mvccHeads != null && this.mvccHeads.TryGetValue(id, out head)) {
-                MvccVersion? cur = head;
+            MvccVersion? foundHead = null;
+            if (this.mvccHeads != null) {
+                MvccVersion h0;
+                if (this.mvccHeads.TryGetValue(id, out h0)) { foundHead = h0; }
+            }
+            if (foundHead != null) {
+                MvccVersion? cur = foundHead;
                 while (cur != null) {
                     if (cur.commitSeq <= readSeq) {
                         if (cur.deleted || cur.data == null) { return null; }

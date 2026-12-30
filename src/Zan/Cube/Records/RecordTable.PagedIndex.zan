@@ -445,8 +445,10 @@ public partial class RecordTable {
     public PagedBTree? GetPagedIndex(string colName) {
         this.tlock.EnterRead();
         try {
-            PagedBTree bt;
-            if (this.pagedIndexes != null && this.pagedIndexes.TryGetValue(colName, out bt)) { return bt; }
+            if (this.pagedIndexes != null) {
+                PagedBTree bt;
+                if (this.pagedIndexes.TryGetValue(colName, out bt)) { return bt; }
+            }
             return null;
         } finally {
             this.tlock.ExitRead();
@@ -460,10 +462,13 @@ public partial class RecordTable {
     public long CountByPagedRange(string colName, long lo, long hi) {
         this.EnterTableRead((int)(lo & 2147483647L));
         try {
+            if (this.pagedIndexes == null) {
+                throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
+            }
             PagedBTree bt;
-            if (this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(colName, out bt)) {
+            if (!this.pagedIndexes.TryGetValue(colName, out bt)) {
                 RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
-                if (col == null || this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                if (col == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
                     throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
                 }
             }
@@ -488,10 +493,13 @@ public partial class RecordTable {
     public List<int> FindIdsByPagedRangeLimit(string colName, long lo, long hi, int maxCount) {
         this.EnterTableRead((int)(lo & 2147483647L));
         try {
+            if (this.pagedIndexes == null) {
+                throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
+            }
             PagedBTree bt;
-            if (this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(colName, out bt)) {
+            if (!this.pagedIndexes.TryGetValue(colName, out bt)) {
                 RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
-                if (col == null || this.pagedIndexes == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
+                if (col == null || !this.pagedIndexes.TryGetValue(col.name, out bt)) {
                     throw new InvalidOperationException("PagedBTree index not found on column: " + colName);
                 }
             }

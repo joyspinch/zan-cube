@@ -130,34 +130,38 @@ public partial class RecordTable {
             Dictionary<string, List<int>> idx;
             if (this.indexes.TryGetValue(colName, out idx)) {
                 string? key = RecordTable.ExtractColKeyFor(r, col);
-                List<int> list;
-                if (key != null && idx!.TryGetValue(key, out list)) {
-                    int lo = 0;
-                    int hi = list.Count - 1;
-                    int found = -1;
-                    while (lo <= hi) {
-                        int mid = lo + ((hi - lo) >> 1);
-                        int v = list[mid];
-                        if (v == r.id) { found = mid; break; }
-                        if (v < r.id) { lo = mid + 1; }
-                        else { hi = mid - 1; }
-                    }
-                    if (found >= 0) {
-                        list.RemoveAt(found);
-                    } else {
-                        // 兼容外部未排序桶的回退路径
-                        for (int j = 0; j < list.Count; j = j + 1) {
-                            if (list[j] == r.id) {
-                                list.RemoveAt(j);
-                                break;
+                if (key != null) {
+                    List<int> bucket;
+                    if (idx!.TryGetValue(key, out bucket)) {
+                        int lo = 0;
+                        int hi = bucket.Count - 1;
+                        int found = -1;
+                        while (lo <= hi) {
+                            int mid = lo + ((hi - lo) >> 1);
+                            int v = bucket[mid];
+                            if (v == r.id) { found = mid; break; }
+                            if (v < r.id) { lo = mid + 1; }
+                            else { hi = mid - 1; }
+                        }
+                        if (found >= 0) {
+                            bucket.RemoveAt(found);
+                        } else {
+                            // 兼容外部未排序桶的回退路径
+                            for (int j = 0; j < bucket.Count; j = j + 1) {
+                                if (bucket[j] == r.id) {
+                                    bucket.RemoveAt(j);
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (list.Count == 0) {
-                        idx!.Remove(key);
-                        SortedKeyTree tree;
-                        if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(colName, out tree)) {
-                            tree.Remove(key);
+                        if (bucket.Count == 0) {
+                            idx!.Remove(key);
+                            if (this.indexKeyTrees != null) {
+                                SortedKeyTree tree;
+                                if (this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                                    tree.Remove(key);
+                                }
+                            }
                         }
                     }
                 }
@@ -190,9 +194,11 @@ public partial class RecordTable {
                     }
                     if (list.Count == 0) {
                         idx!.Remove(key);
-                        SortedKeyTree tree;
-                        if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(idxName, out tree)) {
-                            tree.Remove(key);
+                        if (this.indexKeyTrees != null) {
+                            SortedKeyTree tree;
+                            if (this.indexKeyTrees.TryGetValue(idxName, out tree)) {
+                                tree.Remove(key);
+                            }
                         }
                     }
                 }
@@ -548,8 +554,9 @@ public partial class RecordTable {
             string loKey = encoded ? lo : this.NormalizeIndexKey(colName, lo);
             string hiKey = encoded ? hi : this.NormalizeIndexKey(colName, hi);
 
+            if (this.indexKeyTrees == null) { return res; }
             SortedKeyTree tree;
-            if (this.indexKeyTrees == null || !this.indexKeyTrees.TryGetValue(colName, out tree)) {
+            if (!this.indexKeyTrees.TryGetValue(colName, out tree)) {
                 return res;
             }
             Dictionary<string, List<int>> map = this.indexes[colName];
@@ -630,14 +637,18 @@ public partial class RecordTable {
 
                     // v2 索引元数据标志：bit0=unique, bit1=composite
                     bool isUnique = this.uniqueIndexes != null && this.uniqueIndexes.ContainsKey(colName);
-                    List<string> compParts;
-                    bool isComp = this.compositeIndexes != null && this.compositeIndexes.TryGetValue(colName, out compParts);
+                    List<string>? compParts = null;
+                    if (this.compositeIndexes != null) {
+                        List<string> cp;
+                        if (this.compositeIndexes.TryGetValue(colName, out cp)) { compParts = cp; }
+                    }
+                    bool isComp = compParts != null;
                     int flags = (isUnique ? 1 : 0) | (isComp ? 2 : 0);
                     b.WriteU8(flags);
-                    if (isComp) {
-                        b.WriteU8(compParts.Count);
-                        for (int p = 0; p < compParts.Count; p = p + 1) {
-                            string pn = compParts[p];
+                    if (compParts != null) {
+                        b.WriteU8(compParts!.Count);
+                        for (int p = 0; p < compParts!.Count; p = p + 1) {
+                            string pn = compParts![p];
                             int plen = pn != null ? pn.Length : 0;
                             b.WriteU8(plen);
                             if (plen > 0) { b.WriteRaw(pn, plen); }
@@ -646,12 +657,15 @@ public partial class RecordTable {
 
                     // 优先按有序键树中序持久化，加载时即可保持有序
                     List<string>? keys = null;
-                    SortedKeyTree tree;
-                    if (this.indexKeyTrees != null && this.indexKeyTrees.TryGetValue(colName, out tree)) {
-                        keys = new List<string>();
-                        keys.Reserve(tree.Count());
-                        tree.CollectAll(keys);
-                    } else {
+                    if (this.indexKeyTrees != null) {
+                        SortedKeyTree tree;
+                        if (this.indexKeyTrees.TryGetValue(colName, out tree)) {
+                            keys = new List<string>();
+                            keys.Reserve(tree.Count());
+                            tree.CollectAll(keys);
+                        }
+                    }
+                    if (keys == null) {
                         keys = map!.Keys;
                     }
                     int kCount = keys!.Count;
@@ -1245,10 +1259,14 @@ public partial class RecordTable {
                 for (int i = 0; i < oldIndexCols.Count; i = i + 1) {
                     string idxName = oldIndexCols[i];
                     bool isUnique = this.uniqueIndexes != null && this.uniqueIndexes.ContainsKey(idxName);
-                    List<string> compParts;
-                    if (this.compositeIndexes != null && this.compositeIndexes.TryGetValue(idxName, out compParts)) {
-                        string[] colArr = new string[compParts.Count];
-                        for (int p = 0; p < compParts.Count; p = p + 1) { colArr[p] = compParts[p]; }
+                    List<string>? compParts = null;
+                    if (this.compositeIndexes != null) {
+                        List<string> cp;
+                        if (this.compositeIndexes.TryGetValue(idxName, out cp)) { compParts = cp; }
+                    }
+                    if (compParts != null) {
+                        string[] colArr = new string[compParts!.Count];
+                        for (int p = 0; p < compParts!.Count; p = p + 1) { colArr[p] = compParts![p]; }
                         if (isUnique) { tmp.EnsureUniqueCompositeIndex(colArr); }
                         else { tmp.EnsureCompositeIndex(colArr); }
                     } else {

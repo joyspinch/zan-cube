@@ -32,9 +32,11 @@ public class CubeMvccTx {
     public RecordRow? Get(int id) {
         if (this.aborted) { throw new InvalidOperationException("MVCC transaction is aborted"); }
         if (this.stagedDeletes != null && this.stagedDeletes.Contains(id)) { return null; }
-        RecordRow local;
-        if (this.stagedUpdates != null && this.stagedUpdates.TryGetValue(id, out local)) {
-            return local;
+        if (this.stagedUpdates != null) {
+            RecordRow local;
+            if (this.stagedUpdates.TryGetValue(id, out local)) {
+                return local;
+            }
         }
         return this.owner.GetAtSeq(id, this.readSeq);
     }

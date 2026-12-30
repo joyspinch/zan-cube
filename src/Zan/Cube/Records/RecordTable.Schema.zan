@@ -180,8 +180,9 @@ public partial class RecordTable {
             if (idxName == null) {
                 throw new InvalidOperationException("composite index not found");
             }
+            if (this.indexKeyTrees == null) { return res; }
             SortedKeyTree tree;
-            if (this.indexKeyTrees == null || !this.indexKeyTrees.TryGetValue(idxName, out tree)) {
+            if (!this.indexKeyTrees.TryGetValue(idxName, out tree)) {
                 return res;
             }
             List<string> partCols = this.compositeIndexes[idxName];
@@ -840,9 +841,11 @@ public partial class RecordTable {
     }
 
     internal string ExtractIndexKeyByNameLocked(RecordRow r, string idxName) {
-        List<string> partCols;
-        if (this.compositeIndexes != null && this.compositeIndexes.TryGetValue(idxName, out partCols)) {
-            return this.ExtractCompositeKeyLocked(r, partCols);
+        if (this.compositeIndexes != null) {
+            List<string> partCols;
+            if (this.compositeIndexes.TryGetValue(idxName, out partCols)) {
+                return this.ExtractCompositeKeyLocked(r, partCols);
+            }
         }
         RecordColumn? col = this.schema!.FindColumn(idxName);
         return col != null ? RecordTable.ExtractColKeyFor(r, col) : null!;

@@ -1,0 +1,191 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeIoFaultInjection;
+
+// 真实 I/O 故障与撕裂写/断电注入测试：
+// 1. ZTAB v1/v2/v3 的 .zwal / .tx.zwal 半截帧、坏校验和尾帧注入恢复
+// 2. 检查点中断残留 .tmp 文件存在时的干净恢复
+// 3. POSIX 只读权限 I/O 失败注入（提交/建表失败不损坏已提交数据，恢复权限后无缝续写）
+public class Program {
+    #if !WINDOWS
+    [DllImport("crt", EntryPoint = "chmod")]
+    static extern int PosixChmod(string path, int mode);
+    #endif
+
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void CleanupDir(string dir) {
+        if (Directory.Exists(dir)) {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    private static void AppendBytes(string path, byte[] extra) {
+        byte[] orig = File.Exists(path) ? File.ReadAllBytes(path) : new byte[0];
+        byte[] combined = new byte[orig.Length + extra.Length];
+        if (orig.Length > 0) { Buffer.BlockCopy(orig, 0, combined, 0, orig.Length); }
+        Buffer.BlockCopy(extra, 0, combined, orig.Length, extra.Length);
+        File.WriteAllBytes(path, combined);
+    }
+
+    private static void TestTornWalTailRecovery(string mode) {
+        string dir = "/tmp/cube_io_fault_torn_" + mode;
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        c.Execute("PRAGMA synchronous = FULL", new DbParams());
+        c.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+        ZanDatabase? rawDb = c.UnderlyingDatabase();
+        RecordTable rt = rawDb!.GetRecordTable("t");
+        if (mode == "v1") {
+            rt.SetRowCacheCap(65536);
+            rt.SetBlockCompression(false);
+        } else if (mode == "v3") {
+            rt.SetRowCacheCap(65536);
+            rt.SetBlockCompression(true);
+        }
+
+        // 前 10 行自动提交 + 后 10 行显式事务提交（覆盖 .zwal 与 .tx.zwal）
+        for (int i = 1; i <= 10; i = i + 1) {
+            c.Execute("INSERT INTO t (id, v) VALUES (?, ?)", DbParams.Of(i, i));
+        }
+        c.BeginTransaction();
+        for (int i = 11; i <= 20; i = i + 1) {
+            c.Execute("INSERT INTO t (id, v) VALUES (?, ?)", DbParams.Of(i, i));
+        }
+        c.Commit();
+        string walPath = rt.walPath;
+        c.Close();
+
+        // 注入 1：截断的 7 字节半截帧头到表 WAL + 事务 WAL
+        byte[] tornHdr = new byte[7];
+        tornHdr[0] = (byte)0x5A; tornHdr[1] = (byte)0x57; tornHdr[2] = (byte)0xFF; tornHdr[3] = (byte)0x11;
+        tornHdr[4] = (byte)0x22; tornHdr[5] = (byte)0x33; tornHdr[6] = (byte)0x44;
+        if (File.Exists(walPath)) { AppendBytes(walPath, tornHdr); }
+        string txWalPath = dbPath + ".tx.zwal";
+        if (File.Exists(txWalPath)) { AppendBytes(txWalPath, tornHdr); }
+
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        DbResult r2 = c2.Query("SELECT COUNT(*), SUM(v) FROM t", new DbParams());
+        Assert(r2.GetInt(0, 0) == 20L && r2.GetInt(0, 1) == 210L, "torn header recovery (" + mode + ") mismatch");
+        c2.Close();
+
+        // 注入 2：32 字节坏 CRC 垃圾尾帧
+        byte[] garbage = new byte[32];
+        for (int i = 0; i < 32; i = i + 1) { garbage[i] = (byte)((i * 73 + 19) & 255); }
+        if (File.Exists(walPath)) { AppendBytes(walPath, garbage); }
+        if (File.Exists(txWalPath)) { AppendBytes(txWalPath, garbage); }
+
+        CubeSqlConnection c3 = CubeSqlConnection.Open(dbPath);
+        DbResult r3 = c3.Query("SELECT COUNT(*), SUM(v) FROM t", new DbParams());
+        Assert(r3.GetInt(0, 0) == 20L && r3.GetInt(0, 1) == 210L, "corrupt CRC tail recovery (" + mode + ") mismatch");
+        // 恢复后可继续正常写入
+        c3.Execute("INSERT INTO t (id, v) VALUES (21, 100)", new DbParams());
+        DbResult r4 = c3.Query("SELECT COUNT(*), SUM(v) FROM t", new DbParams());
+        Assert(r4.GetInt(0, 0) == 21L && r4.GetInt(0, 1) == 310L, "post-recovery write (" + mode + ") mismatch");
+        c3.Close();
+
+        CleanupDir(dir);
+        Console.WriteLine("PASS_IO_TORN_WAL_" + mode);
+    }
+
+    private static void TestLeftoverCheckpointTmp() {
+        string dir = "/tmp/cube_io_fault_tmp";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        c.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+        c.BeginTransaction();
+        for (int i = 1; i <= 50; i = i + 1) {
+            c.Execute("INSERT INTO items (id, v) VALUES (?, ?)", DbParams.Of(i, i * 2));
+        }
+        c.Commit();
+        ZanDatabase? rawDb = c.UnderlyingDatabase();
+        RecordTable rt = rawDb!.GetRecordTable("items");
+        string tabPath = rt.tabPath;
+        c.Close();
+
+        // 模拟检查点原子改名前断电残留的损坏 .tmp 文件
+        File.WriteAllText(tabPath + ".tmp", "CORRUPTED_PARTIAL_CHECKPOINT_TMP");
+
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        DbResult r = c2.Query("SELECT COUNT(*), SUM(v) FROM items", new DbParams());
+        Assert(r.GetInt(0, 0) == 50L && r.GetInt(0, 1) == 2550L, "leftover .tmp must not corrupt live table");
+        c2.Close();
+
+        CleanupDir(dir);
+        Console.WriteLine("PASS_IO_LEFTOVER_TMP");
+    }
+
+    private static void TestReadOnlyPermissionFailureInjection() {
+        #if !WINDOWS
+        string dir = "/tmp/cube_io_fault_ro";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        c.Execute("PRAGMA synchronous = FULL", new DbParams());
+        c.Execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+        c.BeginTransaction();
+        for (int i = 1; i <= 10; i = i + 1) {
+            c.Execute("INSERT INTO ledger (id, v) VALUES (?, ?)", DbParams.Of(i, i));
+        }
+        c.Commit();
+        c.Close();
+
+        // 锁死目录为 0555（只读不可创建新文件），验证新表 DDL 失败不破坏既有库
+        PosixChmod(dir, 365); // 0555
+        bool createFailed = false;
+        CubeSqlConnection cRo = CubeSqlConnection.Open(dbPath);
+        try {
+            cRo.Execute("CREATE TABLE blocked_tbl (id INTEGER PRIMARY KEY, x INTEGER)", new DbParams());
+        } catch (Exception) {
+            createFailed = true;
+        }
+        // 既有数据仍可读且完整
+        DbResult rRead = cRo.Query("SELECT COUNT(*), SUM(v) FROM ledger", new DbParams());
+        Assert(rRead.GetInt(0, 0) == 10L && rRead.GetInt(0, 1) == 55L, "read-only dir must keep committed ledger intact");
+        cRo.Close();
+
+        // 恢复目录写权限 0755，重开并继续写入
+        PosixChmod(dir, 493); // 0755
+        Assert(createFailed, "CREATE TABLE in 0555 read-only dir must fail cleanly");
+
+        CubeSqlConnection cRec = CubeSqlConnection.Open(dbPath);
+        DbResult rRec = cRec.Query("SELECT COUNT(*), SUM(v) FROM ledger", new DbParams());
+        Assert(rRec.GetInt(0, 0) == 10L && rRec.GetInt(0, 1) == 55L, "reopen after chmod recovery must preserve all 10 rows");
+        cRec.Execute("INSERT INTO ledger (id, v) VALUES (11, 45)", new DbParams());
+        DbResult rAfter = cRec.Query("SELECT COUNT(*), SUM(v) FROM ledger", new DbParams());
+        Assert(rAfter.GetInt(0, 0) == 11L && rAfter.GetInt(0, 1) == 100L, "write after chmod recovery must succeed");
+        cRec.Close();
+
+        CleanupDir(dir);
+        Console.WriteLine("PASS_IO_PERMISSION_FAULT_INJECTION");
+        #else
+        Console.WriteLine("PASS_IO_PERMISSION_FAULT_INJECTION");
+        #endif
+    }
+
+    public static void Main(string[] args) {
+        TestTornWalTailRecovery("v1");
+        TestTornWalTailRecovery("v2");
+        TestTornWalTailRecovery("v3");
+        TestLeftoverCheckpointTmp();
+        TestReadOnlyPermissionFailureInjection();
+        Console.WriteLine("ALL_IO_FAULT_INJECTION_PASSED");
+    }
+}

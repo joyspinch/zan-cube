@@ -405,7 +405,7 @@ public class RecordRow {
                 if (this.fastVarCols[i] == col) { return this.fastVarVals[i]; }
             }
         }
-        string cachedStr;
+        string cachedStr = "";
         if (this.varStrs != null && this.varStrs!.TryGetValue(col.name, out cachedStr)) {
             return cachedStr;
         }
@@ -475,9 +475,11 @@ public class RecordRow {
         if (col == null || col.dataType != RecordDataType.Blob) {
             throw new ArgumentException("invalid column or type mismatch for: " + colName);
         }
-        byte[] cachedBlob;
-        if (this.blobs != null && this.blobs!.TryGetValue(colName, out cachedBlob)) {
-            return cachedBlob;
+        if (this.blobs != null) {
+            byte[] cachedBlob;
+            if (this.blobs!.TryGetValue(colName, out cachedBlob)) {
+                return cachedBlob;
+            }
         }
         int off = col.offset;
         long bOff = (long)(this.data[off] & 255) | ((long)(this.data[off + 1] & 255) << 8) |

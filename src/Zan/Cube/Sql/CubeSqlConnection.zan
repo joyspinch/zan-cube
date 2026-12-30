@@ -16,7 +16,8 @@ internal class CubeSharedDbEntry {
     public AtomicInt metaVersion;
     public AtomicInt writeVersion;
     public object sqlCommitLock;
-    public Dict<string, CubeSqlConnection> uncommittedTables;
+    public int nextConnSeq;
+    public Dict<string, int> uncommittedTables;
 
     public CubeSharedDbEntry(ZanDatabase db, string tempDir) {
         this.db = db;
@@ -28,20 +29,28 @@ internal class CubeSharedDbEntry {
         this.metaVersion = new AtomicInt(1);
         this.writeVersion = new AtomicInt(1);
         this.sqlCommitLock = new object();
-        this.uncommittedTables = new Dict<string, CubeSqlConnection>();
+        this.nextConnSeq = 0;
+        this.uncommittedTables = new Dict<string, int>();
     }
 
-    public bool IsTableHiddenFromConnNoLock(string name, CubeSqlConnection conn) {
-        CubeSqlConnection owner;
-        if (this.uncommittedTables.TryGetValue(name, out owner)) {
-            return owner != conn;
+    public int AllocConnId() {
+        lock (this.sqlCommitLock) {
+            this.nextConnSeq = this.nextConnSeq + 1;
+            return this.nextConnSeq;
+        }
+    }
+
+    public bool IsTableHiddenFromConnNoLock(string name, int connId) {
+        int ownerId = 0;
+        if (this.uncommittedTables.TryGetValue(name, out ownerId)) {
+            return ownerId != connId;
         }
         return false;
     }
 
-    public bool IsTableHiddenFromConn(string name, CubeSqlConnection conn) {
+    public bool IsTableHiddenFromConn(string name, int connId) {
         lock (this.sqlCommitLock) {
-            return this.IsTableHiddenFromConnNoLock(name, conn);
+            return this.IsTableHiddenFromConnNoLock(name, connId);
         }
     }
 
@@ -99,6 +108,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private string dbKey;
     private ZanDatabase? db;
     private CubeSharedDbEntry? sharedEntry;
+    private int connId;
     private int seenMetaVersion;
     private bool connected;
     private object syncLock;
@@ -132,6 +142,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.dbKey = dbKey;
         this.db = db;
         this.sharedEntry = sharedEntry;
+        this.connId = sharedEntry != null ? sharedEntry.AllocConnId() : 1;
         this.seenMetaVersion = sharedEntry != null ? (int)sharedEntry.metaVersion.Load() : 0;
         this.connected = true;
         this.syncLock = new object();
@@ -286,7 +297,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         for (int i = 0; i < allTables.Count; i = i + 1) {
             string tn = allTables[i];
             if (this.IsTableDroppedInTxLocked(tn)) { continue; }
-            if (se != null && se.IsTableHiddenFromConn(tn, this)) { continue; }
+            if (se != null && se.IsTableHiddenFromConn(tn, this.connId)) { continue; }
             if (!this.tableCache.ContainsKey(tn)) {
                 RecordTable rt = d.GetRecordTable(tn);
                 if (rt != null && rt.IsOpen()) {
@@ -1033,7 +1044,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
 
     private RecordTable RequireTableInternalLocked(string name, bool holdingCommitLock) {
         CubeSharedDbEntry? se = this.sharedEntry;
-        if (this.IsTableDroppedInTxLocked(name) || (se != null && (holdingCommitLock ? se.IsTableHiddenFromConnNoLock(name, this) : se.IsTableHiddenFromConn(name, this)))) {
+        if (this.IsTableDroppedInTxLocked(name) || (se != null && (holdingCommitLock ? se.IsTableHiddenFromConnNoLock(name, this.connId) : se.IsTableHiddenFromConn(name, this.connId)))) {
             this.lastError = "no such table: " + name;
             throw new DbException("no such table: " + name, 1, DbProvider.SQLite);
         }
@@ -1062,7 +1073,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private bool TableExistsInternalLocked(string name, bool holdingCommitLock) {
         CubeSharedDbEntry? se = this.sharedEntry;
         if (this.IsTableDroppedInTxLocked(name)) { return false; }
-        if (se != null && (holdingCommitLock ? se.IsTableHiddenFromConnNoLock(name, this) : se.IsTableHiddenFromConn(name, this))) {
+        if (se != null && (holdingCommitLock ? se.IsTableHiddenFromConnNoLock(name, this.connId) : se.IsTableHiddenFromConn(name, this.connId))) {
             return false;
         }
         RecordTable cached;
