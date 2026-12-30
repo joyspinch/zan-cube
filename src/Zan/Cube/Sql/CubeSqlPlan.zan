@@ -1,0 +1,124 @@
+using System.Collections.Generic;
+
+namespace Zan.Cube;
+
+// 预编译 SQL 语句执行计划（单连接缓存复用，消除重复词法与语法解析开销）
+public class CubeSqlPlan {
+    public static const int STMT_NOOP = 0;
+    public static const int STMT_CREATE_TABLE = 1;
+    public static const int STMT_DROP_TABLE = 2;
+    public static const int STMT_CREATE_INDEX = 3;
+    public static const int STMT_DROP_INDEX = 4;
+    public static const int STMT_INSERT = 5;
+    public static const int STMT_UPDATE = 6;
+    public static const int STMT_DELETE = 7;
+    public static const int STMT_SELECT = 8;
+    public static const int STMT_BEGIN = 9;
+    public static const int STMT_COMMIT = 10;
+    public static const int STMT_ROLLBACK = 11;
+    public static const int STMT_PRAGMA = 12;
+
+    public static const int JOIN_NONE = 0;
+    public static const int JOIN_INNER = 1;
+    public static const int JOIN_LEFT = 2;
+
+    public int stmtKind;
+    public bool isExplain;
+    public string tableName;
+    public string tableAlias;
+    public int joinType;
+    public string joinTableName;
+    public string joinTableAlias;
+    public string joinLeftQual;
+    public string joinLeftCol;
+    public string joinRightQual;
+    public string joinRightCol;
+    public string indexName;
+    public string indexCol;
+    public bool isUniqueIndex;
+    public bool ifNotExists;
+    public bool ifExists;
+    public bool orReplace;
+    public bool orIgnore;
+    public bool distinct;
+    public List<CubeSqlColDef>? colDefs;
+    public List<string>? tablePkCols;
+    public List<string>? insertCols;
+    public List<List<CubeSqlVal>>? insertRows;
+    public List<CubeSqlSetItem>? setItems;
+    public List<CubeSqlSelectItem>? selectItems;
+    public CubeSqlPred? wherePred;
+    public string groupByCol;
+    public List<CubeSqlOrderItem>? orderItems;
+    public bool hasLimit;
+    public CubeSqlVal? limitVal;
+    public bool hasOffset;
+    public CubeSqlVal? offsetVal;
+    public string pragmaName;
+    public string pragmaVal;
+
+    // 预分析快路径标记（编译期判定，执行期零分支解析）
+    public bool hasAggregate;
+    public bool fastPkEq;
+    public string fastPkCol;
+    public CubeSqlVal? fastPkVal;
+    public bool fastColEq;
+    public string fastIdxCol;
+    public CubeSqlVal? fastIdxVal;
+    public bool fastColRange;
+    public CubeSqlVal? fastIdxLo;
+    public CubeSqlVal? fastIdxHi;
+    public RecordSchema? cachedInsertSchema;
+    public RecordColumn?[]? cachedInsertCols;
+    public int cachedExplicitIdIdx;
+
+    public CubeSqlPlan(int stmtKind) {
+        this.stmtKind = stmtKind;
+        this.isExplain = false;
+        this.tableName = "";
+        this.tableAlias = "";
+        this.joinType = CubeSqlPlan.JOIN_NONE;
+        this.joinTableName = "";
+        this.joinTableAlias = "";
+        this.joinLeftQual = "";
+        this.joinLeftCol = "";
+        this.joinRightQual = "";
+        this.joinRightCol = "";
+        this.indexName = "";
+        this.indexCol = "";
+        this.isUniqueIndex = false;
+        this.ifNotExists = false;
+        this.ifExists = false;
+        this.orReplace = false;
+        this.orIgnore = false;
+        this.distinct = false;
+        this.colDefs = null;
+        this.tablePkCols = null;
+        this.insertCols = null;
+        this.insertRows = null;
+        this.setItems = null;
+        this.selectItems = null;
+        this.wherePred = null;
+        this.groupByCol = "";
+        this.orderItems = null;
+        this.hasLimit = false;
+        this.limitVal = null;
+        this.hasOffset = false;
+        this.offsetVal = null;
+        this.pragmaName = "";
+        this.pragmaVal = "";
+        this.hasAggregate = false;
+        this.fastPkEq = false;
+        this.fastPkCol = "";
+        this.fastPkVal = null;
+        this.fastColEq = false;
+        this.fastIdxCol = "";
+        this.fastIdxVal = null;
+        this.fastColRange = false;
+        this.fastIdxLo = null;
+        this.fastIdxHi = null;
+        this.cachedInsertSchema = null;
+        this.cachedInsertCols = null;
+        this.cachedExplicitIdIdx = -1;
+    }
+}

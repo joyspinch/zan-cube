@@ -1,11 +1,7 @@
 using System.IO;
-using System.Text;
 using System.Threading;
 using System;
-using Zan.Data.Search;
-using Zan.Json;
 using Zan.Net.Sockets;
-using Zan.Security.Cryptography;
 
 namespace Zan.Cube;
 
@@ -23,36 +19,6 @@ public class CachePin {
     }
 }
 
-public class CollectionEntry {
-    public string name;
-    public Collection collection;
-
-    public CollectionEntry(string name, Collection collection) {
-        this.name = name != null ? name : "";
-        this.collection = collection;
-    }
-}
-
-public class CollectionSearchState {
-    public string field;
-    public string kind;
-    public string definition;
-    public string generation;
-    public string checkpoint;
-    public Bm25Index? text;
-    public VectorIndex? vector;
-    public VectorIndexOptions? options;
-    public long applied;
-
-    public CollectionSearchState(string field, string kind, string definition, string generation) {
-        this.field = field;
-        this.kind = kind;
-        this.definition = definition;
-        this.generation = generation;
-        this.checkpoint = "";
-        this.applied = -1;
-    }
-}
 
 internal class ZanDbIoLease {
     public ZanDbIoState state;

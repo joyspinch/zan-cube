@@ -1,0 +1,54 @@
+using System.Collections.Generic;
+using Zan.Json;
+
+namespace Zan.Cube.Search;
+
+// 待索引文档（绑定外部业务主键 docId 与可选次级隔离域 scopeKey）。
+public class TenantSearchDoc {
+    public string docId;
+    public string scopeKey;
+    public List<string> fieldKeys;
+    public List<string> fieldVals;
+    public float[]? vector;
+    public JsonValue? payload;
+
+    public TenantSearchDoc(string docId, string scopeKey = "") {
+        this.docId = TenantSearchIdGuard.RequireDocId(docId);
+        this.scopeKey = TenantSearchIdGuard.ValidateScope(scopeKey);
+        this.fieldKeys = new List<string>();
+        this.fieldVals = new List<string>();
+        this.vector = null;
+        this.payload = null;
+    }
+
+    public TenantSearchDoc SetField(string key, string val) {
+        if (key == null || key.Length == 0) { return this; }
+        string safeVal = val != null ? val : "";
+        for (int i = 0; i < this.fieldKeys.Count; i = i + 1) {
+            if (this.fieldKeys[i] == key) {
+                this.fieldVals[i] = safeVal;
+                return this;
+            }
+        }
+        this.fieldKeys.Add(key);
+        this.fieldVals.Add(safeVal);
+        return this;
+    }
+
+    public string GetField(string key) {
+        for (int i = 0; i < this.fieldKeys.Count; i = i + 1) {
+            if (this.fieldKeys[i] == key) { return this.fieldVals[i]; }
+        }
+        return "";
+    }
+
+    public TenantSearchDoc WithVector(float[] vec) {
+        this.vector = vec;
+        return this;
+    }
+
+    public TenantSearchDoc WithPayload(JsonValue payload) {
+        this.payload = payload;
+        return this;
+    }
+}

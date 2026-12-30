@@ -1,0 +1,419 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeP0P1Regression;
+
+// P0 + P1 硬回归测试套件：
+// - P0-1：ZTAB v1 / v2 / v3 在 63 / 64 / 65 笔事务（跨越 64 笔自动检查点）后真实 _exit 崩溃无损恢复
+// - P0-2：显式事务（.tx.zwal）与自动提交（.zwal）双向交错写入后真实 _exit 崩溃不回退
+// - P0-3：普通 id INTEGER 业务列不被误判为物理行号；id INTEGER PRIMARY KEY 显式非顺序主键(42)与重复主键校验
+// - P0-4：原生 RecordTable 与 SQL 双连接 MVCC 快照隔离、v=v+1 原子更新、PRAGMA synchronous=OFF 不降级 FULL 连接
+// - P1：SQLite 差分边界矩阵（约束、DEFAULT、NULL、未知列拒绝、同事务可见性、last_insert_rowid、LIMIT 0/OFFSET、DDL 回滚）
+public class Program {
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "ExitProcess")]
+    static extern void ExitHard(int code);
+    #else
+    [DllImport("crt", EntryPoint = "_exit")]
+    static extern void ExitHard(int code);
+    #endif
+
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void AssertThrows(Action fn, string expectedSubstr, string msg) {
+        bool threw = false;
+        string err = "";
+        try {
+            fn();
+        } catch (Exception ex) {
+            threw = true;
+            err = ex.Message;
+        }
+        Assert(threw, msg + " (expected throw, but succeeded)");
+        if (expectedSubstr.Length > 0) {
+            Assert(err.Contains(expectedSubstr), msg + " (got '" + err + "', expected '" + expectedSubstr + "')");
+        }
+    }
+
+    private static void CleanupDir(string dir) {
+        if (Directory.Exists(dir)) {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    private static void RunWorker(string scenario, string dbPath, string arg3) {
+        if (scenario == "p0_1_v1" || scenario == "p0_1_v2" || scenario == "p0_1_v3") {
+            int txCount = (int)Convert.ToInt64(arg3);
+            CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+            conn.Execute("PRAGMA synchronous = FULL");
+            conn.Execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, v INTEGER)");
+            ZanDatabase? rawDb = conn.UnderlyingDatabase();
+            RecordTable rt = rawDb!.GetRecordTable("acct");
+            if (scenario == "p0_1_v1") {
+                rt.SetRowCacheCap(65536);
+                rt.SetBlockCompression(false);
+            } else if (scenario == "p0_1_v2") {
+                rt.SetRowCacheCap(0);
+            } else {
+                rt.SetRowCacheCap(65536);
+                rt.SetBlockCompression(true);
+            }
+
+            conn.BeginTransaction();
+            for (int i = 1; i <= 2000; i = i + 1) {
+                conn.Execute("INSERT INTO acct (id, v) VALUES (?, 1)", DbParams.Of(i));
+            }
+            conn.Commit();
+
+            for (int t = 1; t <= txCount; t = t + 1) {
+                conn.BeginTransaction();
+                conn.Execute("UPDATE acct SET v = v + ? WHERE id = ?", DbParams.Of(t, t));
+                conn.Commit();
+            }
+            // 模拟真实断电/强杀，跳过正常 Close
+            ExitHard(99);
+        } else if (scenario == "p0_2_explicit_then_auto") {
+            CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+            conn.Execute("PRAGMA synchronous = FULL");
+            conn.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+            conn.Execute("INSERT INTO t (id, v) VALUES (1, 1)");
+            conn.BeginTransaction();
+            conn.Execute("UPDATE t SET v = 2 WHERE id = 1");
+            conn.Commit();
+            conn.Execute("UPDATE t SET v = 3 WHERE id = 1");
+            DbResult r = conn.Query("SELECT v FROM t WHERE id = 1");
+            if (r.RowCount() != 1 || r.GetInt(0, 0) != 3) { ExitHard(2); }
+            ExitHard(99);
+        } else if (scenario == "p0_2_auto_then_explicit") {
+            CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+            conn.Execute("PRAGMA synchronous = FULL");
+            conn.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+            conn.Execute("INSERT INTO t (id, v) VALUES (1, 1)");
+            conn.Execute("UPDATE t SET v = 2 WHERE id = 1");
+            conn.BeginTransaction();
+            conn.Execute("UPDATE t SET v = 3 WHERE id = 1");
+            conn.Commit();
+            DbResult r = conn.Query("SELECT v FROM t WHERE id = 1");
+            if (r.RowCount() != 1 || r.GetInt(0, 0) != 3) { ExitHard(2); }
+            ExitHard(99);
+        } else if (scenario == "p0_2_alternating") {
+            CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+            conn.Execute("PRAGMA synchronous = FULL");
+            conn.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+            conn.Execute("INSERT INTO t (id, v) VALUES (1, 10)");
+            for (int step = 1; step <= 10; step = step + 1) {
+                if (step % 2 == 1) {
+                    conn.BeginTransaction();
+                    conn.Execute("UPDATE t SET v = ? WHERE id = 1", DbParams.Of(10 + step));
+                    conn.Commit();
+                } else {
+                    conn.Execute("UPDATE t SET v = ? WHERE id = 1", DbParams.Of(10 + step));
+                }
+            }
+            ExitHard(99);
+        }
+    }
+
+    private static void TestP0_1_AutoCheckpointCrash(string self) {
+        string[] modes = new string[] { "p0_1_v1", "p0_1_v2", "p0_1_v3" };
+        int[] counts = new int[] { 63, 64, 65 };
+        for (int mi = 0; mi < modes.Length; mi = mi + 1) {
+            for (int ci = 0; ci < counts.Length; ci = ci + 1) {
+                string mode = modes[mi];
+                int txCnt = counts[ci];
+                string dir = "/tmp/cube_p0_1_" + mode + "_" + Convert.ToString(txCnt);
+                CleanupDir(dir);
+                Directory.CreateDirectory(dir);
+                string dbPath = dir + "/db";
+
+                List<string> args = new List<string>();
+                args.Add("--worker");
+                args.Add(mode);
+                args.Add(dbPath);
+                args.Add(Convert.ToString(txCnt));
+                Process.RunSafe(self, args);
+
+                long expectedSum = 2000L + (long)txCnt * (long)(txCnt + 1) / 2L;
+                CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+                DbResult r = conn.Query("SELECT SUM(v), COUNT(*) FROM acct");
+                Assert(r.RowCount() == 1, mode + " tx=" + Convert.ToString(txCnt) + " agg row");
+                Assert(r.GetLong(0, 1) == 2000L, mode + " tx=" + Convert.ToString(txCnt) + " count");
+                Assert(r.GetLong(0, 0) == expectedSum,
+                    mode + " tx=" + Convert.ToString(txCnt) + " SUM mismatch: got " + r.GetString(0, 0) + " expected " + Convert.ToString(expectedSum));
+                conn.Close();
+                CleanupDir(dir);
+            }
+        }
+        Console.WriteLine("PASS_P0_1_CHECKPOINT_CRASH_V1_V2_V3");
+    }
+
+    private static void TestP0_2_MixedWalOrder(string self) {
+        string[] scenarios = new string[] { "p0_2_explicit_then_auto", "p0_2_auto_then_explicit", "p0_2_alternating" };
+        int[] expectedVals = new int[] { 3, 3, 20 };
+        for (int i = 0; i < scenarios.Length; i = i + 1) {
+            string sc = scenarios[i];
+            string dir = "/tmp/cube_" + sc;
+            CleanupDir(dir);
+            Directory.CreateDirectory(dir);
+            string dbPath = dir + "/db";
+
+            List<string> args = new List<string>();
+            args.Add("--worker");
+            args.Add(sc);
+            args.Add(dbPath);
+            args.Add("0");
+            Process.RunSafe(self, args);
+
+            CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+            DbResult r = conn.Query("SELECT v FROM t WHERE id = 1");
+            Assert(r.RowCount() == 1, sc + " row count");
+            Assert(r.GetInt(0, 0) == expectedVals[i],
+                sc + " value mismatch: got " + r.GetString(0, 0) + " expected " + Convert.ToString(expectedVals[i]));
+            conn.Close();
+            CleanupDir(dir);
+        }
+        Console.WriteLine("PASS_P0_2_MIXED_WAL_RECOVERY");
+    }
+
+    private static void TestP0_3_BusinessIdAndExplicitPk() {
+        string dir = "/tmp/cube_p0_3_id";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+
+        // 1. 普通业务列 id INTEGER（非主键、乱序插入）：UPDATE WHERE id=1 必须更新 id=1 而非物理第 1 行(id=2)
+        conn.Execute("CREATE TABLE t (id INTEGER, v INTEGER)");
+        conn.Execute("INSERT INTO t (id, v) VALUES (2, 20), (1, 10)");
+        conn.Execute("UPDATE t SET v = 99 WHERE id = 1");
+        DbResult r1 = conn.Query("SELECT id FROM t WHERE v = 99");
+        Assert(r1.RowCount() == 1 && r1.GetInt(0, 0) == 1, "plain id col UPDATE targeted wrong row: got " + (r1.RowCount() > 0 ? r1.GetString(0, 0) : "empty"));
+        DbResult r2 = conn.Query("SELECT v FROM t WHERE id = 2");
+        Assert(r2.RowCount() == 1 && r2.GetInt(0, 0) == 20, "plain id=2 row must stay 20");
+        conn.Execute("DELETE FROM t WHERE id = 2");
+        DbResult r3 = conn.Query("SELECT id, v FROM t");
+        Assert(r3.RowCount() == 1 && r3.GetInt(0, 0) == 1 && r3.GetInt(0, 1) == 99, "plain id DELETE targeted wrong row");
+
+        // 2. INTEGER PRIMARY KEY 显式非顺序主键 42 + 重复主键拒绝 + 自增推进
+        conn.Execute("CREATE TABLE pk_t (id INTEGER PRIMARY KEY, v INTEGER)");
+        conn.Execute("INSERT INTO pk_t (id, v) VALUES (42, 100)");
+        DbResult r4 = conn.Query("SELECT id, v FROM pk_t WHERE id = 42");
+        Assert(r4.RowCount() == 1 && r4.GetInt(0, 0) == 42 && r4.GetInt(0, 1) == 100, "explicit PK 42 preserved");
+        DbResult rLast = conn.Query("SELECT last_insert_rowid()");
+        Assert(rLast.GetLong(0, 0) == 42L, "last_insert_rowid should be 42");
+
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO pk_t (id, v) VALUES (42, 200)");
+        }, "UNIQUE", "duplicate PK must throw");
+
+        conn.Execute("INSERT OR IGNORE INTO pk_t (id, v) VALUES (42, 200)");
+        Assert(conn.Query("SELECT v FROM pk_t WHERE id = 42").GetInt(0, 0) == 100, "OR IGNORE keeps 100");
+        conn.Execute("INSERT OR REPLACE INTO pk_t (id, v) VALUES (42, 300)");
+        Assert(conn.Query("SELECT v FROM pk_t WHERE id = 42").GetInt(0, 0) == 300, "OR REPLACE updates to 300");
+
+        conn.Execute("INSERT INTO pk_t (v) VALUES (400)");
+        DbResult rAuto = conn.Query("SELECT last_insert_rowid()");
+        Assert(rAuto.GetLong(0, 0) == 43L, "next auto PK after 42 should be 43, got " + rAuto.GetString(0, 0));
+
+        // 冷重开后非稠密主键仍正常点查
+        conn.Close();
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        Assert(c2.Query("SELECT v FROM pk_t WHERE id = 42").GetInt(0, 0) == 300, "reopen explicit PK 42");
+        Assert(c2.Query("SELECT v FROM pk_t WHERE id = 43").GetInt(0, 0) == 400, "reopen auto PK 43");
+        c2.Close();
+
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_3_BUSINESS_ID_AND_PK");
+    }
+
+    private static void TestP0_4_MvccSnapshotAndSharedDurability() {
+        string dir = "/tmp/cube_p0_4_mvcc";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+
+        // 1. 原生 RecordTable + CubeDbTx MVCC 快照一致性
+        string nativePath = dir + "/native";
+        ZanDatabase db = ZanDatabase.Open(nativePath, ZanStore.DUR_SYNC);
+        RecordSchema sc = new RecordSchema();
+        sc.AddInt64("v");
+        RecordTable rt = db.GetRecordTable("kv", sc);
+        RecordRow r0 = rt.NewRow();
+        r0.SetInt64("v", 1L);
+        int rowId = rt.Add(r0);
+
+        CubeMvccTx s1 = rt.BeginSnapshot()!;
+        Assert(s1.Get(rowId)!.GetInt64("v") == 1L, "snap1 initial read == 1");
+        RecordRow rUpd2 = rt.NewRow();
+        rUpd2.SetInt64("v", 2L);
+        rt.Update(rowId, rUpd2);
+        Assert(s1.Get(rowId)!.GetInt64("v") == 1L, "snap1 must remain isolated at 1 after direct Update(2)");
+        s1.Commit();
+
+        RecordRow rUpd4 = rt.NewRow();
+        rUpd4.SetInt64("v", 4L);
+        rt.Update(rowId, rUpd4);
+        CubeMvccTx s2 = rt.BeginSnapshot()!;
+        Assert(s2.Get(rowId)!.GetInt64("v") == 4L, "new snap2 must observe latest direct Update(4)");
+        s2.Commit();
+
+        // 当前值为 3，事务执行 v = v + 1 -> 4
+        RecordRow rUpd3 = rt.NewRow();
+        rUpd3.SetInt64("v", 3L);
+        rt.Update(rowId, rUpd3);
+        CubeDbTx tx = db.BeginDbTransaction();
+        RecordRow cur = tx.Get("kv", rowId)!;
+        long curV = cur.GetInt64("v");
+        Assert(curV == 3L, "tx read before inc == 3");
+        cur.SetInt64("v", curV + 1L);
+        tx.Update("kv", rowId, cur);
+        tx.Commit();
+        Assert(rt.Get(rowId)!.GetInt64("v") == 4L, "after tx v=v+1 must be 4");
+        db.Close();
+
+        // 2. SQL 双连接 MVCC 快照隔离 + PRAGMA synchronous=OFF 不降级 FULL 连接
+        string sqlPath = dir + "/sql";
+        CubeSqlConnection c1 = CubeSqlConnection.Open(sqlPath);
+        c1.Execute("PRAGMA synchronous = FULL");
+        c1.Execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, v INTEGER)");
+        c1.Execute("INSERT INTO acct (id, v) VALUES (1, 10)");
+
+        CubeSqlConnection c2 = CubeSqlConnection.Open(sqlPath);
+        c2.Execute("PRAGMA synchronous = OFF");
+        // c1 为 FULL、c2 为 OFF：底层表耐久模式必须保持 DUR_SYNC
+        RecordTable sharedRt = c1.UnderlyingDatabase()!.GetRecordTable("acct");
+        Assert(sharedRt.durability == RecordTable.DUR_SYNC, "PRAGMA OFF on conn2 must not downgrade FULL conn1");
+
+        c1.BeginTransaction();
+        Assert(c1.Query("SELECT v FROM acct WHERE id = 1").GetInt(0, 0) == 10, "c1 sees 10");
+        c2.Execute("UPDATE acct SET v = 20 WHERE id = 1");
+        Assert(c1.Query("SELECT v FROM acct WHERE id = 1").GetInt(0, 0) == 10, "c1 snapshot must stay 10 after c2 commit");
+        c1.Commit();
+        Assert(c1.Query("SELECT v FROM acct WHERE id = 1").GetInt(0, 0) == 20, "c1 sees 20 after commit");
+
+        c1.Close();
+        c2.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P0_4_MVCC_AND_DURABILITY");
+    }
+
+    private static void TestP1_SqliteDifferentialMatrix() {
+        string dir = "/tmp/cube_p1_sql_diff";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+
+        // 1. NOT NULL / DEFAULT / UNIQUE / 未知列拒绝
+        conn.Execute("CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE, age INTEGER NOT NULL DEFAULT 7, note TEXT)");
+        conn.Execute("INSERT INTO u (email) VALUES ('a@b.com')");
+        DbResult ru1 = conn.Query("SELECT id, email, age, note FROM u WHERE id = 1");
+        Assert(ru1.RowCount() == 1, "u row 1");
+        Assert(ru1.GetInt(0, 2) == 7, "DEFAULT 7 applied");
+        Assert(ru1.IsNull(0, 3), "omitted nullable column is NULL");
+
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO u (email, age) VALUES ('b@b.com', NULL)");
+        }, "NOT NULL", "NOT NULL violation on INSERT");
+
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO u (email, age) VALUES ('a@b.com', 20)");
+        }, "UNIQUE", "UNIQUE violation on INSERT");
+
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO u (no_such_col) VALUES (1)");
+        }, "no column named", "unknown column on INSERT");
+
+        AssertThrows(() => {
+            conn.Execute("UPDATE u SET no_such_col = 1 WHERE id = 1");
+        }, "no such column", "unknown column on UPDATE");
+
+        AssertThrows(() => {
+            conn.Execute("UPDATE u SET age = NULL WHERE id = 1");
+        }, "NOT NULL", "NOT NULL violation on UPDATE");
+
+        // 多个 NULL 允许写入 UNIQUE 列
+        conn.Execute("INSERT INTO u (email, age) VALUES (NULL, 10)");
+        conn.Execute("INSERT INTO u (email, age) VALUES (NULL, 11)");
+        Assert(conn.Query("SELECT COUNT(*) FROM u").GetInt(0, 0) == 3, "multiple NULLs in UNIQUE col allowed");
+
+        // 2. CREATE UNIQUE INDEX 检测已有重复与拦截后续重复
+        conn.Execute("CREATE TABLE idx_t (id INTEGER PRIMARY KEY, code TEXT)");
+        conn.Execute("INSERT INTO idx_t (code) VALUES ('X'), ('Y')");
+        conn.Execute("CREATE UNIQUE INDEX idx_code ON idx_t (code)");
+        AssertThrows(() => {
+            conn.Execute("INSERT INTO idx_t (code) VALUES ('X')");
+        }, "UNIQUE", "CREATE UNIQUE INDEX rejects future duplicate");
+
+        // 3. 真实 NULL 语义（IS NULL / IS NOT NULL / v = 0 不匹配 NULL / COUNT(v) vs COUNT(*) / SUM 全 NULL 返回 NULL）
+        conn.Execute("CREATE TABLE nt (id INTEGER PRIMARY KEY, v INTEGER)");
+        conn.Execute("INSERT INTO nt (v) VALUES (NULL), (0), (10)");
+        Assert(conn.Query("SELECT COUNT(*) FROM nt").GetInt(0, 0) == 3, "COUNT(*) == 3");
+        Assert(conn.Query("SELECT COUNT(v) FROM nt").GetInt(0, 0) == 2, "COUNT(v) ignores NULL == 2");
+        Assert(conn.Query("SELECT COUNT(*) FROM nt WHERE v IS NULL").GetInt(0, 0) == 1, "IS NULL == 1");
+        Assert(conn.Query("SELECT COUNT(*) FROM nt WHERE v IS NOT NULL").GetInt(0, 0) == 2, "IS NOT NULL == 2");
+        Assert(conn.Query("SELECT COUNT(*) FROM nt WHERE v = 0").GetInt(0, 0) == 1, "v = 0 must NOT match NULL");
+        DbResult rAllNull = conn.Query("SELECT SUM(v), MIN(v), MAX(v) FROM nt WHERE v IS NULL");
+        Assert(rAllNull.RowCount() == 1 && rAllNull.IsNull(0, 0) && rAllNull.IsNull(0, 1) && rAllNull.IsNull(0, 2), "SUM/MIN/MAX over all NULL returns NULL");
+
+        // 4. 同事务内新插入行的可见性（SELECT / COUNT(*) / SUM / ORDER BY LIMIT / UPDATE / DELETE）
+        conn.BeginTransaction();
+        conn.Execute("INSERT INTO nt (v) VALUES (100)");
+        Assert(conn.Query("SELECT COUNT(*) FROM nt").GetInt(0, 0) == 4, "same-tx COUNT(*) sees staged insert");
+        Assert(conn.Query("SELECT SUM(v) FROM nt").GetInt(0, 0) == 110, "same-tx SUM(v) sees staged insert");
+        DbResult rTop = conn.Query("SELECT v FROM nt ORDER BY v DESC LIMIT 1");
+        Assert(rTop.RowCount() == 1 && rTop.GetInt(0, 0) == 100, "same-tx ORDER BY LIMIT sees staged insert");
+        conn.Execute("UPDATE nt SET v = 200 WHERE v = 100");
+        Assert(conn.Query("SELECT SUM(v) FROM nt").GetInt(0, 0) == 210, "same-tx UPDATE staged insert");
+        conn.Execute("DELETE FROM nt WHERE v = 200");
+        Assert(conn.Query("SELECT COUNT(*) FROM nt").GetInt(0, 0) == 3, "same-tx DELETE staged insert");
+        conn.Rollback();
+        Assert(conn.Query("SELECT COUNT(*) FROM nt").GetInt(0, 0) == 3, "after rollback still 3");
+
+        // 5. LIMIT 0 / OFFSET 语义（主键快路径、聚合快路径、序消除路径）
+        Assert(conn.Query("SELECT v FROM nt WHERE id = 2 LIMIT 0").RowCount() == 0, "PK scalar LIMIT 0 == 0 rows");
+        Assert(conn.Query("SELECT * FROM nt WHERE id = 2 LIMIT 0").RowCount() == 0, "PK star LIMIT 0 == 0 rows");
+        Assert(conn.Query("SELECT v FROM nt WHERE id = 2 LIMIT 1 OFFSET 1").RowCount() == 0, "PK OFFSET 1 == 0 rows");
+        Assert(conn.Query("SELECT COUNT(*) FROM nt LIMIT 0").RowCount() == 0, "AGG LIMIT 0 == 0 rows");
+        Assert(conn.Query("SELECT id, v FROM nt ORDER BY id ASC LIMIT 0").RowCount() == 0, "ORDER BY LIMIT 0 == 0 rows");
+
+        // 6. 事务内 CREATE TABLE + ROLLBACK 表不存在
+        conn.BeginTransaction();
+        conn.Execute("CREATE TABLE tmp_rb (id INTEGER PRIMARY KEY, x INTEGER)");
+        conn.Execute("INSERT INTO tmp_rb (x) VALUES (1)");
+        conn.Rollback();
+        DbResult rMeta = conn.Query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'tmp_rb'");
+        Assert(rMeta.GetInt(0, 0) == 0, "CREATE TABLE rolled back must not exist in sqlite_master");
+        AssertThrows(() => {
+            conn.Query("SELECT * FROM tmp_rb");
+        }, "no such table", "querying rolled-back table must throw");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_P1_SQLITE_DIFF_MATRIX");
+    }
+
+    public static void Main(string[] args) {
+        if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
+            RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
+            return;
+        }
+        string self = Environment.ProcessPath;
+        TestP0_1_AutoCheckpointCrash(self);
+        TestP0_2_MixedWalOrder(self);
+        TestP0_3_BusinessIdAndExplicitPk();
+        TestP0_4_MvccSnapshotAndSharedDurability();
+        TestP1_SqliteDifferentialMatrix();
+        Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
+    }
+}

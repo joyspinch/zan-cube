@@ -1,0 +1,4 @@
+
+namespace Zan.Cube;
+
+public delegate void RecordIdVisitor(int id, RecordRow r);

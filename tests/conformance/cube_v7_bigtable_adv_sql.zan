@@ -33,9 +33,7 @@ public class Program {
         Assert(rawDb != null, "underlying db should exist");
         RecordTable rt = rawDb!.GetRecordTable("big_t");
         rt.SetRowCacheCap(65536);
-        if (useBlockCompression) {
-            rt.SetBlockCompression(true);
-        }
+        rt.SetBlockCompression(useBlockCompression);
 
         long expectedSum = 0L;
         long expectedMin = 999999999L;
@@ -56,6 +54,15 @@ public class Program {
         conn.Commit();
         conn.Execute("CREATE INDEX idx_big_grp ON big_t (grp)");
         conn.Close();
+
+        // 校验磁盘文件头确实匹配预期 ZTAB 格式版本（v1=1, v3=3），防止测试配置漂移
+        string ztabPath = dbPath + ".big_t.ztab";
+        Assert(File.Exists(ztabPath), tagName + " ztab file must exist: " + ztabPath);
+        byte[] hdr = File.ReadAllBytes(ztabPath);
+        Assert(hdr.Length >= 8, tagName + " ztab header length");
+        Assert(hdr[0] == 90 && hdr[1] == 84 && hdr[2] == 65 && hdr[3] == 66, tagName + " ZTAB magic");
+        int expectedVer = useBlockCompression ? 3 : 1;
+        Assert((hdr[4] & 255) == expectedVer, tagName + " ZTAB version mismatch: got " + Convert.ToString(hdr[4] & 255) + " expected " + Convert.ToString(expectedVer));
 
         // 2. 冷重开并设 64 KiB 上限验证自动识别与流式查询
         CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);

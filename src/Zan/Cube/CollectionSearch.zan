@@ -1,7 +1,5 @@
 using System;
-using System.IO;
 using Zan.Json;
-using System.Text;
 using Zan.Data.Search;
 namespace Zan.Cube;
 

@@ -284,7 +284,7 @@ public partial class CubeSqlConnection {
                 } else if (it.kind == CubeSqlSelectItem.SEL_CONST_TEXT) {
                     cell.kind = 2;
                     cells.Add(cell); texts.Add(it.constText);
-                } else if (CubeSqlConnection.IsRowIdCol(it.colName) && schema.FindColumn(it.colName) == null) {
+                } else if (this.IsDenseIdFastPathLocked(plan.tableName, schema, it.colName)) {
                     cell.kind = 1; cell.ival = (long)id;
                     cells.Add(cell); texts.Add("");
                 } else if (ep.hasSecondIndex && ep.secondAccessKind == CubeExecPlan.ACCESS_IDX_EQ && CubeSqlParser.AsciiLower(it.colName) == CubeSqlParser.AsciiLower(ep.secondIndexCol)) {
@@ -320,6 +320,7 @@ public partial class CubeSqlConnection {
 
         int limit = ep.limit;
         int offset = ep.offset;
+        if (limit == 0) { return result; }
         int seen = 0;
         int emitted = 0;
 
@@ -331,9 +332,9 @@ public partial class CubeSqlConnection {
             if (hi > maxId) { hi = maxId; }
             if (lo > hi) { return result; }
 
-            // 无残余谓词且无墓碑时：O(1) 跳过 OFFSET，若投影全为 id/Int64/Int32 列则走零锁零分配 Seqlock 直读
+            // 无残余谓词、无墓碑且无 NULL 时：O(1) 跳过 OFFSET，若投影全为 id/Int64/Int32 列则走零锁零分配 Seqlock 直读
             bool noTombs = rt.Count() == maxId;
-            if (ep.residualPreds.Count == 0 && noTombs) {
+            if (ep.residualPreds.Count == 0 && noTombs && !this.HasNullsLocked(plan.tableName)) {
                 if (!ep.orderDesc) {
                     lo = lo + offset;
                     if (limit >= 0 && lo + limit - 1 < hi) { hi = lo + limit - 1; }
@@ -348,8 +349,8 @@ public partial class CubeSqlConnection {
                     CubeSqlSelectItem it = sel[c];
                     if (it.kind == CubeSqlSelectItem.SEL_CONST_INT || it.kind == CubeSqlSelectItem.SEL_CONST_TEXT) { continue; }
                     if (it.kind == CubeSqlSelectItem.SEL_COL) {
+                        if (this.IsDenseIdFastPathLocked(plan.tableName, schema, it.colName)) { continue; }
                         RecordColumn? rc = schema.FindColumn(it.colName);
-                        if (rc == null && CubeSqlConnection.IsRowIdCol(it.colName)) { continue; }
                         if (rc != null && (rc.dataType == RecordDataType.Int64 || rc.dataType == RecordDataType.Int32)) {
                             fastCols[c] = rc;
                             continue;
@@ -462,7 +463,7 @@ public partial class CubeSqlConnection {
         if (orders.Count == 1) {
             CubeSqlOrderItem ord0 = orders[0];
             RecordColumn? oc = schema.FindColumn(ord0.colName);
-            bool ordIsId = oc == null && CubeSqlConnection.IsRowIdCol(ord0.colName);
+            bool ordIsId = this.IsDenseIdFastPathLocked(plan.tableName, schema, ord0.colName);
             bool ordIsInt = ordIsId || (oc != null && (oc.dataType == RecordDataType.Int64 || oc.dataType == RecordDataType.Int32));
             if (ordIsInt) {
                 bool desc = ord0.desc;
@@ -493,6 +494,18 @@ public partial class CubeSqlConnection {
                         return true;
                     });
                 }
+                if (curTx != null) {
+                    List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
+                    if (stg != null && stg.Count > 0) {
+                        int baseId = rt.TotalRows();
+                        for (int si = 0; si < stg.Count; si = si + 1) {
+                            int synId = baseId + 1 + si;
+                            if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
+                            long kv = ordIsId ? (long)synId : (oc!.dataType == RecordDataType.Int64 ? stg[si].GetInt64Fast(oc!) : (long)stg[si].GetInt32Fast(oc!));
+                            hSize = CubeSqlConnection.TopKIntPush(hIds, hKeys, hSize, k, synId, kv, desc);
+                        }
+                    }
+                }
 
                 // 对胜出的 hSize 个元素按最终顺序排序（插入/堆排序，hSize <= 4096）
                 for (int a = 1; a < hSize; a = a + 1) {
@@ -509,9 +522,17 @@ public partial class CubeSqlConnection {
                 }
 
                 int emitted = 0;
+                int baseRows = rt.TotalRows();
+                List<RecordRow>? stgOut = curTx != null ? curTx.GetStagedInserts(plan.tableName) : null;
                 for (int i = ep.offset; i < hSize && emitted < ep.limit; i = i + 1) {
                     int id = hIds[i];
-                    RecordRow? row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
+                    RecordRow? row = null;
+                    if (curTx != null && id > baseRows && stgOut != null) {
+                        int sIdx = id - baseRows - 1;
+                        if (sIdx >= 0 && sIdx < stgOut.Count) { row = stgOut[sIdx]; }
+                    } else {
+                        row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
+                    }
                     if (row == null) { continue; }
                     this.AppendProjectedRow(result, sel, schema, row, id);
                     emitted = emitted + 1;
@@ -551,6 +572,17 @@ public partial class CubeSqlConnection {
                 }
                 return true;
             });
+        }
+        if (curTx != null) {
+            List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
+            if (stg != null && stg.Count > 0) {
+                int baseId = rt.TotalRows();
+                for (int si = 0; si < stg.Count; si = si + 1) {
+                    int synId = baseId + 1 + si;
+                    if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
+                    gSize = CubeSqlConnection.TopKRowPush(gIds, gRows, gSize, k, synId, stg[si], schema, orders);
+                }
+            }
         }
 
         List<int> finalIds = new List<int>(gSize);
@@ -658,7 +690,7 @@ public partial class CubeSqlConnection {
         if (ep.emptyResult) { return res; }
 
         RecordColumn? gCol = schema.FindColumn(plan.groupByCol);
-        bool gIsId = gCol == null && CubeSqlConnection.IsRowIdCol(plan.groupByCol);
+        bool gIsId = this.IsDenseIdFastPathLocked(plan.tableName, schema, plan.groupByCol);
         bool gIsInt = gIsId || (gCol != null && (gCol.dataType == RecordDataType.Int64 || gCol.dataType == RecordDataType.Int32 || gCol.dataType == RecordDataType.Bool));
 
         RecordColumn?[] aggCols = new RecordColumn?[nSel];
@@ -705,6 +737,17 @@ public partial class CubeSqlConnection {
                 CubeSqlConnection.AccumulateGroupRow(useRow, id, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
                 return true;
             });
+        }
+        if (curTx != null) {
+            List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
+            if (stg != null && stg.Count > 0) {
+                int baseId = rt.TotalRows();
+                for (int si = 0; si < stg.Count; si = si + 1) {
+                    int synId = baseId + 1 + si;
+                    if (!CubeSqlConnection.EvalPred(plan.wherePred, stg[si], synId, schema, prms)) { continue; }
+                    CubeSqlConnection.AccumulateGroupRow(stg[si], synId, gCol, gIsId, gIsInt, sel, aggCols, aggIsFlt, intMap, strMap, grpIntKeys, grpStrKeys, grpCounts, accInt, accFlt, accInit);
+                }
+            }
         }
 
         int numGroups = grpCounts.Count;
@@ -849,6 +892,7 @@ public partial class CubeSqlConnection {
             if (k < CubeSqlSelectItem.SEL_SUM || k > CubeSqlSelectItem.SEL_MAX) { continue; }
             int slot = baseSlot + i;
             RecordColumn? rc = aggCols[i];
+            if (rc != null && row.IsNullCol(rc.colIndex)) { continue; }
             if (aggIsFlt[i] && rc != null) {
                 double dv = rc.dataType == RecordDataType.Float64 ? row.GetFloat64(rc.name) : (double)row.GetFloat32(rc.name);
                 if (k == CubeSqlSelectItem.SEL_SUM || k == CubeSqlSelectItem.SEL_AVG) { accFlt[slot] = accFlt[slot] + dv; }
@@ -886,9 +930,9 @@ public partial class CubeSqlConnection {
         }
 
         RecordColumn? lJCol = lSchema.FindColumn(lJoinCol);
-        bool lJIsId = lJCol == null && CubeSqlConnection.IsRowIdCol(lJoinCol);
+        bool lJIsId = this.IsDenseIdFastPathLocked(plan.tableName, lSchema, lJoinCol);
         RecordColumn? rJCol = rSchema.FindColumn(rJoinCol);
-        bool rJIsId = rJCol == null && CubeSqlConnection.IsRowIdCol(rJoinCol);
+        bool rJIsId = this.IsDenseIdFastPathLocked(plan.joinTableName, rSchema, rJoinCol);
         bool joinInt = lJIsId || rJIsId || (lJCol != null && (lJCol.dataType == RecordDataType.Int64 || lJCol.dataType == RecordDataType.Int32));
 
         // 拆分 WHERE 合取子句：可下推到左表的谓词单独提取用于左表索引加速
@@ -922,7 +966,7 @@ public partial class CubeSqlConnection {
                 combined = andNode;
             }
             tmp.wherePred = combined;
-            leftEp = CubeSqlOptimizer.Optimize(tmp, lRt, prms, this.activeTx != null);
+            leftEp = CubeSqlOptimizer.Optimize(tmp, lRt, prms, this.activeTx != null, this.IsTableIdDenseLocked(plan.tableName));
             leftCandIds = this.MaterializeCandidateIdsLocked(lRt, leftEp);
         }
 

@@ -1,0 +1,100 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Cube;
+
+// MVCC 快照读 & 乐观并发写事务（对标 Turso BEGIN CONCURRENT）：
+// - 快照读全程不阻塞写，也不被写阻塞；
+// - 乐观写将变更暂存在事务本地，Commit 时按行级版本号校验冲突：写不同行零阻塞并发提交，同写一行精确冲突回滚。
+public class CubeMvccTx {
+    internal RecordTable owner;
+    public long readSeq;
+    public bool readOnly;
+    public bool committed;
+    public bool aborted;
+    public bool hasConflict;
+    internal Dictionary<int, RecordRow> stagedUpdates;
+    internal HashSet<int> stagedDeletes;
+    internal List<RecordRow> stagedInserts;
+
+    internal CubeMvccTx(RecordTable owner, long readSeq, bool readOnly) {
+        this.owner = owner;
+        this.readSeq = readSeq;
+        this.readOnly = readOnly;
+        this.committed = false;
+        this.aborted = false;
+        this.hasConflict = false;
+        this.stagedUpdates = readOnly ? null : new Dictionary<int, RecordRow>();
+        this.stagedDeletes = readOnly ? null : new HashSet<int>();
+        this.stagedInserts = readOnly ? null : new List<RecordRow>();
+    }
+
+    public RecordRow? Get(int id) {
+        if (this.aborted) { throw new InvalidOperationException("MVCC transaction is aborted"); }
+        if (this.stagedDeletes != null && this.stagedDeletes.Contains(id)) { return null; }
+        RecordRow local;
+        if (this.stagedUpdates != null && this.stagedUpdates.TryGetValue(id, out local)) {
+            return local;
+        }
+        return this.owner.GetAtSeq(id, this.readSeq);
+    }
+
+    public void Insert(RecordRow row) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot write to read-only or finished MVCC transaction");
+        }
+        if (row == null || row.data == null) { throw new ArgumentException("row cannot be null"); }
+        byte[] copy = new byte[this.owner.schema!.rowBytes];
+        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
+        RecordRow snap = new RecordRow(this.owner.schema!, copy, 0, true, this.owner);
+        row.CopyPendingVarStrsTo(snap);
+        if (row.blobs != null && row.blobs!.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
+            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
+        }
+        this.stagedInserts.Add(snap);
+    }
+
+    public void Update(int id, RecordRow row) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot write to read-only or finished MVCC transaction");
+        }
+        if (id <= 0 || row == null || row.data == null) { throw new ArgumentException("invalid row update"); }
+        byte[] copy = new byte[this.owner.schema!.rowBytes];
+        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
+        RecordRow snap = new RecordRow(this.owner.schema!, copy, id, true, this.owner);
+        row.CopyPendingVarStrsTo(snap);
+        if (row.blobs != null && row.blobs!.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
+            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
+        }
+        this.stagedDeletes.Remove(id);
+        this.stagedUpdates[id] = snap;
+    }
+
+    public void Delete(int id) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot delete in read-only or finished MVCC transaction");
+        }
+        if (id <= 0) { return; }
+        this.stagedUpdates.Remove(id);
+        this.stagedDeletes.Add(id);
+    }
+
+    public bool Commit() {
+        if (this.committed) { return true; }
+        if (this.aborted) { return false; }
+        if (this.readOnly) { this.committed = true; return true; }
+        bool ok = this.owner.CommitMvccTx(this);
+        if (ok) { this.committed = true; }
+        else { this.aborted = true; }
+        return ok;
+    }
+
+    public void Rollback() {
+        this.aborted = true;
+        if (this.stagedUpdates != null) { this.stagedUpdates.Clear(); }
+        if (this.stagedDeletes != null) { this.stagedDeletes.Clear(); }
+        if (this.stagedInserts != null) { this.stagedInserts.Clear(); }
+    }
+}

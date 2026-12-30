@@ -1,0 +1,107 @@
+using System.Collections.Generic;
+
+namespace Zan.Cube;
+
+// 查询优化器输出的物理执行计划
+public class CubeExecPlan {
+    public static const int ACCESS_SCAN = 0;
+    public static const int ACCESS_PK_EQ = 1;
+    public static const int ACCESS_PK_RANGE = 2;
+    public static const int ACCESS_IDX_EQ = 3;
+    public static const int ACCESS_IDX_RANGE = 4;
+    public static const int ACCESS_IDX_IN = 5;
+
+    public int accessKind;
+    public string tableName;
+    public string indexCol;
+    public bool isPagedIndex;
+    public bool isIntIndex;
+    public bool isPkIn;
+    public bool emptyResult;
+
+    public long eqInt;
+    public string eqStr;
+    public long loInt;
+    public long hiInt;
+    public bool hasLo;
+    public bool hasHi;
+    public List<long>? inInts;
+    public List<string>? inStrs;
+
+    // 第二最优索引交集（Multi-Index Intersection）
+    public bool hasSecondIndex;
+    public int secondAccessKind;
+    public string secondIndexCol;
+    public bool secondIsPagedIndex;
+    public bool secondIsIntIndex;
+    public bool secondIsPkIn;
+    public long secondEqInt;
+    public string secondEqStr;
+    public long secondLoInt;
+    public long secondHiInt;
+    public bool secondHasLo;
+    public bool secondHasHi;
+    public List<long>? secondInInts;
+    public List<string>? secondInStrs;
+
+    // 索引已吸收的条件已被裁剪，仅保留剩余需回表校验的谓词
+    public List<CubeSqlPred> residualPreds;
+
+    // 覆盖索引零回表标记
+    public bool coveringCount;
+    public bool coveringCols;
+
+    // ORDER BY 消除（复用 PK 序或 PagedBTree 叶序）与 Top-K 有界堆标记
+    public bool orderEliminated;
+    public bool orderDesc;
+    public bool useTopKHeap;
+    public int topKLimit;
+    public int limit;
+    public int offset;
+
+    public string joinDetail;
+    public string explainDetail;
+
+    public CubeExecPlan(string tableName) {
+        this.accessKind = CubeExecPlan.ACCESS_SCAN;
+        this.tableName = tableName;
+        this.indexCol = "";
+        this.isPagedIndex = false;
+        this.isIntIndex = false;
+        this.isPkIn = false;
+        this.emptyResult = false;
+        this.eqInt = 0L;
+        this.eqStr = "";
+        this.loInt = -9000000000000000000L;
+        this.hiInt = 9000000000000000000L;
+        this.hasLo = false;
+        this.hasHi = false;
+        this.inInts = null;
+        this.inStrs = null;
+        this.hasSecondIndex = false;
+        this.secondAccessKind = CubeExecPlan.ACCESS_SCAN;
+        this.secondIndexCol = "";
+        this.secondIsPagedIndex = false;
+        this.secondIsIntIndex = false;
+        this.secondIsPkIn = false;
+        this.secondEqInt = 0L;
+        this.secondEqStr = "";
+        this.secondLoInt = -9000000000000000000L;
+        this.secondHiInt = 9000000000000000000L;
+        this.secondHasLo = false;
+        this.secondHasHi = false;
+        this.secondInInts = null;
+        this.secondInStrs = null;
+        this.residualPreds = new List<CubeSqlPred>();
+        this.coveringCount = false;
+        this.coveringCols = false;
+        this.orderEliminated = false;
+        this.orderDesc = false;
+        this.useTopKHeap = false;
+        this.topKLimit = 0;
+        this.limit = -1;
+        this.offset = 0;
+        this.joinDetail = "";
+        this.explainDetail = "";
+    }
+}

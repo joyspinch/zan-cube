@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Interop;
 using System.Threading;
 
 namespace Zan.Cube;
@@ -17,7 +16,7 @@ internal class NativeInt64Index {
     }
 
     public void Add(long key, int rowId) {
-        List<int> bucket = null;
+        List<int> bucket;
         if (!this.exact.TryGetValue(key, out bucket)) {
             bucket = new List<int>();
             this.exact[key] = bucket;
@@ -45,7 +44,7 @@ internal class NativeInt64Index {
     }
 
     public void Remove(long key, int rowId) {
-        List<int> bucket = null;
+        List<int> bucket;
         if (!this.exact.TryGetValue(key, out bucket)) { return; }
         int lo = 0;
         int hi = bucket.Count - 1;
@@ -93,11 +92,11 @@ internal class NativeInt64Index {
 // MVCC 行版本链节点：只为发生并发写的新版本分配，未修改行零开销直读底层页缓存。
 internal class MvccVersion {
     public long commitSeq;
-    public byte[] data;
+    public byte[]? data;
     public bool deleted;
-    public MvccVersion prev;
+    public MvccVersion? prev;
 
-    public MvccVersion(long commitSeq, byte[] data, bool deleted, MvccVersion prev) {
+    public MvccVersion(long commitSeq, byte[]? data, bool deleted, MvccVersion? prev) {
         this.commitSeq = commitSeq;
         this.data = data;
         this.deleted = deleted;
@@ -105,111 +104,44 @@ internal class MvccVersion {
     }
 }
 
-// MVCC 快照读 & 乐观并发写事务（对标 Turso BEGIN CONCURRENT）：
-// - 快照读全程不阻塞写，也不被写阻塞；
-// - 乐观写将变更暂存在事务本地，Commit 时按行级版本号校验冲突：写不同行零阻塞并发提交，同写一行精确冲突回滚。
-public class CubeMvccTx {
-    internal RecordTable owner;
-    public long readSeq;
-    public bool readOnly;
-    public bool committed;
-    public bool aborted;
-    public bool hasConflict;
-    internal Dictionary<int, RecordRow> stagedUpdates;
-    internal HashSet<int> stagedDeletes;
-    internal List<RecordRow> stagedInserts;
-
-    internal CubeMvccTx(RecordTable owner, long readSeq, bool readOnly) {
-        this.owner = owner;
-        this.readSeq = readSeq;
-        this.readOnly = readOnly;
-        this.committed = false;
-        this.aborted = false;
-        this.hasConflict = false;
-        this.stagedUpdates = readOnly ? null : new Dictionary<int, RecordRow>();
-        this.stagedDeletes = readOnly ? null : new HashSet<int>();
-        this.stagedInserts = readOnly ? null : new List<RecordRow>();
-    }
-
-    public RecordRow Get(int id) {
-        if (this.aborted) { throw new InvalidOperationException("MVCC transaction is aborted"); }
-        if (this.stagedDeletes != null && this.stagedDeletes.Contains(id)) { return null; }
-        RecordRow local = null;
-        if (this.stagedUpdates != null && this.stagedUpdates.TryGetValue(id, out local)) {
-            return local;
-        }
-        return this.owner.GetAtSeq(id, this.readSeq);
-    }
-
-    public void Insert(RecordRow row) {
-        if (this.readOnly || this.committed || this.aborted) {
-            throw new InvalidOperationException("cannot write to read-only or finished MVCC transaction");
-        }
-        if (row == null || row.data == null) { throw new ArgumentException("row cannot be null"); }
-        byte[] copy = new byte[this.owner.schema.rowBytes];
-        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
-        RecordRow snap = new RecordRow(this.owner.schema, copy, 0, true, this.owner);
-        row.CopyPendingVarStrsTo(snap);
-        if (row.blobs != null && row.blobs.Count > 0) {
-            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
-            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
-        }
-        this.stagedInserts.Add(snap);
-    }
-
-    public void Update(int id, RecordRow row) {
-        if (this.readOnly || this.committed || this.aborted) {
-            throw new InvalidOperationException("cannot write to read-only or finished MVCC transaction");
-        }
-        if (id <= 0 || row == null || row.data == null) { throw new ArgumentException("invalid row update"); }
-        byte[] copy = new byte[this.owner.schema.rowBytes];
-        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
-        RecordRow snap = new RecordRow(this.owner.schema, copy, id, true, this.owner);
-        row.CopyPendingVarStrsTo(snap);
-        if (row.blobs != null && row.blobs.Count > 0) {
-            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
-            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
-        }
-        this.stagedDeletes.Remove(id);
-        this.stagedUpdates[id] = snap;
-    }
-
-    public void Delete(int id) {
-        if (this.readOnly || this.committed || this.aborted) {
-            throw new InvalidOperationException("cannot delete in read-only or finished MVCC transaction");
-        }
-        if (id <= 0) { return; }
-        this.stagedUpdates.Remove(id);
-        this.stagedDeletes.Add(id);
-    }
-
-    public bool Commit() {
-        if (this.committed) { return true; }
-        if (this.aborted) { return false; }
-        if (this.readOnly) { this.committed = true; return true; }
-        bool ok = this.owner.CommitMvccTx(this);
-        if (ok) { this.committed = true; }
-        else { this.aborted = true; }
-        return ok;
-    }
-
-    public void Rollback() {
-        this.aborted = true;
-        if (this.stagedUpdates != null) { this.stagedUpdates.Clear(); }
-        if (this.stagedDeletes != null) { this.stagedDeletes.Clear(); }
-        if (this.stagedInserts != null) { this.stagedInserts.Clear(); }
-    }
-}
 
 public partial class RecordTable {
     internal long mvccSeq;
+    internal bool mvccActive;
     internal Dictionary<int, MvccVersion> mvccHeads;
     internal Dictionary<string, NativeInt64Index> nativeIntIndexes;
 
     internal void InitMvccAndNativeIdxLocked() {
         this.mvccSeq = 0L;
+        this.mvccActive = false;
         this.mvccHeads = new Dictionary<int, MvccVersion>();
         this.nativeIntIndexes = new Dictionary<string, NativeInt64Index>();
+    }
+
+    internal bool IsMvccTrackingLocked() {
+        return this.mvccActive || this.mvccSeq > 0L || (this.mvccHeads != null && this.mvccHeads.Count > 0);
+    }
+
+    internal void MvccCaptureBaselineLocked(int id) {
+        if (!this.IsMvccTrackingLocked() || id <= 0) { return; }
+        if (this.mvccHeads.ContainsKey(id)) { return; }
+        RecordRow? baseRow = this.GetLocked(id);
+        if (baseRow != null && baseRow.data != null) {
+            this.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
+        }
+    }
+
+    internal void MvccPublishRowLocked(int id, byte[]? rowData, bool deleted, long newSeq) {
+        if (id <= 0) { return; }
+        MvccVersion oldHead;
+        this.mvccHeads.TryGetValue(id, out oldHead);
+        byte[]? snapData = null;
+        if (!deleted && rowData != null) {
+            int len = this.schema != null && this.schema!.rowBytes > 0 ? this.schema!.rowBytes : rowData.Length;
+            snapData = new byte[len];
+            Buffer.BlockCopy(rowData, 0, snapData, 0, len);
+        }
+        this.mvccHeads[id] = new MvccVersion(newSeq, snapData, deleted, oldHead);
     }
 
     // ---- 1. 原生无装箱 Int64 索引通道 ----
@@ -219,7 +151,7 @@ public partial class RecordTable {
             return;
         }
         NativeInt64Index nidx = new NativeInt64Index();
-        int rbytes = this.schema.rowBytes;
+        int rbytes = this.schema!.rowBytes;
         int total = this.totalRows;
         if (total > 0 && rbytes > 0) {
             int colOff = col.offset;
@@ -304,7 +236,7 @@ public partial class RecordTable {
                 if (batch > chunkRows) { batch = chunkRows; }
                 int want = batch * rbytes;
                 long off = this.dataOffset + (long)(id - 1) * (long)rbytes;
-                int got = this.file.ReadRaw(off, (nint)chunk, want);
+                int got = this.file!.ReadRaw(off, (nint)chunk, want);
                 int gotRows = got / rbytes;
                 if (gotRows <= 0) { break; }
                 bool hasTombs = this.tombstones.Count > 0;
@@ -337,9 +269,9 @@ public partial class RecordTable {
 
     internal void NativeIndexRowLocked(RecordRow r) {
         if (this.nativeIntIndexes == null || this.nativeIntIndexes.Count == 0 || r == null) { return; }
-        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-            RecordColumn col = this.schema.columns[i];
-            NativeInt64Index nidx = null;
+        for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema!.columns[i];
+            NativeInt64Index nidx;
             if (this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
                 long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
                 nidx.Add(kv, r.id);
@@ -349,9 +281,9 @@ public partial class RecordTable {
 
     internal void NativeUnindexRowLocked(RecordRow r) {
         if (this.nativeIntIndexes == null || this.nativeIntIndexes.Count == 0 || r == null) { return; }
-        for (int i = 0; i < this.schema.columns.Count; i = i + 1) {
-            RecordColumn col = this.schema.columns[i];
-            NativeInt64Index nidx = null;
+        for (int i = 0; i < this.schema!.columns.Count; i = i + 1) {
+            RecordColumn col = this.schema!.columns[i];
+            NativeInt64Index nidx;
             if (this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
                 long kv = col.dataType == RecordDataType.Int64 ? r.GetInt64Fast(col) : (long)r.GetInt32Fast(col);
                 nidx.Remove(kv, r.id);
@@ -364,14 +296,14 @@ public partial class RecordTable {
         this.tlock.EnterRead();
         try {
             List<int> res = new List<int>();
-            NativeInt64Index nidx = null;
+            NativeInt64Index nidx;
             if (this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
-                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
                 if (col == null || this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
                     throw new InvalidOperationException("native int index not found on column: " + colName);
                 }
             }
-            List<int> ids = null;
+            List<int> ids;
             if (!nidx.exact.TryGetValue(val, out ids)) { return res; }
             res.Reserve(ids.Count);
             bool hasTombs = this.tombstones.Count > 0;
@@ -391,9 +323,9 @@ public partial class RecordTable {
         try {
             List<int> res = new List<int>();
             if (lo > hi) { return res; }
-            NativeInt64Index nidx = null;
+            NativeInt64Index nidx;
             if (this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(colName, out nidx)) {
-                RecordColumn col = this.schema != null ? this.schema.FindColumn(colName) : null;
+                RecordColumn? col = this.schema != null ? this.schema!.FindColumn(colName) : null;
                 if (col == null || this.nativeIntIndexes == null || !this.nativeIntIndexes.TryGetValue(col.name, out nidx)) {
                     throw new InvalidOperationException("native int index not found on column: " + colName);
                 }
@@ -404,7 +336,7 @@ public partial class RecordTable {
             while (pos < totalKeys) {
                 long k = nidx.sortedKeys[pos];
                 if (k > hi) { break; }
-                List<int> ids = null;
+                List<int> ids;
                 if (nidx.exact.TryGetValue(k, out ids)) {
                     for (int i = 0; i < ids.Count; i = i + 1) {
                         int id = ids[i];
@@ -421,40 +353,42 @@ public partial class RecordTable {
 
     // ---- 2. MVCC 快照读与乐观并发写 ----
 
-    public CubeMvccTx BeginSnapshot() {
+    public CubeMvccTx? BeginSnapshot() {
         this.tlock.EnterRead();
         try {
+            this.mvccActive = true;
             return new CubeMvccTx(this, this.mvccSeq, true);
         } finally {
             this.tlock.ExitRead();
         }
     }
 
-    public CubeMvccTx BeginConcurrent() {
+    public CubeMvccTx? BeginConcurrent() {
         this.tlock.EnterRead();
         try {
             if (this.readOnly) { throw new InvalidOperationException("RecordTable is opened read-only"); }
+            this.mvccActive = true;
             return new CubeMvccTx(this, this.mvccSeq, false);
         } finally {
             this.tlock.ExitRead();
         }
     }
 
-    internal RecordRow GetAtSeq(int id, long readSeq) {
+    internal RecordRow? GetAtSeq(int id, long readSeq) {
         this.EnterTableRead(id);
         try {
             if (!this.IsOpen() || id <= 0) { return null; }
-            MvccVersion head = null;
+            MvccVersion head;
             if (this.mvccHeads != null && this.mvccHeads.TryGetValue(id, out head)) {
-                MvccVersion cur = head;
+                MvccVersion? cur = head;
                 while (cur != null) {
                     if (cur.commitSeq <= readSeq) {
                         if (cur.deleted || cur.data == null) { return null; }
-                        byte[] copy = new byte[cur.data.Length];
-                        Buffer.BlockCopy(cur.data, 0, copy, 0, cur.data.Length);
-                        return new RecordRow(this.schema, copy, id, true, this);
+                        byte[] copy = new byte[cur.data!.Length];
+                        Buffer.BlockCopy(cur.data, 0, copy, 0, cur.data!.Length);
+                        return new RecordRow(this.schema!, copy, id, true, this);
                     }
-                    cur = cur.prev;
+                    cur = cur!.prev;
                 }
                 // 所有已知版本都晚于 readSeq，说明该行是在 readSeq 之后插入的。
                 return null;
@@ -466,6 +400,7 @@ public partial class RecordTable {
     }
 
     internal bool CommitMvccTx(CubeMvccTx tx) {
+        this.DrainOwnerDbTxWalIfNeeded();
         this.EnterTableWrite();
         try {
             this.RequireWritable();
@@ -478,7 +413,7 @@ public partial class RecordTable {
             // 1. 乐观并发冲突校验：所有修改/删除的已有行版本不得晚于 tx.readSeq
             if (updCount > 0) {
                 foreach (int id in tx.stagedUpdates) {
-                    MvccVersion head = null;
+                    MvccVersion head;
                     if (this.mvccHeads.TryGetValue(id, out head) && head.commitSeq > tx.readSeq) {
                         tx.hasConflict = true;
                         return false;
@@ -491,7 +426,7 @@ public partial class RecordTable {
             }
             if (delCount > 0) {
                 foreach (int id in tx.stagedDeletes) {
-                    MvccVersion head = null;
+                    MvccVersion head;
                     if (this.mvccHeads.TryGetValue(id, out head) && head.commitSeq > tx.readSeq) {
                         tx.hasConflict = true;
                         return false;
@@ -502,7 +437,7 @@ public partial class RecordTable {
             // 2. 分配新提交序号并构建单一原子 WAL 批帧
             long newMvccSeq = this.mvccSeq + 1L;
             int totalOps = updCount + delCount + insCount;
-            int rbytes = this.schema.rowBytes;
+            int rbytes = this.schema!.rowBytes;
             long frameCap = 17L + (long)totalOps * (5L + (long)rbytes);
             if (frameCap > (long)WAL_MAX_FRAME) {
                 throw new InvalidOperationException("MVCC transaction WAL frame exceeds maximum size");
@@ -512,7 +447,7 @@ public partial class RecordTable {
             if (updCount > 0) {
                 foreach (int id in tx.stagedUpdates) {
                     if (!this.mvccHeads.ContainsKey(id)) {
-                        RecordRow baseRow = this.GetLocked(id);
+                        RecordRow? baseRow = this.GetLocked(id);
                         if (baseRow != null) {
                             this.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
                         }
@@ -528,7 +463,7 @@ public partial class RecordTable {
             if (delCount > 0) {
                 foreach (int id in tx.stagedDeletes) {
                     if (!this.mvccHeads.ContainsKey(id)) {
-                        RecordRow baseRow = this.GetLocked(id);
+                        RecordRow? baseRow = this.GetLocked(id);
                         if (baseRow != null) {
                             this.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
                         }
@@ -582,11 +517,11 @@ public partial class RecordTable {
             if (updCount > 0) {
                 foreach (int id in tx.stagedUpdates) {
                     RecordRow urow = tx.stagedUpdates[id];
-                    RecordRow prevRow = hasAnyIdx ? this.GetLocked(id) : null;
+                    RecordRow? prevRow = hasAnyIdx ? this.GetLocked(id) : null;
                     this.WriteRowLocked(id, urow.data, rbytes, "mvcc update row");
                     if (prevRow != null) { this.UnindexRowLocked(prevRow); }
                     if (hasAnyIdx) { this.IndexRowLocked(urow); }
-                    MvccVersion oldHead = null;
+                    MvccVersion oldHead;
                     this.mvccHeads.TryGetValue(id, out oldHead);
                     this.mvccHeads[id] = new MvccVersion(newMvccSeq, urow.data, false, oldHead);
                 }
@@ -594,12 +529,12 @@ public partial class RecordTable {
             if (delCount > 0) {
                 foreach (int id in tx.stagedDeletes) {
                     if (id > 0 && id <= this.totalRows && !this.tombstones.ContainsKey(id)) {
-                        RecordRow prevRow = hasAnyIdx ? this.GetLocked(id) : null;
+                        RecordRow? prevRow = hasAnyIdx ? this.GetLocked(id) : null;
                         if (prevRow != null) { this.UnindexRowLocked(prevRow); }
                         this.tombstones[id] = true;
                         this.activeRows = this.activeRows - 1;
                         this.WriteRowLocked(id, zeroFlag, 1, "mvcc delete tombstone");
-                        MvccVersion oldHead = null;
+                        MvccVersion oldHead;
                         this.mvccHeads.TryGetValue(id, out oldHead);
                         this.mvccHeads[id] = new MvccVersion(newMvccSeq, null, true, oldHead);
                     }
@@ -628,6 +563,7 @@ public partial class RecordTable {
         this.EnterTableWrite();
         try {
             if (this.mvccHeads != null) { this.mvccHeads.Clear(); }
+            this.mvccActive = false;
         } finally {
             this.ExitTableWrite();
         }
@@ -645,7 +581,7 @@ public partial class RecordTable {
     public byte[] ExportWalFramesSince(long afterSeq) {
         this.tlock.EnterRead();
         try {
-            if (!this.IsOpen() || this.walFile == null || !this.walFile.IsOpen()) {
+            if (!this.IsOpen() || this.walFile == null || !this.walFile!.IsOpen()) {
                 return new byte[0];
             }
             long fsize = this.walValidSize;
@@ -656,13 +592,13 @@ public partial class RecordTable {
             long off = (long)WAL_HEADER_SIZE;
             try {
                 while (off + 8L <= fsize) {
-                    if (this.walFile.ReadAt(off, hbuf, 8) != 8) { break; }
+                    if (this.walFile!.ReadAt(off, hbuf, 8) != 8) { break; }
                     hbuf.SeekRead(0);
                     long plenL = hbuf.ReadU32();
                     long crc = hbuf.ReadU32();
                     if (plenL <= 0L || plenL > (long)WAL_MAX_FRAME || off + 8L + plenL > fsize) { break; }
                     int plen = (int)plenL;
-                    int pr = this.walFile.ReadAt(off + 8L, payload, plen);
+                    int pr = this.walFile!.ReadAt(off + 8L, payload, plen);
                     if (pr != plen) { break; }
                     long c2 = payload.Crc32(plen);
                     if (c2 != crc) { break; }

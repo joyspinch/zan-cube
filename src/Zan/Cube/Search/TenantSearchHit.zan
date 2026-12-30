@@ -1,0 +1,19 @@
+using Zan.Json;
+
+namespace Zan.Cube.Search;
+
+public class TenantSearchHit {
+    public string docId;
+    public string scopeKey;
+    public double score;
+    public string snippet;
+    public JsonValue doc;
+
+    public TenantSearchHit(string docId, string scopeKey, double score, string snippet, JsonValue doc) {
+        this.docId = docId;
+        this.scopeKey = scopeKey;
+        this.score = score;
+        this.snippet = snippet;
+        this.doc = doc;
+    }
+}

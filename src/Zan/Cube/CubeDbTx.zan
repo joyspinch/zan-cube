@@ -1,0 +1,154 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace Zan.Cube;
+
+// 库级跨表原子 ACID / MVCC 事务（对标 SQLite 库级 WAL + Turso BEGIN CONCURRENT）：
+// - 支持跨任意多张 RecordTable 的原子读写与快照隔离；
+// - 死锁免疫：Commit 时按表名字典序统一获取全部参与表写锁；
+// - 两阶段预校验：先跨全表校验 MVCC 行版本冲突与唯一索引约束，任意一表冲突则全库零写入回滚；
+// - 统一库级 WAL（.tx.zwal）：单帧 CRC32 覆盖全部参与表变更，落盘即提交点，崩溃重启自动跨表恢复。
+public class CubeDbTx {
+    internal ZanDatabase db;
+    public bool readOnly;
+    public bool committed;
+    public bool aborted;
+    public bool hasConflict;
+    internal Dictionary<string, CubeDbTableStage> stages;
+
+    internal CubeDbTx(ZanDatabase db, bool readOnly) {
+        this.db = db;
+        this.readOnly = readOnly;
+        this.committed = false;
+        this.aborted = false;
+        this.hasConflict = false;
+        this.stages = new Dictionary<string, CubeDbTableStage>();
+    }
+
+    internal CubeDbTableStage? EnsureStage(string tableName) {
+        if (this.aborted) { throw new InvalidOperationException("database transaction is aborted"); }
+        CubeDbTableStage st;
+        if (this.stages.TryGetValue(tableName, out st)) { return st; }
+        RecordTable rt = this.db.GetRecordTable(tableName);
+        if (rt == null || !rt.IsOpen()) {
+            throw new InvalidOperationException("RecordTable not found or closed: " + tableName);
+        }
+        long rseq = 0L;
+        rt.tlock.EnterRead();
+        try {
+            rt.mvccActive = true;
+            rseq = rt.mvccSeq;
+        } finally { rt.tlock.ExitRead(); }
+        st = new CubeDbTableStage(tableName, rt, rseq, this.readOnly);
+        this.stages[tableName] = st;
+        return st;
+    }
+
+    public RecordRow? Get(string tableName, int id) {
+        if (this.aborted) { throw new InvalidOperationException("database transaction is aborted"); }
+        CubeDbTableStage? st = this.EnsureStage(tableName);
+        if (st!.deletes != null && st!.deletes.Contains(id)) { return null; }
+        RecordRow local;
+        if (st!.updates != null && st!.updates.TryGetValue(id, out local)) { return local; }
+        if (st!.insertedById != null && st!.insertedById.TryGetValue(id, out local)) { return local; }
+        return st!.table.GetAtSeq(id, st!.readSeq);
+    }
+
+    internal List<RecordRow>? GetStagedInserts(string tableName) {
+        if (this.aborted || this.stages == null) { return null; }
+        CubeDbTableStage st;
+        if (!this.stages.TryGetValue(tableName, out st) || st.inserts == null || st.inserts.Count == 0) { return null; }
+        return st.inserts;
+    }
+
+    internal int InsertAndReturnId(string tableName, RecordRow row) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot write to read-only or finished database transaction");
+        }
+        if (row == null || row.data == null) { throw new ArgumentException("row cannot be null"); }
+        CubeDbTableStage? st = this.EnsureStage(tableName);
+        byte[] copy = new byte[st!.table.schema!.rowBytes];
+        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
+        int stagedId = st!.nextStagedId;
+        st!.nextStagedId = stagedId + 1;
+        RecordRow snap = new RecordRow(st!.table.schema, copy, stagedId, true, st!.table);
+        snap.data[0] = 1;
+        row.CopyPendingVarStrsTo(snap);
+        if (row.blobs != null && row.blobs!.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
+            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
+        }
+        st!.inserts.Add(snap);
+        if (st!.insertedById != null) { st!.insertedById[stagedId] = snap; }
+        return stagedId;
+    }
+
+    public void Insert(string tableName, RecordRow row) {
+        this.InsertAndReturnId(tableName, row);
+    }
+
+    public void Update(string tableName, int id, RecordRow row) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot write to read-only or finished database transaction");
+        }
+        if (id <= 0 || row == null || row.data == null) { throw new ArgumentException("invalid row update"); }
+        CubeDbTableStage? st = this.EnsureStage(tableName);
+        byte[] copy = new byte[st!.table.schema!.rowBytes];
+        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
+        RecordRow snap = new RecordRow(st!.table.schema, copy, id, true, st!.table);
+        snap.data[0] = 1;
+        row.CopyPendingVarStrsTo(snap);
+        if (row.blobs != null && row.blobs!.Count > 0) {
+            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
+            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
+        }
+        if (st!.insertedById != null && st!.insertedById.ContainsKey(id)) {
+            st!.insertedById[id] = snap;
+            for (int i = 0; i < st!.inserts.Count; i = i + 1) {
+                if (st!.inserts[i].id == id) {
+                    st!.inserts[i] = snap;
+                    break;
+                }
+            }
+            return;
+        }
+        st!.deletes.Remove(id);
+        st!.updates[id] = snap;
+    }
+
+    public void Delete(string tableName, int id) {
+        if (this.readOnly || this.committed || this.aborted) {
+            throw new InvalidOperationException("cannot delete in read-only or finished database transaction");
+        }
+        if (id <= 0) { return; }
+        CubeDbTableStage? st = this.EnsureStage(tableName);
+        if (st!.insertedById != null && st!.insertedById.ContainsKey(id)) {
+            st!.insertedById.Remove(id);
+            for (int i = 0; i < st!.inserts.Count; i = i + 1) {
+                if (st!.inserts[i].id == id) {
+                    st!.inserts.RemoveAt(i);
+                    break;
+                }
+            }
+            return;
+        }
+        st!.updates.Remove(id);
+        st!.deletes.Add(id);
+    }
+
+    public bool Commit() {
+        if (this.committed) { return true; }
+        if (this.aborted) { return false; }
+        if (this.readOnly) { this.committed = true; return true; }
+        bool ok = this.db.CommitDbTx(this);
+        if (ok) { this.committed = true; }
+        else { this.aborted = true; }
+        return ok;
+    }
+
+    public void Rollback() {
+        this.aborted = true;
+        if (this.stages != null) { this.stages.Clear(); }
+    }
+}

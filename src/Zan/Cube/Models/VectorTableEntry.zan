@@ -1,0 +1,12 @@
+
+namespace Zan.Cube;
+
+public class VectorTableEntry {
+    public string name;
+    public VectorTable table;
+
+    public VectorTableEntry(string name, VectorTable table) {
+        this.name = name != null ? name : "";
+        this.table = table;
+    }
+}

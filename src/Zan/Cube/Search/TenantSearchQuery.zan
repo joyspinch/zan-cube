@@ -1,0 +1,70 @@
+using System.Collections.Generic;
+
+namespace Zan.Cube.Search;
+
+// 租户内检索请求：支持纯全文、纯向量、混合 RRF、次级隔离域 scopeKey、过滤、分面计数与高亮。
+public class TenantSearchQuery {
+    public string text;
+    public float[]? vector;
+    public string scopeKey;
+    public List<string> filterKeys;
+    public List<string> filterVals;
+    public List<string> facetFields;
+    public string highlightField;
+    public int highlightMaxChars;
+    public int topK;
+    public int efSearch;
+
+    public TenantSearchQuery(string text = "", int topK = 20) {
+        this.text = text != null ? text : "";
+        this.vector = null;
+        this.scopeKey = "";
+        this.filterKeys = new List<string>();
+        this.filterVals = new List<string>();
+        this.facetFields = new List<string>();
+        this.highlightField = "";
+        this.highlightMaxChars = 160;
+        this.topK = topK > 0 ? topK : 20;
+        this.efSearch = 64;
+    }
+
+    public TenantSearchQuery WithScope(string scopeKey) {
+        this.scopeKey = TenantSearchIdGuard.ValidateScope(scopeKey);
+        return this;
+    }
+
+    public TenantSearchQuery WithVector(float[] vec, int efSearch = 64) {
+        this.vector = vec;
+        this.efSearch = efSearch > 0 ? efSearch : 64;
+        return this;
+    }
+
+    public TenantSearchQuery AddFilter(string field, string value) {
+        if (field == null || field.Length == 0) { return this; }
+        string safeVal = value != null ? value : "";
+        for (int i = 0; i < this.filterKeys.Count; i = i + 1) {
+            if (this.filterKeys[i] == field) {
+                this.filterVals[i] = safeVal;
+                return this;
+            }
+        }
+        this.filterKeys.Add(field);
+        this.filterVals.Add(safeVal);
+        return this;
+    }
+
+    public TenantSearchQuery AddFacet(string field) {
+        if (field == null || field.Length == 0) { return this; }
+        for (int i = 0; i < this.facetFields.Count; i = i + 1) {
+            if (this.facetFields[i] == field) { return this; }
+        }
+        this.facetFields.Add(field);
+        return this;
+    }
+
+    public TenantSearchQuery WithHighlight(string field, int maxChars = 160) {
+        this.highlightField = field != null ? field : "";
+        this.highlightMaxChars = maxChars > 16 ? maxChars : 160;
+        return this;
+    }
+}

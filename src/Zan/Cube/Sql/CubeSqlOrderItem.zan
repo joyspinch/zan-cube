@@ -1,0 +1,15 @@
+
+namespace Zan.Cube;
+
+// ORDER BY 排序项
+public class CubeSqlOrderItem {
+    public string tableQual;
+    public string colName;
+    public bool desc;
+
+    public CubeSqlOrderItem(string colName, bool desc) {
+        this.tableQual = "";
+        this.colName = colName != null ? colName : "";
+        this.desc = desc;
+    }
+}

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
 using Zan.Data.Search;
 
 namespace Zan.Cube.Search;

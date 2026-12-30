@@ -1,0 +1,174 @@
+using System;
+
+namespace Zan.Cube;
+
+public class VectorHeap {
+    public int[] slots;
+    public int[] ids;
+    public double[] distances;
+    public int count;
+    public bool maximum;
+
+    public VectorHeap(int capacity, bool maximum) {
+        if (capacity < 4) { capacity = 4; }
+        this.slots = new int[capacity];
+        this.ids = new int[capacity];
+        this.distances = new double[capacity];
+        this.count = 0;
+        this.maximum = maximum;
+    }
+
+    public static bool Before(double ad, int ai, int av, double bd, int bi, int bv) {
+        if (ad < bd) { return true; }
+        if (ad > bd) { return false; }
+        if (ai < bi) { return true; }
+        if (ai > bi) { return false; }
+        return av < bv;
+    }
+
+    public bool Higher(double ad, int ai, int av, double bd, int bi, int bv) {
+        if (this.maximum) { return VectorHeap.Before(bd, bi, bv, ad, ai, av); }
+        return VectorHeap.Before(ad, ai, av, bd, bi, bv);
+    }
+
+    public void Grow() {
+        long capL = (long)this.slots.Length * 2L;
+        if (capL > 2147483647L || (int)capL <= this.slots.Length) {
+            throw new InvalidOperationException("VectorHeap capacity overflow");
+        }
+        int capacity = (int)capL;
+        int[] ns = new int[capacity];
+        int[] ni = new int[capacity];
+        double[] nd = new double[capacity];
+        if (this.count > 0) {
+            Array.Copy(this.slots, 0, ns, 0, this.count);
+            Array.Copy(this.ids, 0, ni, 0, this.count);
+            Array.Copy(this.distances, 0, nd, 0, this.count);
+        }
+        this.slots = ns; this.ids = ni; this.distances = nd;
+    }
+
+    public void Push(int slot, int id, double distance) {
+        if (this.count == this.slots.Length) { this.Grow(); }
+        int pos = this.count;
+        this.count = pos + 1;
+        nint sPtr = (nint)this.slots;
+        nint iPtr = (nint)this.ids;
+        nint dPtr = (nint)this.distances;
+        if (this.maximum) {
+            while (pos > 0) {
+                int parent = (pos - 1) >> 1;
+                double pd = NativeMemory.At<double>(dPtr, parent);
+                int pid = NativeMemory.At<int>(iPtr, parent);
+                int psl = NativeMemory.At<int>(sPtr, parent);
+                if (distance < pd || (distance == pd && (id < pid || (id == pid && slot <= psl)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = psl;
+                NativeMemory.At<int>(iPtr, pos) = pid;
+                NativeMemory.At<double>(dPtr, pos) = pd;
+                pos = parent;
+            }
+        } else {
+            while (pos > 0) {
+                int parent = (pos - 1) >> 1;
+                double pd = NativeMemory.At<double>(dPtr, parent);
+                int pid = NativeMemory.At<int>(iPtr, parent);
+                int psl = NativeMemory.At<int>(sPtr, parent);
+                if (distance > pd || (distance == pd && (id > pid || (id == pid && slot >= psl)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = psl;
+                NativeMemory.At<int>(iPtr, pos) = pid;
+                NativeMemory.At<double>(dPtr, pos) = pd;
+                pos = parent;
+            }
+        }
+        NativeMemory.At<int>(sPtr, pos) = slot;
+        NativeMemory.At<int>(iPtr, pos) = id;
+        NativeMemory.At<double>(dPtr, pos) = distance;
+    }
+
+    public void Pop() {
+        if (this.count <= 0) { return; }
+        int n = this.count - 1;
+        this.count = n;
+        if (n == 0) { return; }
+        nint sPtr = (nint)this.slots;
+        nint iPtr = (nint)this.ids;
+        nint dPtr = (nint)this.distances;
+        int slot = NativeMemory.At<int>(sPtr, n);
+        int id = NativeMemory.At<int>(iPtr, n);
+        double distance = NativeMemory.At<double>(dPtr, n);
+        int pos = 0;
+        if (this.maximum) {
+            while (true) {
+                int child = (pos << 1) + 1;
+                if (child >= n) { break; }
+                int right = child + 1;
+                double cd = NativeMemory.At<double>(dPtr, child);
+                int cid = NativeMemory.At<int>(iPtr, child);
+                int csl = NativeMemory.At<int>(sPtr, child);
+                if (right < n) {
+                    double rd = NativeMemory.At<double>(dPtr, right);
+                    int rid = NativeMemory.At<int>(iPtr, right);
+                    int rsl = NativeMemory.At<int>(sPtr, right);
+                    if (rd > cd || (rd == cd && (rid > cid || (rid == cid && rsl > csl)))) {
+                        child = right;
+                        cd = rd;
+                        cid = rid;
+                        csl = rsl;
+                    }
+                }
+                if (cd < distance || (cd == distance && (cid < id || (cid == id && csl <= slot)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = csl;
+                NativeMemory.At<int>(iPtr, pos) = cid;
+                NativeMemory.At<double>(dPtr, pos) = cd;
+                pos = child;
+            }
+        } else {
+            while (true) {
+                int child = (pos << 1) + 1;
+                if (child >= n) { break; }
+                int right = child + 1;
+                double cd = NativeMemory.At<double>(dPtr, child);
+                int cid = NativeMemory.At<int>(iPtr, child);
+                int csl = NativeMemory.At<int>(sPtr, child);
+                if (right < n) {
+                    double rd = NativeMemory.At<double>(dPtr, right);
+                    int rid = NativeMemory.At<int>(iPtr, right);
+                    int rsl = NativeMemory.At<int>(sPtr, right);
+                    if (rd < cd || (rd == cd && (rid < cid || (rid == cid && rsl < csl)))) {
+                        child = right;
+                        cd = rd;
+                        cid = rid;
+                        csl = rsl;
+                    }
+                }
+                if (cd > distance || (cd == distance && (cid > id || (cid == id && csl >= slot)))) { break; }
+                NativeMemory.At<int>(sPtr, pos) = csl;
+                NativeMemory.At<int>(iPtr, pos) = cid;
+                NativeMemory.At<double>(dPtr, pos) = cd;
+                pos = child;
+            }
+        }
+        NativeMemory.At<int>(sPtr, pos) = slot;
+        NativeMemory.At<int>(iPtr, pos) = id;
+        NativeMemory.At<double>(dPtr, pos) = distance;
+    }
+
+    public int NearestSlot() {
+        if (this.count <= 0) { return -1; }
+        nint sPtr = (nint)this.slots;
+        nint iPtr = (nint)this.ids;
+        nint dPtr = (nint)this.distances;
+        double bd = NativeMemory.At<double>(dPtr, 0);
+        int bi = NativeMemory.At<int>(iPtr, 0);
+        int bs = NativeMemory.At<int>(sPtr, 0);
+        for (int i = 1; i < this.count; i = i + 1) {
+            double ad = NativeMemory.At<double>(dPtr, i);
+            if (ad < bd || (ad == bd && (NativeMemory.At<int>(iPtr, i) < bi || (NativeMemory.At<int>(iPtr, i) == bi && NativeMemory.At<int>(sPtr, i) < bs)))) {
+                bd = ad;
+                bi = NativeMemory.At<int>(iPtr, i);
+                bs = NativeMemory.At<int>(sPtr, i);
+            }
+        }
+        return bs;
+    }
+}

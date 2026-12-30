@@ -1,0 +1,27 @@
+
+namespace Zan.Cube;
+
+// CREATE TABLE 列定义
+public class CubeSqlColDef {
+    public string name;
+    public int dataType; // RecordDataType.*
+    public int fixedLen;
+    public bool isPrimaryKey;
+    public bool autoIncrement;
+    public bool notNull;
+    public bool isUnique;
+    public bool hasDefault;
+    public CubeSqlVal? defaultVal;
+
+    public CubeSqlColDef(string name, int dataType, int fixedLen, bool isPrimaryKey, bool autoIncrement) {
+        this.name = name != null ? name : "";
+        this.dataType = dataType;
+        this.fixedLen = fixedLen;
+        this.isPrimaryKey = isPrimaryKey;
+        this.autoIncrement = autoIncrement;
+        this.notNull = false;
+        this.isUnique = false;
+        this.hasDefault = false;
+        this.defaultVal = null;
+    }
+}

@@ -1,0 +1,12 @@
+
+namespace Zan.Cube;
+
+public class RecordTableEntry {
+    public string name;
+    public RecordTable table;
+
+    public RecordTableEntry(string name, RecordTable table) {
+        this.name = name != null ? name : "";
+        this.table = table;
+    }
+}

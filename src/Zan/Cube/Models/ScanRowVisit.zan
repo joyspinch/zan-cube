@@ -1,0 +1,4 @@
+
+namespace Zan.Cube;
+
+public delegate bool ScanRowVisit(ScanRow row);

@@ -1,0 +1,45 @@
+using System.Collections.Generic;
+
+namespace Zan.Cube;
+
+// WHERE 条件谓词树
+public class CubeSqlPred {
+    public static const int PRED_CMP = 0;
+    public static const int PRED_AND = 1;
+    public static const int PRED_OR = 2;
+    public static const int PRED_NOT = 3;
+    public static const int PRED_BETWEEN = 4;
+    public static const int PRED_IN = 5;
+    public static const int PRED_IS_NULL = 6;
+    public static const int PRED_IS_NOT_NULL = 7;
+    public static const int PRED_LIKE = 8;
+
+    public static const int OP_EQ = 0;
+    public static const int OP_NE = 1;
+    public static const int OP_LT = 2;
+    public static const int OP_LE = 3;
+    public static const int OP_GT = 4;
+    public static const int OP_GE = 5;
+
+    public int kind;
+    public string tableQual;
+    public string col;
+    public int op;
+    public CubeSqlVal? val;
+    public CubeSqlVal? val2;
+    public List<CubeSqlVal>? inVals;
+    public CubeSqlPred? left;
+    public CubeSqlPred? right;
+
+    public CubeSqlPred(int kind) {
+        this.kind = kind;
+        this.tableQual = "";
+        this.col = "";
+        this.op = CubeSqlPred.OP_EQ;
+        this.val = null;
+        this.val2 = null;
+        this.inVals = null;
+        this.left = null;
+        this.right = null;
+    }
+}

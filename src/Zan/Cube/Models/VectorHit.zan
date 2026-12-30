@@ -1,0 +1,10 @@
+
+namespace Zan.Cube;
+
+public class VectorHit {
+    public int id;
+    public double distance;
+
+    public VectorHit() { this.id = 0; this.distance = 0; }
+    public VectorHit(int id, double distance) { this.id = id; this.distance = distance; }
+}

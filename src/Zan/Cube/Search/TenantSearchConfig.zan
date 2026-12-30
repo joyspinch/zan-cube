@@ -1,0 +1,101 @@
+using System;
+using System.Collections.Generic;
+using Zan.Cube;
+
+namespace Zan.Cube.Search;
+
+// 多租户检索中心配置。
+public class TenantSearchConfig {
+    public string rootDir;
+    public string indexName;
+    public List<string> textFields;
+    public List<double> textWeights;
+    public List<string> filterFields;
+    public string vectorField;
+    public int vectorDimensions;
+    public int vectorMetric;
+    public bool vectorQuantize;
+    public int maxOpenTenants;
+    public int durability;
+    public bool readOnly;
+    public List<string> customWords;
+
+    public TenantSearchConfig(string rootDir, string indexName) {
+        this.rootDir = rootDir != null ? rootDir : "";
+        this.indexName = TenantSearchIdGuard.RequireSafeId(indexName, "indexName");
+        this.textFields = new List<string>();
+        this.textWeights = new List<double>();
+        this.filterFields = new List<string>();
+        this.vectorField = "";
+        this.vectorDimensions = 0;
+        this.vectorMetric = 0;
+        this.vectorQuantize = false;
+        this.maxOpenTenants = 64;
+        this.durability = ZanStore.DUR_GROUP;
+        this.readOnly = false;
+        this.customWords = new List<string>();
+    }
+
+    public TenantSearchConfig AddTextField(string field, double weight = 1.0) {
+        if (field == null || field.Length == 0) {
+            throw new ArgumentException("TenantSearchConfig: text field cannot be empty");
+        }
+        double w = weight > 0.0 ? weight : 1.0;
+        for (int i = 0; i < this.textFields.Count; i = i + 1) {
+            if (this.textFields[i] == field) {
+                this.textWeights[i] = w;
+                return this;
+            }
+        }
+        this.textFields.Add(field);
+        this.textWeights.Add(w);
+        return this;
+    }
+
+    public TenantSearchConfig AddFilterField(string field) {
+        if (field == null || field.Length == 0) {
+            throw new ArgumentException("TenantSearchConfig: filter field cannot be empty");
+        }
+        for (int i = 0; i < this.filterFields.Count; i = i + 1) {
+            if (this.filterFields[i] == field) { return this; }
+        }
+        this.filterFields.Add(field);
+        return this;
+    }
+
+    public TenantSearchConfig EnableVector(string field, int dimensions, int metric = 0, bool quantize = false) {
+        if (field == null || field.Length == 0) {
+            throw new ArgumentException("TenantSearchConfig: vector field cannot be empty");
+        }
+        if (dimensions <= 0 || dimensions > 65536) {
+            throw new ArgumentException("TenantSearchConfig: invalid vector dimensions");
+        }
+        this.vectorField = field;
+        this.vectorDimensions = dimensions;
+        this.vectorMetric = metric;
+        this.vectorQuantize = quantize;
+        return this;
+    }
+
+    public TenantSearchConfig AddDictWord(string word) {
+        if (word != null && word.Length > 0) {
+            this.customWords.Add(word);
+        }
+        return this;
+    }
+
+    public TenantSearchConfig WithMaxOpenTenants(int maxOpen) {
+        this.maxOpenTenants = maxOpen > 0 ? maxOpen : 1;
+        return this;
+    }
+
+    public TenantSearchConfig WithDurability(int durability) {
+        this.durability = durability;
+        return this;
+    }
+
+    public TenantSearchConfig AsReadOnly(bool readOnly = true) {
+        this.readOnly = readOnly;
+        return this;
+    }
+}

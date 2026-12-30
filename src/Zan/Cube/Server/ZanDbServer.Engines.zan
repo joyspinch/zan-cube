@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using Zan.Data.Search;
 using Zan.Cube;
 using Zan.Json;
 using Zan.Security.Cryptography;

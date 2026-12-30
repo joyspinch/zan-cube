@@ -1,0 +1,29 @@
+using System.Collections.Generic;
+
+namespace Zan.Cube.Search;
+
+public class TenantSearchResult {
+    public string tenantId;
+    public int totalMatched;
+    public List<TenantSearchHit> hits;
+    public Dict<string, Dict<string, int>> facets;
+    public long watermark;
+    public string generation;
+
+    public TenantSearchResult(string tenantId) {
+        this.tenantId = tenantId;
+        this.totalMatched = 0;
+        this.hits = new List<TenantSearchHit>();
+        this.facets = new Dict<string, Dict<string, int>>();
+        this.watermark = 0L;
+        this.generation = "";
+    }
+
+    public int GetFacetCount(string field, string value) {
+        Dict<string, int> bucket;
+        if (!this.facets.TryGetValue(field, out bucket) || bucket == null) { return 0; }
+        int cnt = 0;
+        if (bucket.TryGetValue(value, out cnt)) { return cnt; }
+        return 0;
+    }
+}

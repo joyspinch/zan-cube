@@ -1,0 +1,14 @@
+
+namespace Zan.Cube;
+
+public class RangeFilter {
+    public string field;
+    public string lo;
+    public string hi;
+
+    public RangeFilter(string field, string lo, string hi) {
+        this.field = field;
+        this.lo = lo;
+        this.hi = hi;
+    }
+}

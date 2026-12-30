@@ -1,5 +1,4 @@
 using System.IO;
-using System.Interop;
 using System;
 using Zan.Security.Cryptography;
 
@@ -94,7 +93,7 @@ public partial class PageFile {
         if (this.EncryptedSize() < 0 || offset < 0 || count < 0 || (count > 0 && raw == 0)) { return -1; }
         if (offset >= this.logicalSize) { return 0; }
         if (count > this.logicalSize - offset) { count = (int)(this.logicalSize - offset); }
-        if (this.walStarts != null) { return this.ReadWal(offset, raw, count); }
+        if (this.role == "wal") { return this.ReadWal(offset, raw, count); }
         int done = 0;
         while (done < count) {
             int pos = (int)(offset % Payload);
@@ -119,7 +118,7 @@ public partial class PageFile {
         if (this.EncryptedSize() < 0 || offset < 0 || count < 0 || (count > 0 && raw == 0)
                 || offset > 9000000000000000000L - count) { return -1; }
         if (count == 0) { return 0; }
-        if (this.walStarts != null) { return this.AppendWal(offset, raw, count); }
+        if (this.role == "wal") { return this.AppendWal(offset, raw, count); }
         long end = offset + count;
         long size = this.logicalSize;
         if (end > size) { size = end; }
@@ -152,7 +151,7 @@ public partial class PageFile {
     private bool EncryptedTruncate(long size) {
         if (this.EncryptedSize() < 0 || size < 0) { return false; }
         if (size == this.logicalSize) { return true; }
-        if (this.walStarts != null) {
+        if (this.role == "wal") {
             if (size != 0 || !this.PhysicalTruncate(WalOverhead + 1L)) { return false; }
             this.walStarts.Clear();
             this.logicalSize = 0;

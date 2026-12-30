@@ -1,0 +1,18 @@
+
+namespace Zan.Cube.Search;
+
+public class TenantSearchStats {
+    public string tenantId;
+    public int docCount;
+    public long watermark;
+    public string generation;
+    public bool readOnly;
+
+    public TenantSearchStats(string tenantId, int docCount, long watermark, string generation, bool readOnly) {
+        this.tenantId = tenantId;
+        this.docCount = docCount;
+        this.watermark = watermark;
+        this.generation = generation;
+        this.readOnly = readOnly;
+    }
+}

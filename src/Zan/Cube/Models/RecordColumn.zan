@@ -1,0 +1,19 @@
+
+namespace Zan.Cube;
+
+// 结构化表列定义
+public class RecordColumn {
+    public string name;
+    public int dataType;
+    public int fixedLen; // 字节长度
+    public int offset;   // 行内字节偏移（行首 4 字节为标志区：1B flags + 3B NULL 位图）
+    public int colIndex; // 列序号（用于行首 24-bit NULL 位图 O(1) 读写）
+
+    public RecordColumn(string name, int dataType, int fixedLen, int offset) {
+        this.name = name != null ? name : "";
+        this.dataType = dataType;
+        this.fixedLen = fixedLen;
+        this.offset = offset;
+        this.colIndex = -1;
+    }
+}

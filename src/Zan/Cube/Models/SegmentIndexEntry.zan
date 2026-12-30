@@ -1,0 +1,17 @@
+using System.Threading;
+
+namespace Zan.Cube;
+
+public class SegmentIndexEntry {
+    public long offset;
+    public string key;
+    public long crc;
+    public AtomicInt verified;
+
+    public SegmentIndexEntry(long offset, string key, long crc) {
+        this.offset = offset;
+        this.key = key != null ? key : "";
+        this.crc = crc;
+        this.verified = new AtomicInt(0);
+    }
+}

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Threading;
 using Zan.Data;
 
 namespace Zan.Cube;
@@ -10,11 +9,57 @@ internal class CubeSharedDbEntry {
     public ZanDatabase db;
     public int refCount;
     public string tempDir;
+    public int syncCount;
+    public int groupCount;
+    public int noneCount;
 
     public CubeSharedDbEntry(ZanDatabase db, string tempDir) {
         this.db = db;
         this.refCount = 1;
         this.tempDir = tempDir != null ? tempDir : "";
+        this.syncCount = 1;
+        this.groupCount = 0;
+        this.noneCount = 0;
+    }
+
+    public int EffectiveDurMode() {
+        if (this.syncCount > 0) { return RecordTable.DUR_SYNC; }
+        if (this.groupCount > 0) { return RecordTable.DUR_GROUP; }
+        return RecordTable.DUR_NONE;
+    }
+
+    public void AddDurMode(int mode) {
+        if (mode == RecordTable.DUR_NONE) { this.noneCount = this.noneCount + 1; }
+        else if (mode == RecordTable.DUR_GROUP) { this.groupCount = this.groupCount + 1; }
+        else { this.syncCount = this.syncCount + 1; }
+    }
+
+    public void RemoveDurMode(int mode) {
+        if (mode == RecordTable.DUR_NONE) { if (this.noneCount > 0) { this.noneCount = this.noneCount - 1; } }
+        else if (mode == RecordTable.DUR_GROUP) { if (this.groupCount > 0) { this.groupCount = this.groupCount - 1; } }
+        else { if (this.syncCount > 0) { this.syncCount = this.syncCount - 1; } }
+    }
+}
+
+internal class CubeSqlColMeta {
+    public string name;
+    public bool notNull;
+    public bool isUnique;
+    public bool hasDefault;
+    public int defaultKind;
+    public long defaultInt;
+    public double defaultDouble;
+    public string defaultText;
+
+    public CubeSqlColMeta(string name) {
+        this.name = name != null ? name : "";
+        this.notNull = false;
+        this.isUnique = false;
+        this.hasDefault = false;
+        this.defaultKind = CubeSqlVal.KIND_NULL;
+        this.defaultInt = 0L;
+        this.defaultDouble = 0.0;
+        this.defaultText = "";
     }
 }
 
@@ -35,7 +80,14 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private Dict<string, CubeSqlPlan> planCache;
     private Dict<string, RecordTable> tableCache;
     private Dict<string, List<string>> pkColsCache;
+    private Dict<string, bool> idDenseCache;
+    private Dict<string, long> idMaxCache;
+    private Dict<string, string> intPkColCache;
+    private Dict<string, List<CubeSqlColMeta>> colMetaCache;
+    private Dict<string, bool> hasNullsCache;
     private CubeDbTx? activeTx;
+    private bool activeTxHasOps;
+    private List<string>? txnCreatedTables;
     private RecordTable? bulkTable;
     private string bulkTableName;
     private List<RecordRow>? bulkRows;
@@ -53,7 +105,14 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.planCache = new Dict<string, CubeSqlPlan>();
         this.tableCache = new Dict<string, RecordTable>();
         this.pkColsCache = new Dict<string, List<string>>();
+        this.idDenseCache = new Dict<string, bool>();
+        this.idMaxCache = new Dict<string, long>();
+        this.intPkColCache = new Dict<string, string>();
+        this.colMetaCache = new Dict<string, List<CubeSqlColMeta>>();
+        this.hasNullsCache = new Dict<string, bool>();
         this.activeTx = null;
+        this.activeTxHasOps = false;
+        this.txnCreatedTables = null;
         this.bulkTable = null;
         this.bulkTableName = "";
         this.bulkRows = null;
@@ -103,6 +162,11 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             CubeSharedDbEntry entry;
             if (map.TryGetValue(key, out entry)) {
                 entry.refCount = entry.refCount + 1;
+                entry.AddDurMode(RecordTable.DUR_SYNC);
+                int eff = entry.EffectiveDurMode();
+                for (int i = 0; i < entry.db.recordTables.Count; i = i + 1) {
+                    entry.db.recordTables[i].table.SetDurability(eff, 1024);
+                }
                 target = entry.db;
             } else {
                 ZanDatabase opened = (password != null && password.Length > 0)
@@ -144,10 +208,12 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.EnsureConnectedLocked();
             if (this.inTxn) { return; }
             this.inTxn = true;
-            this.activeTx = null;
+            this.activeTxHasOps = false;
+            this.activeTx = this.db!.BeginDbTransaction();
             this.bulkTable = null;
             this.bulkTableName = "";
             this.bulkRows = null;
+            this.txnCreatedTables = null;
         }
     }
 
@@ -302,16 +368,23 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
 
     public void Close() {
         string keyToRelease = "";
+        int oldDur = RecordTable.DUR_SYNC;
         lock (this.syncLock) {
             if (!this.connected) { return; }
             if (this.inTxn) {
                 this.RollbackTxLocked();
             }
+            oldDur = this.durMode;
             this.connected = false;
             this.db = null;
             this.planCache.Clear();
             this.tableCache.Clear();
             this.pkColsCache.Clear();
+            this.idDenseCache.Clear();
+            this.idMaxCache.Clear();
+            this.intPkColCache.Clear();
+            this.colMetaCache.Clear();
+            this.hasNullsCache.Clear();
             Dict<string, string>? tvm = this.tempViews;
             if (tvm != null) { tvm.Clear(); this.tempViews = null; }
             keyToRelease = this.dbKey;
@@ -324,11 +397,17 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 if (map != null) {
                     CubeSharedDbEntry entry;
                     if (map.TryGetValue(keyToRelease, out entry)) {
+                        entry.RemoveDurMode(oldDur);
                         entry.refCount = entry.refCount - 1;
                         if (entry.refCount <= 0) {
                             toClose = entry.db;
                             dirToClean = entry.tempDir;
                             map.Remove(keyToRelease);
+                        } else {
+                            int eff = entry.EffectiveDurMode();
+                            for (int i = 0; i < entry.db.recordTables.Count; i = i + 1) {
+                                entry.db.recordTables[i].table.SetDurability(eff, 1024);
+                            }
                         }
                     }
                 }
@@ -376,8 +455,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         CubeDbTx tx = cur != null ? cur : d.BeginDbTransaction();
         this.activeTx = tx;
         for (int i = 0; i < br.Count; i = i + 1) {
-            tx.Insert(this.bulkTableName, br[i]);
+            tx.InsertAndReturnId(this.bulkTableName, br[i]);
         }
+        this.activeTxHasOps = true;
         this.bulkRows = null;
         this.bulkTable = null;
         this.bulkTableName = "";
@@ -388,17 +468,23 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         if (this.activeTx == null) {
             this.activeTx = this.db!.BeginDbTransaction();
         }
+        this.activeTxHasOps = true;
     }
 
     private void CommitTxLocked() {
         if (!this.inTxn) { return; }
         this.inTxn = false;
+        this.txnCreatedTables = null;
         RecordTable? bt = this.bulkTable;
         List<RecordRow>? br = this.bulkRows;
-        if (this.activeTx == null && bt != null && br != null && br.Count > 0) {
-            // 纯单表批量插入事务快路径：直走 256 KiB 分块 AddBulk！
-            int added = bt.AddBulk(br);
-            if (added > 0) { this.lastInsertId = (long)bt.Count(); }
+        if (!this.activeTxHasOps && bt != null && br != null && br.Count > 0) {
+            // 纯单表批量插入事务快路径：释放空快照后直走 256 KiB 分块 AddBulk！
+            CubeDbTx? emptyTx = this.activeTx;
+            if (emptyTx != null) {
+                emptyTx.Rollback();
+                this.activeTx = null;
+            }
+            int _added = bt.AddBulk(br);
             this.bulkRows = null;
             this.bulkTable = null;
             this.bulkTableName = "";
@@ -406,6 +492,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         }
         this.FlushBulkToActiveTxLocked();
         CubeDbTx? tx = this.activeTx;
+        this.activeTxHasOps = false;
         if (tx != null) {
             this.activeTx = null;
             if (!tx.Commit()) {
@@ -417,6 +504,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
 
     private void RollbackTxLocked() {
         this.inTxn = false;
+        this.activeTxHasOps = false;
         this.bulkRows = null;
         this.bulkTable = null;
         this.bulkTableName = "";
@@ -425,6 +513,45 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             tx.Rollback();
             this.activeTx = null;
         }
+        List<string>? created = this.txnCreatedTables;
+        this.txnCreatedTables = null;
+        if (created != null && this.db != null) {
+            for (int i = created.Count - 1; i >= 0; i = i - 1) {
+                string tn = created[i];
+                this.ClearTableMetaCachesLocked(tn);
+                this.db!.kv!.Delete("__sql_pk:" + tn);
+                this.db!.kv!.Delete("__sql_has_id:" + tn);
+                this.db!.kv!.Delete("__sql_int_pk:" + tn);
+                this.db!.kv!.Delete("__sql_id_dense:" + tn);
+                this.db!.kv!.Delete("__sql_id_max:" + tn);
+                this.db!.kv!.Delete("__sql_meta:" + tn);
+                this.db!.DropRecordTable(tn);
+            }
+        }
+    }
+
+    private void ClearTableMetaCachesLocked(string name) {
+        this.tableCache.Remove(name);
+        this.pkColsCache.Remove(name);
+        this.idDenseCache.Remove(name);
+        this.idMaxCache.Remove(name);
+        this.intPkColCache.Remove(name);
+        this.colMetaCache.Remove(name);
+        this.hasNullsCache.Remove(name);
+    }
+
+    private int GetEffectiveSharedDurModeLocked() {
+        int eff = this.durMode;
+        lock (CubeSqlConnection.registryLock) {
+            Dict<string, CubeSharedDbEntry>? map = CubeSqlConnection.sharedDbs;
+            if (map != null) {
+                CubeSharedDbEntry entry;
+                if (map.TryGetValue(this.dbKey, out entry)) {
+                    eff = entry.EffectiveDurMode();
+                }
+            }
+        }
+        return eff;
     }
 
     private RecordTable RequireTableLocked(string name) {
@@ -438,8 +565,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.lastError = "no such table: " + name;
             throw new DbException("no such table: " + name, 1, DbProvider.SQLite);
         }
-        if (this.durMode != RecordTable.DUR_SYNC) {
-            rt.SetDurability(this.durMode, 1024);
+        int eff = this.GetEffectiveSharedDurModeLocked();
+        if (eff != RecordTable.DUR_SYNC) {
+            rt.SetDurability(eff, 1024);
         }
         this.tableCache[name] = rt;
         return rt;

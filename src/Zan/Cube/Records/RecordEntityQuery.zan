@@ -312,6 +312,7 @@ internal class RecordJoinBucket {
 internal class RecordJoinMap {
     private Dictionary<long, RecordJoinBucket> numbers = new Dictionary<long, RecordJoinBucket>();
     private Dictionary<string, RecordJoinBucket> strings = new Dictionary<string, RecordJoinBucket>();
+    private bool useStrings;
     private bool floatBits;
 
     // null 仅表示行头主键。普通列必须先验证，避免两侧未知列同时退化为空字符串。
@@ -336,8 +337,10 @@ internal class RecordJoinMap {
         int a = left == null ? RecordDataType.Int32 : left.dataType;
         int b = right == null ? RecordDataType.Int32 : right.dataType;
         if (IsText(a) && IsText(b)) {
+            this.useStrings = true;
             this.strings = new Dictionary<string, RecordJoinBucket>();
         } else {
+            this.useStrings = false;
             this.numbers = new Dictionary<long, RecordJoinBucket>();
             this.floatBits = (IsFloat(a) || IsText(a)) && (IsFloat(b) || IsText(b));
         }
@@ -369,7 +372,7 @@ internal class RecordJoinMap {
 
     private RecordJoinBucket? Bucket(RecordRow row, RecordColumn? col, bool create) {
         RecordJoinBucket bucket;
-        if (this.strings != null) {
+        if (this.useStrings) {
             string text = row.GetStrFast(col);
             if (!this.strings.TryGetValue(text, out bucket) && create) {
                 bucket = new RecordJoinBucket();
@@ -413,7 +416,7 @@ internal class RecordJoinMap {
                 || (IsText(dt) && this.floatBits)) { return false; }
             Dictionary<string, List<int>> index;
             if (col != null && !table.indexes.TryGetValue(col.name, out index)) { return false; }
-            if (this.strings != null) {
+            if (this.useStrings) {
                 foreach (string key in this.strings) {
                     RecordJoinBucket bucket;
                     if (this.strings.TryGetValue(key, out bucket) && bucket != null) {
@@ -487,7 +490,7 @@ internal class RecordJoinMap {
         List<RecordJoinBucket> order = new List<RecordJoinBucket>();
         order.Reserve(left.Count);
         for (int i = 0; i < left.Count; i++) { order.Add(this.Bucket(left[i], leftCol, true)); }
-        int count = this.strings == null ? this.numbers.Count : this.strings.Count;
+        int count = !this.useStrings ? this.numbers.Count : this.strings.Count;
         if (count > 0 && !this.ReadIndexed(right, rightCol)) {
             right.Scan((int id, RecordRow row) => {
                 RecordJoinBucket? bucket = this.Bucket(row, rightCol!, false);

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Interop;
 using System.Text;
 using System.Threading;
 
@@ -12,17 +11,21 @@ internal class CubeDbTableStage {
     public string tableName;
     public RecordTable table;
     public long readSeq;
+    public int nextStagedId;
     public Dictionary<int, RecordRow> updates;
     public HashSet<int> deletes;
     public List<RecordRow> inserts;
+    public Dictionary<int, RecordRow> insertedById;
 
     public CubeDbTableStage(string tableName, RecordTable table, long readSeq, bool readOnly) {
         this.tableName = tableName;
         this.table = table;
         this.readSeq = readSeq;
+        this.nextStagedId = (table != null ? table.totalRows : 0) + 1;
         this.updates = readOnly ? null : new Dictionary<int, RecordRow>();
         this.deletes = readOnly ? null : new HashSet<int>();
         this.inserts = readOnly ? null : new List<RecordRow>();
+        this.insertedById = readOnly ? null : new Dictionary<int, RecordRow>();
     }
 
     public int OpCount() {
@@ -33,128 +36,20 @@ internal class CubeDbTableStage {
     }
 }
 
-// 库级跨表原子 ACID / MVCC 事务（对标 SQLite 库级 WAL + Turso BEGIN CONCURRENT）：
-// - 支持跨任意多张 RecordTable 的原子读写与快照隔离；
-// - 死锁免疫：Commit 时按表名字典序统一获取全部参与表写锁；
-// - 两阶段预校验：先跨全表校验 MVCC 行版本冲突与唯一索引约束，任意一表冲突则全库零写入回滚；
-// - 统一库级 WAL（.tx.zwal）：单帧 CRC32 覆盖全部参与表变更，落盘即提交点，崩溃重启自动跨表恢复。
-public class CubeDbTx {
-    internal ZanDatabase db;
-    public bool readOnly;
-    public bool committed;
-    public bool aborted;
-    public bool hasConflict;
-    internal Dictionary<string, CubeDbTableStage> stages;
-
-    internal CubeDbTx(ZanDatabase db, bool readOnly) {
-        this.db = db;
-        this.readOnly = readOnly;
-        this.committed = false;
-        this.aborted = false;
-        this.hasConflict = false;
-        this.stages = new Dictionary<string, CubeDbTableStage>();
-    }
-
-    internal CubeDbTableStage EnsureStage(string tableName) {
-        if (this.aborted) { throw new InvalidOperationException("database transaction is aborted"); }
-        CubeDbTableStage st = null;
-        if (this.stages.TryGetValue(tableName, out st)) { return st; }
-        RecordTable rt = this.db.GetRecordTable(tableName);
-        if (rt == null || !rt.IsOpen()) {
-            throw new InvalidOperationException("RecordTable not found or closed: " + tableName);
-        }
-        long rseq = 0L;
-        rt.tlock.EnterRead();
-        try { rseq = rt.mvccSeq; }
-        finally { rt.tlock.ExitRead(); }
-        st = new CubeDbTableStage(tableName, rt, rseq, this.readOnly);
-        this.stages[tableName] = st;
-        return st;
-    }
-
-    public RecordRow Get(string tableName, int id) {
-        if (this.aborted) { throw new InvalidOperationException("database transaction is aborted"); }
-        CubeDbTableStage st = this.EnsureStage(tableName);
-        if (st.deletes != null && st.deletes.Contains(id)) { return null; }
-        RecordRow local = null;
-        if (st.updates != null && st.updates.TryGetValue(id, out local)) { return local; }
-        return st.table.GetAtSeq(id, st.readSeq);
-    }
-
-    public void Insert(string tableName, RecordRow row) {
-        if (this.readOnly || this.committed || this.aborted) {
-            throw new InvalidOperationException("cannot write to read-only or finished database transaction");
-        }
-        if (row == null || row.data == null) { throw new ArgumentException("row cannot be null"); }
-        CubeDbTableStage st = this.EnsureStage(tableName);
-        byte[] copy = new byte[st.table.schema.rowBytes];
-        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
-        RecordRow snap = new RecordRow(st.table.schema, copy, 0, true, st.table);
-        row.CopyPendingVarStrsTo(snap);
-        if (row.blobs != null && row.blobs.Count > 0) {
-            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
-            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
-        }
-        st.inserts.Add(snap);
-    }
-
-    public void Update(string tableName, int id, RecordRow row) {
-        if (this.readOnly || this.committed || this.aborted) {
-            throw new InvalidOperationException("cannot write to read-only or finished database transaction");
-        }
-        if (id <= 0 || row == null || row.data == null) { throw new ArgumentException("invalid row update"); }
-        CubeDbTableStage st = this.EnsureStage(tableName);
-        byte[] copy = new byte[st.table.schema.rowBytes];
-        Buffer.BlockCopy(row.data, 0, copy, 0, copy.Length);
-        RecordRow snap = new RecordRow(st.table.schema, copy, id, true, st.table);
-        row.CopyPendingVarStrsTo(snap);
-        if (row.blobs != null && row.blobs.Count > 0) {
-            if (snap.blobs == null) { snap.blobs = new Dictionary<string, byte[]>(); }
-            foreach (string k in row.blobs) { snap.blobs[k] = row.blobs[k]; }
-        }
-        st.deletes.Remove(id);
-        st.updates[id] = snap;
-    }
-
-    public void Delete(string tableName, int id) {
-        if (this.readOnly || this.committed || this.aborted) {
-            throw new InvalidOperationException("cannot delete in read-only or finished database transaction");
-        }
-        if (id <= 0) { return; }
-        CubeDbTableStage st = this.EnsureStage(tableName);
-        st.updates.Remove(id);
-        st.deletes.Add(id);
-    }
-
-    public bool Commit() {
-        if (this.committed) { return true; }
-        if (this.aborted) { return false; }
-        if (this.readOnly) { this.committed = true; return true; }
-        bool ok = this.db.CommitDbTx(this);
-        if (ok) { this.committed = true; }
-        else { this.aborted = true; }
-        return ok;
-    }
-
-    public void Rollback() {
-        this.aborted = true;
-        if (this.stages != null) { this.stages.Clear(); }
-    }
-}
 
 public partial class ZanDatabase {
     public static string DB_TX_WAL_MAGIC = "ZDTX";
     public static int DB_TX_WAL_VERSION = 1;
     public static int DB_TX_WAL_HEADER_SIZE = 32;
 
-    internal PageFile dbTxWalFile;
+    internal PageFile? dbTxWalFile;
     internal long lastDbTxSeq;
     internal nint dbTxMtx;
     internal int dbTxPendingCommits;
     internal long dbTxWalBytes;
     internal bool dbTxApplyDirty;
     // 测试钩子：可在库级 WAL 落盘后、部分表应用前注入崩溃模拟以验收真崩溃恢复。
-    internal Action<string> beforeDbTxPhase;
+    internal Action<string>? beforeDbTxPhase;
 
     public void SetDbTxPhaseObserver(Action<string> observer) {
         this.beforeDbTxPhase = observer;
@@ -171,12 +66,12 @@ public partial class ZanDatabase {
     }
 
     internal string DbTxWalPath() {
-        return this.kv != null ? this.kv.basePath + ".tx.zwal" : "";
+        return this.kv != null ? this.kv!.basePath + ".tx.zwal" : "";
     }
 
     internal void CloseDbTxWalLocked() {
         if (this.dbTxWalFile != null) {
-            this.dbTxWalFile.Close();
+            this.dbTxWalFile!.Close();
             this.dbTxWalFile = null;
         }
         if (this.dbTxMtx != 0) {
@@ -187,22 +82,22 @@ public partial class ZanDatabase {
     }
 
     private void EnsureDbTxWalOpenLocked() {
-        if (this.dbTxWalFile != null && this.dbTxWalFile.IsOpen()) { return; }
+        if (this.dbTxWalFile != null && this.dbTxWalFile!.IsOpen()) { return; }
         string p = this.DbTxWalPath();
         bool exists = File.Exists(p);
         this.dbTxWalFile = exists
-            ? PageFile.OpenExisting(p).Protect(this.kv.cipher, p, false)
-            : PageFile.Open(p).Protect(this.kv.cipher, p, true);
-        if (this.dbTxWalFile == null || !this.dbTxWalFile.IsOpen()) {
+            ? PageFile.OpenExisting(p).Protect(this.kv!.cipher, p, false)
+            : PageFile.Open(p).Protect(this.kv!.cipher, p, true);
+        if (this.dbTxWalFile == null || !this.dbTxWalFile!.IsOpen()) {
             throw new IOException("cannot open database unified WAL: " + p);
         }
-        if (!exists || this.dbTxWalFile.Size() < (long)DB_TX_WAL_HEADER_SIZE) {
+        if (!exists || this.dbTxWalFile!.Size() < (long)DB_TX_WAL_HEADER_SIZE) {
             this.ResetDbTxWalLocked();
         }
     }
 
     private void ResetDbTxWalLocked() {
-        if (this.dbTxWalFile == null || !this.dbTxWalFile.IsOpen()) { return; }
+        if (this.dbTxWalFile == null || !this.dbTxWalFile!.IsOpen()) { return; }
         ByteBuffer h = ByteBuffer.Alloc(DB_TX_WAL_HEADER_SIZE);
         try {
             h.WriteRaw(DB_TX_WAL_MAGIC, 4);
@@ -210,13 +105,13 @@ public partial class ZanDatabase {
             h.WriteU64(this.lastDbTxSeq);
             h.WriteU64(0L);
             h.WriteU64(0L);
-            if (this.dbTxWalFile.WriteAt(0L, h.Raw(), DB_TX_WAL_HEADER_SIZE) != DB_TX_WAL_HEADER_SIZE) {
+            if (this.dbTxWalFile!.WriteAt(0L, h.Raw(), DB_TX_WAL_HEADER_SIZE) != DB_TX_WAL_HEADER_SIZE) {
                 throw new IOException("failed to write database WAL header");
             }
-            if (!this.dbTxWalFile.Truncate((long)DB_TX_WAL_HEADER_SIZE)) {
+            if (!this.dbTxWalFile!.Truncate((long)DB_TX_WAL_HEADER_SIZE)) {
                 throw new IOException("failed to truncate database WAL");
             }
-            if (!this.dbTxWalFile.Sync()) {
+            if (!this.dbTxWalFile!.Sync()) {
                 throw new IOException("failed to sync database WAL reset");
             }
             this.dbTxPendingCommits = 0;
@@ -224,6 +119,41 @@ public partial class ZanDatabase {
             this.dbTxApplyDirty = false;
         } finally {
             h.Free();
+        }
+    }
+
+    // 统一单表检查点持久化（调用方须已持有 rt.EnterTableWrite()）：
+    // 保证 ZTAB v1/v2/v3、.zblob、分页索引与表级 .zwal 全部安全落盘并截断，杜绝任何脏数据丢失或旧 WAL 覆盖。
+    internal void PersistTableForCheckpointLocked(RecordTable rt) {
+        if (rt == null || !rt.IsOpen() || rt.readOnly) { return; }
+        if (rt.blobDirty) {
+            rt.WriteBlobHeaderLocked();
+            if (rt.blobFile != null && rt.blobFile!.IsOpen()) {
+                rt.blobFile!.Sync();
+            }
+            rt.blobDirty = false;
+        }
+        if (rt.isCompactOnDisk) {
+            if (rt.compactDirty || rt.tableDirty) {
+                if (!rt.WriteCompactSnapshotLocked(true)) {
+                    rt.MaterializeUncompressedLocked();
+                    rt.WriteHeaderLocked();
+                    rt.file!.Sync();
+                }
+            }
+        } else if (rt.isBlockCompact) {
+            if (rt.blockFooterDirty || rt.tableDirty) {
+                rt.FlushBlockCompactFooterLocked(true);
+            }
+        } else {
+            rt.WriteHeaderLocked();
+            rt.file!.Sync();
+        }
+        rt.tableDirty = false;
+        rt.compactDirty = false;
+        rt.FlushPagedIndexesLocked();
+        if (rt.walFile != null && rt.walFile!.IsOpen() && rt.walValidSize > (long)RecordTable.WAL_HEADER_SIZE) {
+            rt.ResetWalLocked(true);
         }
     }
 
@@ -239,29 +169,7 @@ public partial class ZanDatabase {
                 if (rt != null && rt.IsOpen() && !rt.readOnly) {
                     rt.EnterTableWrite();
                     try {
-                        if (rt.isCompactOnDisk) {
-                            if (rt.compactDirty) {
-                                if (!rt.WriteCompactSnapshotLocked(true)) {
-                                    rt.MaterializeUncompressedLocked();
-                                    rt.WriteHeaderLocked();
-                                    rt.file.Sync();
-                                }
-                            } else if (rt.tableDirty) {
-                                rt.file.Sync();
-                            }
-                        } else if (rt.isBlockCompact) {
-                            if (rt.blockFooterDirty) {
-                                rt.FlushBlockCompactFooterLocked(true);
-                            } else if (rt.tableDirty) {
-                                rt.file.Sync();
-                            }
-                        } else {
-                            rt.WriteHeaderLocked();
-                            rt.file.Sync();
-                        }
-                        rt.tableDirty = false;
-                        rt.compactDirty = false;
-                        rt.FlushPagedIndexesLocked();
+                        this.PersistTableForCheckpointLocked(rt);
                     } finally {
                         rt.ExitTableWrite();
                     }
@@ -277,18 +185,19 @@ public partial class ZanDatabase {
     public CubeDbTx BeginDbSnapshot() {
         if (!this.IsOpen()) { throw new InvalidOperationException("ZanDatabase is closed"); }
         CubeDbTx tx = new CubeDbTx(this, true);
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             for (int i = 0; i < this.recordTables.Count; i = i + 1) {
                 string tname = this.recordTables[i].name;
                 RecordTable rt = this.recordTables[i].table;
                 rt.tlock.EnterRead();
+                rt.mvccActive = true;
                 long rseq = rt.mvccSeq;
                 rt.tlock.ExitRead();
                 tx.stages[tname] = new CubeDbTableStage(tname, rt, rseq, true);
             }
         } finally {
-            this.tlock.ExitRead();
+            this.tlock!.ExitRead();
         }
         return tx;
     }
@@ -298,18 +207,19 @@ public partial class ZanDatabase {
         if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
         if (!this.IsOpen()) { throw new InvalidOperationException("ZanDatabase is closed"); }
         CubeDbTx tx = new CubeDbTx(this, false);
-        this.tlock.EnterRead();
+        this.tlock!.EnterRead();
         try {
             for (int i = 0; i < this.recordTables.Count; i = i + 1) {
                 string tname = this.recordTables[i].name;
                 RecordTable rt = this.recordTables[i].table;
                 rt.tlock.EnterRead();
+                rt.mvccActive = true;
                 long rseq = rt.mvccSeq;
                 rt.tlock.ExitRead();
                 tx.stages[tname] = new CubeDbTableStage(tname, rt, rseq, false);
             }
         } finally {
-            this.tlock.ExitRead();
+            this.tlock!.ExitRead();
         }
         return tx;
     }
@@ -343,6 +253,7 @@ public partial class ZanDatabase {
         }
 
         // 按固定全局顺序获取 dbTxMtx 与全部参与表写锁（绝对无死锁）
+        bool needAutoCheckpoint = false;
         Mutex.Lock(this.dbTxMtx);
         int lockedCount = 0;
         try {
@@ -363,7 +274,7 @@ public partial class ZanDatabase {
                 }
                 if (st.updates.Count > 0) {
                     foreach (int id in st.updates) {
-                        MvccVersion head = null;
+                        MvccVersion head;
                         if (rt.mvccHeads.TryGetValue(id, out head) && head.commitSeq > st.readSeq) {
                             tx.hasConflict = true;
                             return false;
@@ -378,7 +289,7 @@ public partial class ZanDatabase {
                 }
                 if (st.deletes.Count() > 0) {
                     foreach (int id in st.deletes) {
-                        MvccVersion head = null;
+                        MvccVersion head;
                         if (rt.mvccHeads.TryGetValue(id, out head) && head.commitSeq > st.readSeq) {
                             tx.hasConflict = true;
                             return false;
@@ -390,7 +301,15 @@ public partial class ZanDatabase {
                 }
             }
 
-            // Phase 2: 预分配插入 ID、落盘变长 Blob 并打包单一库级原子 WAL 帧
+            // Phase 2: 若参与表残留未检查点的表级 .zwal（自动提交写入），先安全落盘并截断表级 WAL，杜绝重启后旧 WAL 覆盖库级 WAL
+            for (int i = 0; i < nTables; i = i + 1) {
+                RecordTable rt = activeStages[i].table;
+                if (rt.walFile != null && rt.walFile!.IsOpen() && rt.walValidSize > (long)RecordTable.WAL_HEADER_SIZE) {
+                    this.PersistTableForCheckpointLocked(rt);
+                }
+            }
+
+            // 预分配插入 ID、落盘变长 Blob 并打包单一库级原子 WAL 帧
             this.EnsureDbTxWalOpenLocked();
             long newDbSeq = this.lastDbTxSeq + 1L;
 
@@ -402,12 +321,12 @@ public partial class ZanDatabase {
                 for (int i = 0; i < nTables; i = i + 1) {
                     CubeDbTableStage st = activeStages[i];
                     RecordTable rt = st.table;
-                    int rbytes = rt.schema.rowBytes;
+                    int rbytes = rt.schema!.rowBytes;
 
                     // 先保存旧版本基线供并发旧快照读，并刷盘 Blob
                     foreach (int id in st.updates) {
                         if (!rt.mvccHeads.ContainsKey(id)) {
-                            RecordRow baseRow = rt.GetLocked(id);
+                            RecordRow? baseRow = rt.GetLocked(id);
                             if (baseRow != null) {
                                 rt.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
                             }
@@ -421,7 +340,7 @@ public partial class ZanDatabase {
                     }
                     foreach (int id in st.deletes) {
                         if (!rt.mvccHeads.ContainsKey(id)) {
-                            RecordRow baseRow = rt.GetLocked(id);
+                            RecordRow? baseRow = rt.GetLocked(id);
                             if (baseRow != null) {
                                 rt.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
                             }
@@ -438,7 +357,7 @@ public partial class ZanDatabase {
                     }
                     if (rt.blobDirty) {
                         rt.WriteBlobHeaderLocked();
-                        rt.blobFile.Sync();
+                        rt.blobFile!.Sync();
                         rt.blobDirty = false;
                     }
 
@@ -473,12 +392,12 @@ public partial class ZanDatabase {
                     frame.WriteU32((long)plen);
                     frame.WriteU32(crc);
                     frame.WriteRaw(payload.Raw(), plen);
-                    long off = this.dbTxWalBytes >= (long)DB_TX_WAL_HEADER_SIZE ? this.dbTxWalBytes : this.dbTxWalFile.Size();
+                    long off = this.dbTxWalBytes >= (long)DB_TX_WAL_HEADER_SIZE ? this.dbTxWalBytes : this.dbTxWalFile!.Size();
                     if (off < (long)DB_TX_WAL_HEADER_SIZE) { off = (long)DB_TX_WAL_HEADER_SIZE; }
-                    if (this.dbTxWalFile.WriteAt(off, frame.Raw(), 8 + plen) != 8 + plen) {
+                    if (this.dbTxWalFile!.WriteAt(off, frame.Raw(), 8 + plen) != 8 + plen) {
                         throw new IOException("failed to write database unified WAL frame");
                     }
-                    if (!this.dbTxWalFile.Sync()) {
+                    if (!this.dbTxWalFile!.Sync()) {
                         throw new IOException("failed to sync database unified WAL frame");
                     }
                     this.dbTxWalBytes = off + 8L + (long)plen;
@@ -491,36 +410,36 @@ public partial class ZanDatabase {
 
             this.lastDbTxSeq = newDbSeq;
             this.dbTxApplyDirty = true;
-            if (this.beforeDbTxPhase != null) { this.beforeDbTxPhase("after-wal-sync"); }
+            if (this.beforeDbTxPhase != null) { this.beforeDbTxPhase!("after-wal-sync"); }
 
             // Phase 3: 将已提交帧应用到全部参与表（物理表页缓存、热表直读缓冲、索引与 MVCC 版本链）
             byte[] zeroFlag = new byte[1];
             for (int i = 0; i < nTables; i = i + 1) {
-                if (i == 1 && this.beforeDbTxPhase != null) { this.beforeDbTxPhase("mid-table-apply"); }
+                if (i == 1 && this.beforeDbTxPhase != null) { this.beforeDbTxPhase!("mid-table-apply"); }
                 CubeDbTableStage st = activeStages[i];
                 RecordTable rt = st.table;
-                int rbytes = rt.schema.rowBytes;
+                int rbytes = rt.schema!.rowBytes;
                 long newMvccSeq = rt.mvccSeq + 1L;
                 bool hasAnyIdx = rt.indexes.Count > 0 || (rt.pagedIndexes != null && rt.pagedIndexes.Count > 0);
 
                 foreach (int id in st.updates) {
                     RecordRow urow = st.updates[id];
-                    RecordRow prevRow = hasAnyIdx ? rt.GetLocked(id) : null;
+                    RecordRow? prevRow = hasAnyIdx ? rt.GetLocked(id) : null;
                     this.ApplyRowWriteLocked(rt, id, urow.data, rbytes);
                     if (prevRow != null) { rt.UnindexRowLocked(prevRow); }
                     if (hasAnyIdx) { rt.IndexRowLocked(urow); }
-                    MvccVersion oldHead = null;
+                    MvccVersion oldHead;
                     rt.mvccHeads.TryGetValue(id, out oldHead);
                     rt.mvccHeads[id] = new MvccVersion(newMvccSeq, urow.data, false, oldHead);
                 }
                 foreach (int id in st.deletes) {
                     if (id > 0 && id <= rt.totalRows && !rt.tombstones.ContainsKey(id)) {
-                        RecordRow prevRow = hasAnyIdx ? rt.GetLocked(id) : null;
+                        RecordRow? prevRow = hasAnyIdx ? rt.GetLocked(id) : null;
                         if (prevRow != null) { rt.UnindexRowLocked(prevRow); }
                         rt.tombstones[id] = true;
                         rt.activeRows = rt.activeRows - 1;
                         this.ApplyRowWriteLocked(rt, id, zeroFlag, 1);
-                        MvccVersion oldHead = null;
+                        MvccVersion oldHead;
                         rt.mvccHeads.TryGetValue(id, out oldHead);
                         rt.mvccHeads[id] = new MvccVersion(newMvccSeq, null, true, oldHead);
                     }
@@ -539,22 +458,20 @@ public partial class ZanDatabase {
 
             this.dbTxApplyDirty = false;
             this.dbTxPendingCommits = this.dbTxPendingCommits + 1;
-            // 延迟批量检查点：每 64 笔提交或 WAL 达 1 MiB 时才同步各表文件并截断 .tx.zwal
+            // 延迟批量检查点：每 64 笔提交或 WAL 达 1 MiB 时走统一安全检查点（覆盖所有脏表与 ZTAB v2/v3 持久化）
             if (this.dbTxPendingCommits >= 64 || this.dbTxWalBytes >= 1048576L) {
-                for (int i = 0; i < nTables; i = i + 1) {
-                    RecordTable rt = activeStages[i].table;
-                    rt.file.Sync();
-                    rt.FlushPagedIndexesLocked();
-                }
-                this.ResetDbTxWalLocked();
+                needAutoCheckpoint = true;
             }
-            return true;
         } finally {
             for (int i = lockedCount - 1; i >= 0; i = i - 1) {
                 activeStages[i].table.ExitTableWrite();
             }
             Mutex.Unlock(this.dbTxMtx);
         }
+        if (needAutoCheckpoint) {
+            this.CheckpointDbTxWalLocked();
+        }
+        return true;
     }
 
     private void ApplyRowWriteLocked(RecordTable rt, int id, byte[] data, int count) {
@@ -570,10 +487,10 @@ public partial class ZanDatabase {
             rt.WriteBlockCompactSingleRowLocked(id, data, count);
             return;
         }
-        long off = rt.dataOffset + (long)(id - 1) * (long)rt.schema.rowBytes;
+        long off = rt.dataOffset + (long)(id - 1) * (long)rt.schema!.rowBytes;
         Mutex.Lock(rt.ioMtx);
         try {
-            if (rt.file.WriteAt(off, (nint)data, count) != count) {
+            if (rt.file!.WriteAt(off, (nint)data, count) != count) {
                 throw new IOException("failed to apply cross-table row write on " + rt.name);
             }
         } finally {
@@ -590,10 +507,10 @@ public partial class ZanDatabase {
         string p = this.DbTxWalPath();
         if (!File.Exists(p)) { return; }
 
-        this.dbTxWalFile = PageFile.OpenExisting(p).Protect(this.kv.cipher, p, false);
-        if (this.dbTxWalFile == null || !this.dbTxWalFile.IsOpen()) { return; }
+        this.dbTxWalFile = PageFile.OpenExisting(p).Protect(this.kv!.cipher, p, false);
+        if (this.dbTxWalFile == null || !this.dbTxWalFile!.IsOpen()) { return; }
 
-        long fsize = this.dbTxWalFile.Size();
+        long fsize = this.dbTxWalFile!.Size();
         if (fsize < (long)DB_TX_WAL_HEADER_SIZE) {
             this.ResetDbTxWalLocked();
             return;
@@ -603,7 +520,7 @@ public partial class ZanDatabase {
         bool validHdr = false;
         long cpSeq = 0L;
         try {
-            if (this.dbTxWalFile.ReadAt(0L, hbuf, DB_TX_WAL_HEADER_SIZE) == DB_TX_WAL_HEADER_SIZE) {
+            if (this.dbTxWalFile!.ReadAt(0L, hbuf, DB_TX_WAL_HEADER_SIZE) == DB_TX_WAL_HEADER_SIZE) {
                 hbuf.SeekRead(0);
                 string magic = hbuf.Str(0, 4);
                 hbuf.SeekRead(4);
@@ -628,13 +545,13 @@ public partial class ZanDatabase {
         HashSet<string> touchedTables = new HashSet<string>();
         try {
             while (off + 8L <= fsize) {
-                if (this.dbTxWalFile.ReadAt(off, fhdr, 8) != 8) { break; }
+                if (this.dbTxWalFile!.ReadAt(off, fhdr, 8) != 8) { break; }
                 fhdr.SeekRead(0);
                 long plenL = fhdr.ReadU32();
                 long crc = fhdr.ReadU32();
                 if (plenL <= 0L || plenL > (long)RecordTable.WAL_MAX_FRAME || off + 8L + plenL > fsize) { break; }
                 int plen = (int)plenL;
-                if (this.dbTxWalFile.ReadAt(off + 8L, payload, plen) != plen) { break; }
+                if (this.dbTxWalFile!.ReadAt(off + 8L, payload, plen) != plen) { break; }
                 if (payload.Crc32(plen) != crc) { break; }
 
                 payload.SeekRead(0);
@@ -652,7 +569,7 @@ public partial class ZanDatabase {
                     int opCount = (int)payload.ReadU32();
 
                     RecordTable rt = this.GetRecordTableLocked(tname);
-                    int rbytes = rt.schema.rowBytes;
+                    int rbytes = rt.schema!.rowBytes;
                     byte[] zeroFlag = new byte[1];
                     rt.EnterTableWrite();
                     try {
@@ -662,24 +579,22 @@ public partial class ZanDatabase {
                             if (op == RecordTable.OP_ADD || op == RecordTable.OP_UPDATE) {
                                 byte[] rdata = new byte[rbytes];
                                 for (int j = 0; j < rbytes; j = j + 1) { rdata[j] = (byte)payload.ReadU8(); }
-                                RecordRow prev = rt.GetLocked(id);
+                                RecordRow? prev = rt.GetLocked(id);
                                 if (prev != null) { rt.UnindexRowLocked(prev); }
                                 this.ApplyRowWriteLocked(rt, id, rdata, rbytes);
                                 if (id > rt.totalRows) { rt.totalRows = id; }
                                 rt.tombstones.Remove(id);
                                 rt.IndexRowLocked(new RecordRow(rt.schema, rdata, id, true, rt));
                             } else if (op == RecordTable.OP_DELETE) {
-                                RecordRow prev = rt.GetLocked(id);
+                                RecordRow? prev = rt.GetLocked(id);
                                 if (prev != null) { rt.UnindexRowLocked(prev); }
                                 rt.tombstones[id] = true;
                                 this.ApplyRowWriteLocked(rt, id, zeroFlag, 1);
                             }
                         }
                         rt.activeRows = rt.totalRows - rt.tombstones.Count;
-                        rt.WriteHeaderLocked();
-                        rt.file.Sync();
+                        this.PersistTableForCheckpointLocked(rt);
                         rt.SaveIndexesLocked();
-                        rt.FlushPagedIndexesLocked();
                         touchedTables.Add(tname);
                     } finally {
                         rt.ExitTableWrite();

@@ -8,8 +8,8 @@ public class RecordSchema {
     public List<RecordColumn> columns;
     public int rowBytes; // 定长行宽（4 字节对齐）
     internal bool hasVarCols;
-    private Dictionary<string, RecordColumn> exactMap;
-    private Dictionary<string, RecordColumn> lowerMap;
+    private Dictionary<string, RecordColumn>? exactMap;
+    private Dictionary<string, RecordColumn>? lowerMap;
     private int cachedColCount;
     private object syncLock;
 
@@ -26,7 +26,9 @@ public class RecordSchema {
     public void AddInt32(string name) {
         int off = this.rowBytes;
         int dt = RecordDataType.Int32 > 0 ? RecordDataType.Int32 : 1;
-        this.columns.Add(new RecordColumn(name, dt, 4, off));
+        RecordColumn c = new RecordColumn(name, dt, 4, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + 4;
     }
 
@@ -35,14 +37,18 @@ public class RecordSchema {
         if (rem != 0) { this.rowBytes = this.rowBytes + (8 - rem); }
         int off = this.rowBytes;
         int dt = RecordDataType.Int64 > 0 ? RecordDataType.Int64 : 2;
-        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        RecordColumn c = new RecordColumn(name, dt, 8, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + 8;
     }
 
     public void AddFloat32(string name) {
         int off = this.rowBytes;
         int dt = RecordDataType.Float32 > 0 ? RecordDataType.Float32 : 3;
-        this.columns.Add(new RecordColumn(name, dt, 4, off));
+        RecordColumn c = new RecordColumn(name, dt, 4, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + 4;
     }
 
@@ -51,7 +57,9 @@ public class RecordSchema {
         if (rem != 0) { this.rowBytes = this.rowBytes + (8 - rem); }
         int off = this.rowBytes;
         int dt = RecordDataType.Float64 > 0 ? RecordDataType.Float64 : 4;
-        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        RecordColumn c = new RecordColumn(name, dt, 8, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + 8;
     }
 
@@ -63,14 +71,18 @@ public class RecordSchema {
         int aligned = rem == 0 ? maxBytes : maxBytes + (4 - rem);
         int off = this.rowBytes;
         int dt = RecordDataType.FixedStr > 0 ? RecordDataType.FixedStr : 5;
-        this.columns.Add(new RecordColumn(name, dt, aligned, off));
+        RecordColumn c = new RecordColumn(name, dt, aligned, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + aligned;
     }
 
     public void AddBool(string name) {
         int off = this.rowBytes;
         int dt = RecordDataType.Bool > 0 ? RecordDataType.Bool : 6;
-        this.columns.Add(new RecordColumn(name, dt, 4, off));
+        RecordColumn c = new RecordColumn(name, dt, 4, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + 4;
     }
 
@@ -78,7 +90,9 @@ public class RecordSchema {
     public void AddVarStr(string name) {
         int off = this.rowBytes;
         int dt = RecordDataType.VarStr > 0 ? RecordDataType.VarStr : 7;
-        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        RecordColumn c = new RecordColumn(name, dt, 8, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + 8;
         this.hasVarCols = true;
     }
@@ -87,12 +101,14 @@ public class RecordSchema {
     public void AddBlob(string name) {
         int off = this.rowBytes;
         int dt = RecordDataType.Blob > 0 ? RecordDataType.Blob : 8;
-        this.columns.Add(new RecordColumn(name, dt, 8, off));
+        RecordColumn c = new RecordColumn(name, dt, 8, off);
+        c.colIndex = this.columns.Count;
+        this.columns.Add(c);
         this.rowBytes = this.rowBytes + 8;
         this.hasVarCols = true;
     }
 
-    private static string AsciiLower(string s) {
+    private static string? AsciiLower(string s) {
         if (s == null) { return ""; }
         int n = s.Length;
         bool hasUpper = false;
@@ -101,13 +117,13 @@ public class RecordSchema {
             if (c >= 65 && c <= 90) { hasUpper = true; break; }
         }
         if (!hasUpper) { return s; }
-        byte[] buf = new byte[n];
+        byte[]? buf = new byte[n];
         for (int i = 0; i < n; i = i + 1) {
             int c = s[i] & 255;
             if (c >= 65 && c <= 90) { c = c + 32; }
             buf[i] = (byte)c;
         }
-        return buf.ToStr(0, n);
+        return buf!.ToStr(0, n);
     }
 
     private void EnsureColMap() {
@@ -121,7 +137,7 @@ public class RecordSchema {
             for (int i = 0; i < n; i = i + 1) {
                 RecordColumn c = this.columns[i];
                 if (!em.ContainsKey(c.name)) { em[c.name] = c; }
-                string low = RecordSchema.AsciiLower(c.name);
+                string? low = RecordSchema.AsciiLower(c.name);
                 if (!lm.ContainsKey(low)) { lm[low] = c; }
             }
             this.exactMap = em;
@@ -143,15 +159,15 @@ public class RecordSchema {
         return true;
     }
 
-    public RecordColumn FindColumn(string name) {
+    public RecordColumn? FindColumn(string? name) {
         if (name == null) { return null; }
         int n = this.columns.Count;
         if (n == 0) { return null; }
         this.EnsureColMap();
-        RecordColumn col = null;
-        if (this.exactMap.TryGetValue(name, out col)) { return col; }
-        string low = RecordSchema.AsciiLower(name);
-        if (this.lowerMap.TryGetValue(low, out col)) { return col; }
+        RecordColumn col;
+        if (this.exactMap!.TryGetValue(name, out col)) { return col; }
+        string? low = RecordSchema.AsciiLower(name);
+        if (this.lowerMap!.TryGetValue(low, out col)) { return col; }
         return null;
     }
 
@@ -167,7 +183,7 @@ public class RecordSchema {
     }
 
     // 序列化 Schema 为二进制格式
-    public ByteBuffer Serialize() {
+    public ByteBuffer? Serialize() {
         if (this.rowBytes < 4 || this.rowBytes > 65535) {
             throw new InvalidOperationException("RecordSchema rowBytes out of U16 range");
         }
@@ -203,7 +219,7 @@ public class RecordSchema {
     }
 
     // 从二进制格式反序列化 Schema
-    public static RecordSchema Deserialize(ByteBuffer b) {
+    public static RecordSchema? Deserialize(ByteBuffer b) {
         if (b == null || !b.CanRead(4)) { return null; }
         RecordSchema s = new RecordSchema();
         s.columns.Clear();
@@ -226,7 +242,9 @@ public class RecordSchema {
                 nb[j] = (byte)b.ReadU8();
             }
             string name = Encoding.GetString(nb, 0, nlen);
-            s.columns.Add(new RecordColumn(name, dt, flen, off));
+            RecordColumn rc = new RecordColumn(name, dt, flen, off);
+            rc.colIndex = s.columns.Count;
+            s.columns.Add(rc);
             if (dt == RecordDataType.VarStr || dt == RecordDataType.Blob) {
                 s.hasVarCols = true;
             }

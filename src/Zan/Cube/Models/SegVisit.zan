@@ -1,0 +1,4 @@
+
+namespace Zan.Cube;
+
+public delegate bool SegVisit(string key, string val, int op);
