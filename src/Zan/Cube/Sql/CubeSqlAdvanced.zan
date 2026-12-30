@@ -24,7 +24,11 @@ internal class CubeSqlMemTable {
         for (int i = 0; i < rc; i = i + 1) {
             List<string> row = new List<string>(cc);
             for (int c = 0; c < cc; c = c + 1) {
-                row.Add(r.GetString(i, c));
+                if (r.IsNull(i, c)) {
+                    row.Add(CubeSqlAdvanced.NULL_SENTINEL);
+                } else {
+                    row.Add(r.GetString(i, c));
+                }
             }
             t.rows.Add(row);
         }
@@ -39,7 +43,23 @@ internal class CubeSqlMemTable {
             res.AddColumnName(this.cols[c]);
         }
         for (int i = 0; i < this.rows.Count; i = i + 1) {
-            res.AddRow(this.rows[i]);
+            List<string> r = this.rows[i];
+            List<DbCell> cells = new List<DbCell>(cc);
+            List<string> texts = new List<string>(cc);
+            for (int c = 0; c < cc; c = c + 1) {
+                string v = c < r.Count ? r[c] : CubeSqlAdvanced.NULL_SENTINEL;
+                DbCell cell = new DbCell();
+                if (CubeSqlAdvanced.IsNullVal(v)) {
+                    cell.kind = 0;
+                    cells.Add(cell);
+                    texts.Add("");
+                } else {
+                    cell.kind = 2;
+                    cells.Add(cell);
+                    texts.Add(v);
+                }
+            }
+            res.AddRowCells(cells, texts);
         }
         return res;
     }
@@ -97,7 +117,7 @@ internal class CubeWinSpec {
         this.func = "";
         this.argExpr = "";
         this.lagOffset = 1;
-        this.lagDefault = "";
+        this.lagDefault = CubeSqlAdvanced.NULL_SENTINEL;
         this.partCols = new List<string>();
         this.orderCols = new List<string>();
         this.orderDesc = new List<bool>();
@@ -107,6 +127,12 @@ internal class CubeWinSpec {
 }
 
 internal static class CubeSqlAdvanced {
+    public static const string NULL_SENTINEL = "\x01\x02__CUBE_NULL__\x03";
+
+    public static bool IsNullVal(string? v) {
+        return v == null || v == CubeSqlAdvanced.NULL_SENTINEL;
+    }
+
     public static string AsciiUpper(string s) {
         if (s == null || s.Length == 0) { return ""; }
         string outS = "";
@@ -297,8 +323,8 @@ internal static class CubeSqlAdvanced {
     }
 
     public static int CompareSqlValues(string a, string b) {
-        bool aNull = (a == null || a.Length == 0);
-        bool bNull = (b == null || b.Length == 0);
+        bool aNull = CubeSqlAdvanced.IsNullVal(a);
+        bool bNull = CubeSqlAdvanced.IsNullVal(b);
         if (aNull && bNull) { return 0; }
         if (aNull) { return -1; }
         if (bNull) { return 1; }
@@ -387,10 +413,10 @@ internal static class CubeSqlAdvanced {
         return pi == p.Length;
     }
 
-    // 标量表达式求值（支持列、字面量、CASE WHEN、COALESCE/IFNULL/ABS/LOWER/UPPER/LENGTH/SUBSTR/ROUND、算术与 || 拼接）
+    // 标量表达式求值（支持列、字面量、CASE WHEN、COALESCE/IFNULL/ABS/LOWER/UPPER/LENGTH/SUBSTR/ROUND、算术与 || 拼接，完整 SQL NULL 传播）
     public static string EvalExpr(string exprRaw, CubeSqlMemTable tbl, List<string> row) {
         string expr = CubeSqlAdvanced.TrimSql(exprRaw);
-        if (expr.Length == 0) { return ""; }
+        if (expr.Length == 0) { return CubeSqlAdvanced.NULL_SENTINEL; }
         // 剥离最外层冗余括号
         while (expr.Length >= 2 && expr[0] == '(' && expr[expr.Length - 1] == ')') {
             List<CubeAdvToken> pt = CubeSqlAdvanced.Tokenize(expr);
@@ -401,13 +427,13 @@ internal static class CubeSqlAdvanced {
             }
         }
         List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(expr);
-        if (toks.Count == 0) { return ""; }
+        if (toks.Count == 0) { return CubeSqlAdvanced.NULL_SENTINEL; }
 
         // 1. 单 Token：字符串、NULL、数字、列引用
         if (toks.Count == 1) {
             CubeAdvToken tk = toks[0];
             if (tk.isString) { return tk.text; }
-            if (tk.upper == "NULL") { return ""; }
+            if (tk.upper == "NULL") { return CubeSqlAdvanced.NULL_SENTINEL; }
             if (tk.upper == "TRUE") { return "1"; }
             if (tk.upper == "FALSE") { return "0"; }
             double d = 0.0;
@@ -422,11 +448,12 @@ internal static class CubeSqlAdvanced {
             if (ci >= 0 && ci < row.Count) { return row[ci]; }
             ci = tbl.FindCol(toks[2].text);
             if (ci >= 0 && ci < row.Count) { return row[ci]; }
-            return "";
+            return CubeSqlAdvanced.NULL_SENTINEL;
         }
-        // 负数字面量 -123
+        // 一元负号 -x
         if (toks.Count == 2 && toks[0].text == "-") {
             string rv = CubeSqlAdvanced.EvalExpr(toks[1].text, tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(rv)) { return CubeSqlAdvanced.NULL_SENTINEL; }
             double dv = 0.0;
             if (CubeSqlAdvanced.TryParseDouble(rv, out dv)) { return CubeSqlAdvanced.FormatNumber(-dv); }
         }
@@ -436,7 +463,7 @@ internal static class CubeSqlAdvanced {
             return CubeSqlAdvanced.EvalCaseExpr(expr, toks, tbl, row);
         }
 
-        // 3. 字符串拼接 || （顶层最低优先级之一）
+        // 3. 字符串拼接 || （顶层最低优先级之一，任意操作数为 NULL 返回 NULL）
         int depth = 0;
         for (int i = 0; i < toks.Count; i = i + 1) {
             if (!toks[i].isString) {
@@ -445,12 +472,13 @@ internal static class CubeSqlAdvanced {
                 else if (depth == 0 && toks[i].text == "||") {
                     string l = CubeSqlAdvanced.EvalExpr(expr.Substring(0, toks[i].start), tbl, row);
                     string r = CubeSqlAdvanced.EvalExpr(expr.Substring(toks[i].end), tbl, row);
+                    if (CubeSqlAdvanced.IsNullVal(l) || CubeSqlAdvanced.IsNullVal(r)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                     return l + r;
                 }
             }
         }
 
-        // 4. 顶层加减 + / - （从右向左扫描保证左结合）
+        // 4. 顶层加减 + / - （从右向左扫描保证左结合，任意操作数为 NULL 返回 NULL）
         depth = 0;
         int caseDepth = 0;
         for (int i = toks.Count - 1; i >= 1; i = i - 1) {
@@ -464,6 +492,7 @@ internal static class CubeSqlAdvanced {
                     if (prev != "+" && prev != "-" && prev != "*" && prev != "/" && prev != "(" && prev != ",") {
                         string ls = CubeSqlAdvanced.EvalExpr(expr.Substring(0, toks[i].start), tbl, row);
                         string rs = CubeSqlAdvanced.EvalExpr(expr.Substring(toks[i].end), tbl, row);
+                        if (CubeSqlAdvanced.IsNullVal(ls) || CubeSqlAdvanced.IsNullVal(rs)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                         double ld = 0.0;
                         double rd = 0.0;
                         CubeSqlAdvanced.TryParseDouble(ls, out ld);
@@ -474,7 +503,7 @@ internal static class CubeSqlAdvanced {
             }
         }
 
-        // 5. 顶层乘除模 * / %
+        // 5. 顶层乘除模 * / %（任意操作数为 NULL 或除以 0 返回 NULL）
         depth = 0;
         caseDepth = 0;
         for (int i = toks.Count - 1; i >= 1; i = i - 1) {
@@ -486,13 +515,14 @@ internal static class CubeSqlAdvanced {
                 else if (depth == 0 && caseDepth == 0 && (toks[i].text == "*" || toks[i].text == "/" || toks[i].text == "%")) {
                     string ls = CubeSqlAdvanced.EvalExpr(expr.Substring(0, toks[i].start), tbl, row);
                     string rs = CubeSqlAdvanced.EvalExpr(expr.Substring(toks[i].end), tbl, row);
+                    if (CubeSqlAdvanced.IsNullVal(ls) || CubeSqlAdvanced.IsNullVal(rs)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                     double ld = 0.0;
                     double rd = 0.0;
                     CubeSqlAdvanced.TryParseDouble(ls, out ld);
                     CubeSqlAdvanced.TryParseDouble(rs, out rd);
                     if (toks[i].text == "*") { return CubeSqlAdvanced.FormatNumber(ld * rd); }
-                    if (toks[i].text == "/") { return rd == 0.0 ? "" : CubeSqlAdvanced.FormatNumber(ld / rd); }
-                    if (toks[i].text == "%") { return rd == 0.0 ? "" : Convert.ToString((long)ld % (long)rd); }
+                    if (toks[i].text == "/") { return rd == 0.0 ? CubeSqlAdvanced.NULL_SENTINEL : CubeSqlAdvanced.FormatNumber(ld / rd); }
+                    if (toks[i].text == "%") { return rd == 0.0 ? CubeSqlAdvanced.NULL_SENTINEL : Convert.ToString((long)ld % (long)rd); }
                 }
             }
         }
@@ -505,37 +535,49 @@ internal static class CubeSqlAdvanced {
             if (fn == "COALESCE" || fn == "IFNULL") {
                 for (int a = 0; a < args.Count; a = a + 1) {
                     string v = CubeSqlAdvanced.EvalExpr(args[a], tbl, row);
-                    if (v != null && v.Length > 0) { return v; }
+                    if (!CubeSqlAdvanced.IsNullVal(v)) { return v; }
                 }
-                return "";
+                return CubeSqlAdvanced.NULL_SENTINEL;
             }
             if (fn == "ABS" && args.Count >= 1) {
+                string av = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                 double dv = 0.0;
-                if (CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[0], tbl, row), out dv)) {
+                if (CubeSqlAdvanced.TryParseDouble(av, out dv)) {
                     return CubeSqlAdvanced.FormatNumber(dv < 0.0 ? -dv : dv);
                 }
                 return "0";
             }
             if (fn == "LOWER" && args.Count >= 1) {
-                return CubeSqlParser.AsciiLower(CubeSqlAdvanced.EvalExpr(args[0], tbl, row));
+                string av = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+                return CubeSqlParser.AsciiLower(av);
             }
             if (fn == "UPPER" && args.Count >= 1) {
-                return CubeSqlAdvanced.AsciiUpper(CubeSqlAdvanced.EvalExpr(args[0], tbl, row));
+                string av = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+                return CubeSqlAdvanced.AsciiUpper(av);
             }
             if (fn == "LENGTH" && args.Count >= 1) {
-                return Convert.ToString(CubeSqlAdvanced.EvalExpr(args[0], tbl, row).Length);
+                string av = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+                return Convert.ToString(av.Length);
             }
             if ((fn == "SUBSTR" || fn == "SUBSTRING") && args.Count >= 2) {
                 string sv = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+                string stS = CubeSqlAdvanced.EvalExpr(args[1], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(sv) || CubeSqlAdvanced.IsNullVal(stS)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                 double stD = 1.0;
-                CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[1], tbl, row), out stD);
+                CubeSqlAdvanced.TryParseDouble(stS, out stD);
                 int stIdx = (int)stD;
                 if (stIdx > 0) { stIdx = stIdx - 1; }
                 else if (stIdx < 0) { stIdx = sv.Length + stIdx; if (stIdx < 0) { stIdx = 0; } }
                 if (stIdx >= sv.Length) { return ""; }
                 if (args.Count >= 3) {
+                    string lenS = CubeSqlAdvanced.EvalExpr(args[2], tbl, row);
+                    if (CubeSqlAdvanced.IsNullVal(lenS)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                     double lenD = 0.0;
-                    CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[2], tbl, row), out lenD);
+                    CubeSqlAdvanced.TryParseDouble(lenS, out lenD);
                     int take = (int)lenD;
                     if (take <= 0) { return ""; }
                     if (stIdx + take > sv.Length) { take = sv.Length - stIdx; }
@@ -544,12 +586,16 @@ internal static class CubeSqlAdvanced {
                 return sv.Substring(stIdx);
             }
             if (fn == "ROUND" && args.Count >= 1) {
+                string av = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                 double dv = 0.0;
-                CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[0], tbl, row), out dv);
+                CubeSqlAdvanced.TryParseDouble(av, out dv);
                 int digits = 0;
                 if (args.Count >= 2) {
+                    string ds = CubeSqlAdvanced.EvalExpr(args[1], tbl, row);
+                    if (CubeSqlAdvanced.IsNullVal(ds)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                     double dd = 0.0;
-                    CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[1], tbl, row), out dd);
+                    CubeSqlAdvanced.TryParseDouble(ds, out dd);
                     digits = (int)dd;
                 }
                 double scale = 1.0;
@@ -562,7 +608,7 @@ internal static class CubeSqlAdvanced {
         // 回退按完整列名查
         int directCi = tbl.FindCol(expr);
         if (directCi >= 0 && directCi < row.Count) { return row[directCi]; }
-        return "";
+        return CubeSqlAdvanced.NULL_SENTINEL;
     }
 
     private static string EvalCaseExpr(string expr, List<CubeAdvToken> toks, CubeSqlMemTable tbl, List<string> row) {
@@ -590,7 +636,7 @@ internal static class CubeSqlAdvanced {
             else if (u == "THEN") { thenIdxs.Add(i); }
             else if (u == "ELSE") { elseIdx = i; }
         }
-        if (whenIdxs.Count == 0 || whenIdxs.Count != thenIdxs.Count) { return ""; }
+        if (whenIdxs.Count == 0 || whenIdxs.Count != thenIdxs.Count) { return CubeSqlAdvanced.NULL_SENTINEL; }
         bool hasSubject = whenIdxs[0] > 1;
         string subjectVal = "";
         if (hasSubject) {
@@ -604,7 +650,11 @@ internal static class CubeSqlAdvanced {
             bool matched = false;
             if (hasSubject) {
                 string cmpVal = CubeSqlAdvanced.EvalExpr(condSql, tbl, row);
-                matched = CubeSqlAdvanced.CompareSqlValues(subjectVal, cmpVal) == 0;
+                if (CubeSqlAdvanced.IsNullVal(subjectVal) || CubeSqlAdvanced.IsNullVal(cmpVal)) {
+                    matched = false;
+                } else {
+                    matched = CubeSqlAdvanced.CompareSqlValues(subjectVal, cmpVal) == 0;
+                }
             } else {
                 matched = CubeSqlAdvanced.EvalCond(condSql, tbl, row);
             }
@@ -617,13 +667,13 @@ internal static class CubeSqlAdvanced {
             string elseSql = expr.Substring(toks[elseIdx].end, toks[endIdx].start - toks[elseIdx].end);
             return CubeSqlAdvanced.EvalExpr(elseSql, tbl, row);
         }
-        return "";
+        return CubeSqlAdvanced.NULL_SENTINEL;
     }
 
-    // 通用布尔条件求值器（用于内存表 WHERE、HAVING、CASE WHEN）
-    public static bool EvalCond(string condRaw, CubeSqlMemTable tbl, List<string> row) {
+    // 通用 SQL 三值逻辑条件求值器（返回 1=TRUE, 0=FALSE, -1=UNKNOWN）
+    public static int EvalCondTri(string condRaw, CubeSqlMemTable tbl, List<string> row) {
         string cond = CubeSqlAdvanced.TrimSql(condRaw);
-        if (cond.Length == 0) { return true; }
+        if (cond.Length == 0) { return 1; }
         while (cond.Length >= 2 && cond[0] == '(' && cond[cond.Length - 1] == ')') {
             List<CubeAdvToken> pt = CubeSqlAdvanced.Tokenize(cond);
             if (pt.Count >= 2 && CubeSqlAdvanced.FindMatchingParen(pt, 0) == pt.Count - 1) {
@@ -633,22 +683,25 @@ internal static class CubeSqlAdvanced {
             }
         }
         List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(cond);
-        if (toks.Count == 0) { return true; }
+        if (toks.Count == 0) { return 1; }
 
-        // 1. 顶层 OR
+        // 1. 顶层 OR（三值：TRUE OR _ = TRUE；FALSE OR FALSE = FALSE；其余 UNKNOWN）
         int depth = 0;
         for (int i = 0; i < toks.Count; i = i + 1) {
             if (!toks[i].isString) {
                 if (toks[i].text == "(") { depth = depth + 1; }
                 else if (toks[i].text == ")") { depth = depth - 1; }
                 else if (depth == 0 && toks[i].upper == "OR") {
-                    if (CubeSqlAdvanced.EvalCond(cond.Substring(0, toks[i].start), tbl, row)) { return true; }
-                    return CubeSqlAdvanced.EvalCond(cond.Substring(toks[i].end), tbl, row);
+                    int lt = CubeSqlAdvanced.EvalCondTri(cond.Substring(0, toks[i].start), tbl, row);
+                    if (lt == 1) { return 1; }
+                    int rt = CubeSqlAdvanced.EvalCondTri(cond.Substring(toks[i].end), tbl, row);
+                    if (rt == 1) { return 1; }
+                    return (lt == 0 && rt == 0) ? 0 : -1;
                 }
             }
         }
 
-        // 2. 顶层 AND（跳过 BETWEEN a AND b 中的 AND）
+        // 2. 顶层 AND（跳过 BETWEEN a AND b 中的 AND；三值：FALSE AND _ = FALSE；TRUE AND TRUE = TRUE；其余 UNKNOWN）
         depth = 0;
         bool inBetween = false;
         for (int i = 0; i < toks.Count; i = i + 1) {
@@ -658,18 +711,23 @@ internal static class CubeSqlAdvanced {
                 else if (depth == 0 && toks[i].upper == "BETWEEN") { inBetween = true; }
                 else if (depth == 0 && toks[i].upper == "AND") {
                     if (inBetween) { inBetween = false; continue; }
-                    if (!CubeSqlAdvanced.EvalCond(cond.Substring(0, toks[i].start), tbl, row)) { return false; }
-                    return CubeSqlAdvanced.EvalCond(cond.Substring(toks[i].end), tbl, row);
+                    int lt = CubeSqlAdvanced.EvalCondTri(cond.Substring(0, toks[i].start), tbl, row);
+                    if (lt == 0) { return 0; }
+                    int rt = CubeSqlAdvanced.EvalCondTri(cond.Substring(toks[i].end), tbl, row);
+                    if (rt == 0) { return 0; }
+                    return (lt == 1 && rt == 1) ? 1 : -1;
                 }
             }
         }
 
-        // 3. 前缀 NOT
+        // 3. 前缀 NOT（三值：NOT UNKNOWN = UNKNOWN）
         if (toks[0].upper == "NOT") {
-            return !CubeSqlAdvanced.EvalCond(cond.Substring(toks[0].end), tbl, row);
+            int t = CubeSqlAdvanced.EvalCondTri(cond.Substring(toks[0].end), tbl, row);
+            if (t == -1) { return -1; }
+            return t == 1 ? 0 : 1;
         }
 
-        // 4. IS [NOT] NULL
+        // 4. IS [NOT] NULL（严格基于 NULL_SENTINEL，空字符串 '' 非 NULL）
         depth = 0;
         for (int i = 0; i < toks.Count; i = i + 1) {
             if (!toks[i].isString) {
@@ -677,14 +735,14 @@ internal static class CubeSqlAdvanced {
                 else if (toks[i].text == ")") { depth = depth - 1; }
                 else if (depth == 0 && toks[i].upper == "IS") {
                     string lv = CubeSqlAdvanced.EvalExpr(cond.Substring(0, toks[i].start), tbl, row);
-                    bool isNull = (lv == null || lv.Length == 0);
-                    if (i + 1 < toks.Count && toks[i + 1].upper == "NOT") { return !isNull; }
-                    return isNull;
+                    bool isNull = CubeSqlAdvanced.IsNullVal(lv);
+                    if (i + 1 < toks.Count && toks[i + 1].upper == "NOT") { return isNull ? 0 : 1; }
+                    return isNull ? 1 : 0;
                 }
             }
         }
 
-        // 5. [NOT] IN (...)
+        // 5. [NOT] IN (...)（空列表返回 FALSE/TRUE，NULL 左值或命中失败遇 NULL 项返回 UNKNOWN）
         depth = 0;
         for (int i = 0; i < toks.Count; i = i + 1) {
             if (!toks[i].isString) {
@@ -693,22 +751,28 @@ internal static class CubeSqlAdvanced {
                 else if (depth == 0 && toks[i].upper == "IN" && i + 1 < toks.Count && toks[i + 1].text == "(") {
                     bool neg = (i > 0 && toks[i - 1].upper == "NOT");
                     int lhsEnd = neg ? toks[i - 1].start : toks[i].start;
-                    string lv = CubeSqlAdvanced.EvalExpr(cond.Substring(0, lhsEnd), tbl, row);
                     int closeP = CubeSqlAdvanced.FindMatchingParen(toks, i + 1);
-                    if (closeP < 0) { return false; }
+                    if (closeP < 0) { return 0; }
                     string inner = cond.Substring(toks[i + 1].end, toks[closeP].start - toks[i + 1].end);
                     List<string> items = CubeSqlAdvanced.SplitTopLevelCommas(inner);
+                    if (items.Count == 0) { return neg ? 1 : 0; }
+                    string lv = CubeSqlAdvanced.EvalExpr(cond.Substring(0, lhsEnd), tbl, row);
+                    if (CubeSqlAdvanced.IsNullVal(lv)) { return -1; }
                     bool hit = false;
+                    bool sawNull = false;
                     for (int k = 0; k < items.Count; k = k + 1) {
                         string rv = CubeSqlAdvanced.EvalExpr(items[k], tbl, row);
+                        if (CubeSqlAdvanced.IsNullVal(rv)) { sawNull = true; continue; }
                         if (CubeSqlAdvanced.CompareSqlValues(lv, rv) == 0) { hit = true; break; }
                     }
-                    return neg ? !hit : hit;
+                    if (hit) { return neg ? 0 : 1; }
+                    if (sawNull) { return -1; }
+                    return neg ? 1 : 0;
                 }
             }
         }
 
-        // 6. BETWEEN a AND b
+        // 6. [NOT] BETWEEN a AND b（完整三值逻辑）
         depth = 0;
         for (int i = 0; i < toks.Count; i = i + 1) {
             if (!toks[i].isString) {
@@ -725,16 +789,22 @@ internal static class CubeSqlAdvanced {
                         }
                     }
                     if (andIdx > i) {
-                        string lv = CubeSqlAdvanced.EvalExpr(cond.Substring(0, toks[i].start), tbl, row);
+                        bool neg = (i > 0 && toks[i - 1].upper == "NOT");
+                        int lhsEnd = neg ? toks[i - 1].start : toks[i].start;
+                        string lv = CubeSqlAdvanced.EvalExpr(cond.Substring(0, lhsEnd), tbl, row);
                         string lo = CubeSqlAdvanced.EvalExpr(cond.Substring(toks[i].end, toks[andIdx].start - toks[i].end), tbl, row);
                         string hi = CubeSqlAdvanced.EvalExpr(cond.Substring(toks[andIdx].end), tbl, row);
-                        return CubeSqlAdvanced.CompareSqlValues(lv, lo) >= 0 && CubeSqlAdvanced.CompareSqlValues(lv, hi) <= 0;
+                        int loTri = (CubeSqlAdvanced.IsNullVal(lv) || CubeSqlAdvanced.IsNullVal(lo)) ? -1 : (CubeSqlAdvanced.CompareSqlValues(lv, lo) >= 0 ? 1 : 0);
+                        int hiTri = (CubeSqlAdvanced.IsNullVal(lv) || CubeSqlAdvanced.IsNullVal(hi)) ? -1 : (CubeSqlAdvanced.CompareSqlValues(lv, hi) <= 0 ? 1 : 0);
+                        int resTri = (loTri == 0 || hiTri == 0) ? 0 : ((loTri == 1 && hiTri == 1) ? 1 : -1);
+                        if (resTri == -1) { return -1; }
+                        return neg ? (resTri == 1 ? 0 : 1) : resTri;
                     }
                 }
             }
         }
 
-        // 7. LIKE
+        // 7. [NOT] LIKE（任意侧 NULL 返回 UNKNOWN）
         depth = 0;
         for (int i = 0; i < toks.Count; i = i + 1) {
             if (!toks[i].isString) {
@@ -745,13 +815,14 @@ internal static class CubeSqlAdvanced {
                     int lhsEnd = neg ? toks[i - 1].start : toks[i].start;
                     string lv = CubeSqlAdvanced.EvalExpr(cond.Substring(0, lhsEnd), tbl, row);
                     string pat = CubeSqlAdvanced.EvalExpr(cond.Substring(toks[i].end), tbl, row);
+                    if (CubeSqlAdvanced.IsNullVal(lv) || CubeSqlAdvanced.IsNullVal(pat)) { return -1; }
                     bool hit = CubeSqlAdvanced.MatchLike(lv, pat);
-                    return neg ? !hit : hit;
+                    return (neg ? !hit : hit) ? 1 : 0;
                 }
             }
         }
 
-        // 8. 比较运算符 =, !=, <>, <, <=, >, >=
+        // 8. 比较运算符 =, !=, <>, <, <=, >, >=（任意侧 NULL 返回 UNKNOWN）
         depth = 0;
         for (int i = 0; i < toks.Count; i = i + 1) {
             if (!toks[i].isString) {
@@ -762,21 +833,28 @@ internal static class CubeSqlAdvanced {
                     if (op == "=" || op == "!=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=") {
                         string lv = CubeSqlAdvanced.EvalExpr(cond.Substring(0, toks[i].start), tbl, row);
                         string rv = CubeSqlAdvanced.EvalExpr(cond.Substring(toks[i].end), tbl, row);
+                        if (CubeSqlAdvanced.IsNullVal(lv) || CubeSqlAdvanced.IsNullVal(rv)) { return -1; }
                         int cmp = CubeSqlAdvanced.CompareSqlValues(lv, rv);
-                        if (op == "=") { return cmp == 0; }
-                        if (op == "!=" || op == "<>") { return cmp != 0; }
-                        if (op == "<") { return cmp < 0; }
-                        if (op == "<=") { return cmp <= 0; }
-                        if (op == ">") { return cmp > 0; }
-                        if (op == ">=") { return cmp >= 0; }
+                        if (op == "=") { return cmp == 0 ? 1 : 0; }
+                        if (op == "!=" || op == "<>") { return cmp != 0 ? 1 : 0; }
+                        if (op == "<") { return cmp < 0 ? 1 : 0; }
+                        if (op == "<=") { return cmp <= 0 ? 1 : 0; }
+                        if (op == ">") { return cmp > 0 ? 1 : 0; }
+                        if (op == ">=") { return cmp >= 0 ? 1 : 0; }
                     }
                 }
             }
         }
 
-        // 布尔字面量
+        // 布尔字面量/裸列
         string v = CubeSqlAdvanced.EvalExpr(cond, tbl, row);
-        return v.Length > 0 && v != "0" && CubeSqlParser.AsciiLower(v) != "false";
+        if (CubeSqlAdvanced.IsNullVal(v)) { return -1; }
+        return (v.Length > 0 && v != "0" && CubeSqlParser.AsciiLower(v) != "false") ? 1 : 0;
+    }
+
+    // 通用布尔条件求值器（用于内存表 WHERE、HAVING、CASE WHEN）
+    public static bool EvalCond(string condRaw, CubeSqlMemTable tbl, List<string> row) {
+        return CubeSqlAdvanced.EvalCondTri(condRaw, tbl, row) == 1;
     }
 
     public static void SplitExprAndAlias(string itemRaw, out string exprOut, out string aliasOut) {
@@ -1101,7 +1179,8 @@ public partial class CubeSqlConnection {
         string k = "";
         for (int i = 0; i < row.Count; i = i + 1) {
             if (i > 0) { k = k + "\x1f"; }
-            k = k + (row[i] != null ? row[i] : "");
+            string v = row[i];
+            k = k + (CubeSqlAdvanced.IsNullVal(v) ? "\x02N" : ("\x02V" + v));
         }
         return k;
     }
@@ -1523,6 +1602,7 @@ public partial class CubeSqlConnection {
             Dict<string, List<int>> rHash = new Dict<string, List<int>>();
             for (int j = 0; j < rt.rows.Count; j = j + 1) {
                 string k = rt.rows[j][eqRCol];
+                if (CubeSqlAdvanced.IsNullVal(k)) { continue; }
                 List<int> bucket;
                 if (!rHash.TryGetValue(k, out bucket)) {
                     bucket = new List<int>();
@@ -1533,7 +1613,7 @@ public partial class CubeSqlConnection {
             for (int i = 0; i < lt.rows.Count; i = i + 1) {
                 string k = lt.rows[i][eqLCol];
                 List<int> matches;
-                if (rHash.TryGetValue(k, out matches)) {
+                if (!CubeSqlAdvanced.IsNullVal(k) && rHash.TryGetValue(k, out matches)) {
                     for (int m = 0; m < matches.Count; m = m + 1) {
                         List<string> row = new List<string>(lt.cols.Count + rt.cols.Count);
                         for (int c = 0; c < lt.cols.Count; c = c + 1) { row.Add(lt.rows[i][c]); }
@@ -1544,7 +1624,7 @@ public partial class CubeSqlConnection {
                 } else if (isLeft) {
                     List<string> row = new List<string>(lt.cols.Count + rt.cols.Count);
                     for (int c = 0; c < lt.cols.Count; c = c + 1) { row.Add(lt.rows[i][c]); }
-                    for (int c = 0; c < rt.cols.Count; c = c + 1) { row.Add(""); }
+                    for (int c = 0; c < rt.cols.Count; c = c + 1) { row.Add(CubeSqlAdvanced.NULL_SENTINEL); }
                     joined.rows.Add(row);
                 }
             }
@@ -1566,7 +1646,7 @@ public partial class CubeSqlConnection {
             if (!matchedAny && isLeft) {
                 List<string> row = new List<string>(lt.cols.Count + rt.cols.Count);
                 for (int c = 0; c < lt.cols.Count; c = c + 1) { row.Add(lt.rows[i][c]); }
-                for (int c = 0; c < rt.cols.Count; c = c + 1) { row.Add(""); }
+                for (int c = 0; c < rt.cols.Count; c = c + 1) { row.Add(CubeSqlAdvanced.NULL_SENTINEL); }
                 joined.rows.Add(row);
             }
         }
@@ -1602,12 +1682,12 @@ public partial class CubeSqlConnection {
                         string listSql = "";
                         for (int r = 0; r < subRes.rows.Count; r = r + 1) {
                             if (r > 0) { listSql = listSql + ", "; }
-                            string v = subRes.rows[r].Count > 0 ? subRes.rows[r][0] : "";
+                            string v = subRes.rows[r].Count > 0 ? subRes.rows[r][0] : CubeSqlAdvanced.NULL_SENTINEL;
                             double d = 0.0;
-                            if (CubeSqlAdvanced.TryParseDouble(v, out d)) { listSql = listSql + v; }
+                            if (CubeSqlAdvanced.IsNullVal(v)) { listSql = listSql + "NULL"; }
+                            else if (CubeSqlAdvanced.TryParseDouble(v, out d)) { listSql = listSql + v; }
                             else { listSql = listSql + "'" + v.Replace("'", "''") + "'"; }
                         }
-                        if (listSql.Length == 0) { listSql = "NULL"; }
                         cur = cur.Substring(0, toks[i + 1].end) + listSql + cur.Substring(toks[cp].start);
                         changed = true;
                         break;
@@ -1628,7 +1708,7 @@ public partial class CubeSqlConnection {
         string expr = CubeSqlAdvanced.TrimSql(aggExprRaw);
         List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(expr);
         if (toks.Count < 3 || toks[1].text != "(") {
-            if (rowIdxs.Count == 0) { return ""; }
+            if (rowIdxs.Count == 0) { return CubeSqlAdvanced.NULL_SENTINEL; }
             return CubeSqlAdvanced.EvalExpr(expr, src, src.rows[rowIdxs[0]]);
         }
         string fn = toks[0].upper;
@@ -1640,7 +1720,7 @@ public partial class CubeSqlConnection {
             int cnt = 0;
             for (int i = 0; i < rowIdxs.Count; i = i + 1) {
                 string v = CubeSqlAdvanced.EvalExpr(arg, src, src.rows[rowIdxs[i]]);
-                if (v.Length > 0) { cnt = cnt + 1; }
+                if (!CubeSqlAdvanced.IsNullVal(v)) { cnt = cnt + 1; }
             }
             return Convert.ToString(cnt);
         }
@@ -1649,21 +1729,22 @@ public partial class CubeSqlConnection {
             int cnt = 0;
             for (int i = 0; i < rowIdxs.Count; i = i + 1) {
                 string v = CubeSqlAdvanced.EvalExpr(arg, src, src.rows[rowIdxs[i]]);
+                if (CubeSqlAdvanced.IsNullVal(v)) { continue; }
                 double dv = 0.0;
                 if (CubeSqlAdvanced.TryParseDouble(v, out dv)) {
                     sum = sum + dv;
                     cnt = cnt + 1;
                 }
             }
-            if (cnt == 0) { return ""; }
+            if (cnt == 0) { return CubeSqlAdvanced.NULL_SENTINEL; }
             return CubeSqlAdvanced.FormatNumber(fn == "AVG" ? (sum / (double)cnt) : sum);
         }
         if (fn == "MIN" || fn == "MAX") {
-            string best = "";
+            string best = CubeSqlAdvanced.NULL_SENTINEL;
             bool has = false;
             for (int i = 0; i < rowIdxs.Count; i = i + 1) {
                 string v = CubeSqlAdvanced.EvalExpr(arg, src, src.rows[rowIdxs[i]]);
-                if (v.Length == 0) { continue; }
+                if (CubeSqlAdvanced.IsNullVal(v)) { continue; }
                 if (!has) { best = v; has = true; }
                 else {
                     int cmp = CubeSqlAdvanced.CompareSqlValues(v, best);
@@ -1672,7 +1753,7 @@ public partial class CubeSqlConnection {
             }
             return best;
         }
-        if (rowIdxs.Count == 0) { return ""; }
+        if (rowIdxs.Count == 0) { return CubeSqlAdvanced.NULL_SENTINEL; }
         return CubeSqlAdvanced.EvalExpr(expr, src, src.rows[rowIdxs[0]]);
     }
 
@@ -1691,7 +1772,8 @@ public partial class CubeSqlConnection {
                 string gk = "";
                 for (int g = 0; g < gbExprs.Count; g = g + 1) {
                     if (g > 0) { gk = gk + "\x1f"; }
-                    gk = gk + CubeSqlAdvanced.EvalExpr(gbExprs[g], src, src.rows[r]);
+                    string gv = CubeSqlAdvanced.EvalExpr(gbExprs[g], src, src.rows[r]);
+                    gk = gk + (CubeSqlAdvanced.IsNullVal(gv) ? "\x02N" : ("\x02V" + gv));
                 }
                 List<int> bucket;
                 if (!groups.TryGetValue(gk, out bucket)) {
@@ -1721,7 +1803,7 @@ public partial class CubeSqlConnection {
                 if (this.IsAggExpr(pu)) {
                     outRow.Add(this.EvalAggOnGroup(pExprs[p], src, idxs));
                 } else {
-                    outRow.Add(idxs.Count > 0 ? CubeSqlAdvanced.EvalExpr(pExprs[p], src, src.rows[idxs[0]]) : "");
+                    outRow.Add(idxs.Count > 0 ? CubeSqlAdvanced.EvalExpr(pExprs[p], src, src.rows[idxs[0]]) : CubeSqlAdvanced.NULL_SENTINEL);
                 }
             }
             if (havClause.Length > 0) {
@@ -1747,8 +1829,12 @@ public partial class CubeSqlConnection {
                     if (cp > i + 1) {
                         string aggStr = cur.Substring(toks[i].start, toks[cp].end - toks[i].start);
                         string val = this.EvalAggOnGroup(aggStr, src, idxs);
-                        if (val.Length == 0) { val = "NULL"; }
-                        cur = cur.Substring(0, toks[i].start) + val + cur.Substring(toks[cp].end);
+                        string repSql = "";
+                        double dv = 0.0;
+                        if (CubeSqlAdvanced.IsNullVal(val)) { repSql = "NULL"; }
+                        else if (CubeSqlAdvanced.TryParseDouble(val, out dv)) { repSql = val; }
+                        else { repSql = "'" + val.Replace("'", "''") + "'"; }
+                        cur = cur.Substring(0, toks[i].start) + repSql + cur.Substring(toks[cp].end);
                         changed = true;
                         break;
                     }
@@ -1808,11 +1894,14 @@ public partial class CubeSqlConnection {
                 if (CubeSqlAdvanced.TryParseDouble(parts[1], out offD)) { spec.lagOffset = (int)offD; }
             }
             if (parts.Count >= 3) {
-                string df = parts[2];
-                if (df.Length >= 2 && df[0] == '\'' && df[df.Length - 1] == '\'') {
-                    df = df.Substring(1, df.Length - 2);
+                string df = CubeSqlAdvanced.TrimSql(parts[2]);
+                if (CubeSqlAdvanced.AsciiUpper(df) == "NULL") {
+                    spec.lagDefault = CubeSqlAdvanced.NULL_SENTINEL;
+                } else if (df.Length >= 2 && df[0] == '\'' && df[df.Length - 1] == '\'') {
+                    spec.lagDefault = df.Substring(1, df.Length - 2).Replace("''", "'");
+                } else {
+                    spec.lagDefault = df;
                 }
-                spec.lagDefault = df;
             }
         }
         int overIdx = -1;
@@ -1904,7 +1993,8 @@ public partial class CubeSqlConnection {
                 string pk = "";
                 for (int k = 0; k < ws.partCols.Count; k = k + 1) {
                     if (k > 0) { pk = pk + "\x1f"; }
-                    pk = pk + CubeSqlAdvanced.EvalExpr(ws.partCols[k], src, src.rows[r]);
+                    string pv = CubeSqlAdvanced.EvalExpr(ws.partCols[k], src, src.rows[r]);
+                    pk = pk + (CubeSqlAdvanced.IsNullVal(pv) ? "\x02N" : ("\x02V" + pv));
                 }
                 List<int> bucket;
                 if (!parts.TryGetValue(pk, out bucket)) {
@@ -1957,7 +2047,7 @@ public partial class CubeSqlConnection {
                         // ORDER BY 存在时按 SQLite 默认 RANGE UNBOUNDED PRECEDING TO CURRENT ROW 计算累计值
                         double runSum = 0.0;
                         int runCnt = 0;
-                        string runBest = "";
+                        string runBest = CubeSqlAdvanced.NULL_SENTINEL;
                         bool hasBest = false;
                         int i = 0;
                         while (i < m) {
@@ -1968,17 +2058,20 @@ public partial class CubeSqlConnection {
                                     if (ws.argExpr == "*") { runCnt = runCnt + 1; }
                                     else {
                                         string v = CubeSqlAdvanced.EvalExpr(ws.argExpr, src, src.rows[idxs[j]]);
-                                        if (v.Length > 0) { runCnt = runCnt + 1; }
+                                        if (!CubeSqlAdvanced.IsNullVal(v)) { runCnt = runCnt + 1; }
                                     }
                                 } else if (fn == "SUM" || fn == "AVG") {
-                                    double dv = 0.0;
-                                    if (CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(ws.argExpr, src, src.rows[idxs[j]]), out dv)) {
-                                        runSum = runSum + dv;
-                                        runCnt = runCnt + 1;
+                                    string v = CubeSqlAdvanced.EvalExpr(ws.argExpr, src, src.rows[idxs[j]]);
+                                    if (!CubeSqlAdvanced.IsNullVal(v)) {
+                                        double dv = 0.0;
+                                        if (CubeSqlAdvanced.TryParseDouble(v, out dv)) {
+                                            runSum = runSum + dv;
+                                            runCnt = runCnt + 1;
+                                        }
                                     }
                                 } else {
                                     string v = CubeSqlAdvanced.EvalExpr(ws.argExpr, src, src.rows[idxs[j]]);
-                                    if (v.Length > 0) {
+                                    if (!CubeSqlAdvanced.IsNullVal(v)) {
                                         if (!hasBest) { runBest = v; hasBest = true; }
                                         else {
                                             int cmp = CubeSqlAdvanced.CompareSqlValues(v, runBest);
@@ -1988,10 +2081,10 @@ public partial class CubeSqlConnection {
                                 }
                                 j = j + 1;
                             }
-                            string outVal = "";
+                            string outVal = CubeSqlAdvanced.NULL_SENTINEL;
                             if (fn == "COUNT") { outVal = Convert.ToString(runCnt); }
-                            else if (fn == "SUM") { outVal = runCnt > 0 ? CubeSqlAdvanced.FormatNumber(runSum) : ""; }
-                            else if (fn == "AVG") { outVal = runCnt > 0 ? CubeSqlAdvanced.FormatNumber(runSum / (double)runCnt) : ""; }
+                            else if (fn == "SUM") { outVal = runCnt > 0 ? CubeSqlAdvanced.FormatNumber(runSum) : CubeSqlAdvanced.NULL_SENTINEL; }
+                            else if (fn == "AVG") { outVal = runCnt > 0 ? CubeSqlAdvanced.FormatNumber(runSum / (double)runCnt) : CubeSqlAdvanced.NULL_SENTINEL; }
                             else { outVal = runBest; }
                             for (int k = i; k < j; k = k + 1) { res.rows[idxs[k]][ws.outColIdx] = outVal; }
                             i = j;
@@ -2007,7 +2100,8 @@ public partial class CubeSqlConnection {
         string k = "";
         for (int i = 0; i < orderCols.Count; i = i + 1) {
             if (i > 0) { k = k + "\x1f"; }
-            k = k + CubeSqlAdvanced.EvalExpr(orderCols[i], src, row);
+            string v = CubeSqlAdvanced.EvalExpr(orderCols[i], src, row);
+            k = k + (CubeSqlAdvanced.IsNullVal(v) ? "\x02N" : ("\x02V" + v));
         }
         return k;
     }

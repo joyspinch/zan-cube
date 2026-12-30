@@ -1592,6 +1592,181 @@ public class Program {
         Console.WriteLine("PASS_R6_4_COVERING_COUNT_LIMIT_OFFSET");
     }
 
+    private static void TestR7_1_AdvancedNullRoundTripGroupUnionWindow() {
+        string dir = "/tmp/cube_r7_1_adv_null";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g1 TEXT, g2 INTEGER, s TEXT, v INTEGER)");
+        conn.Execute("INSERT INTO t (id, g1, g2, s, v) VALUES (1, NULL, 1, NULL, NULL), (2, '', 1, '', 10), (3, NULL, 1, '', 20), (4, '', 1, 'a', NULL)");
+
+        // 1. CTE 往返必须保留真实 NULL（IsNull == true），且与 '' 严格区分
+        DbResult rCte = conn.Query("WITH c AS (SELECT id, g1, s, v FROM t) SELECT id, g1, s, v FROM c ORDER BY id ASC");
+        Assert(rCte.RowCount() == 4, "R7-1 CTE row count == 4");
+        Assert(rCte.IsNull(0, 1) && rCte.IsNull(0, 2) && rCte.IsNull(0, 3), "R7-1 CTE row 0 preserves NULLs");
+        Assert(!rCte.IsNull(1, 1) && rCte.GetString(1, 1) == "" && !rCte.IsNull(1, 2) && rCte.GetString(1, 2) == "",
+            "R7-1 CTE row 1 preserves empty strings as non-NULL");
+
+        // 2. 多列 GROUP BY：NULL 与 '' 必须分属不同分组，COUNT(s) 计入 '' 跳过 NULL
+        DbResult rGb = conn.Query("SELECT g1, g2, COUNT(*) AS cnt_all, COUNT(s) AS cnt_s, SUM(v) AS sum_v FROM t GROUP BY g1, g2 ORDER BY g1 ASC");
+        Assert(rGb.RowCount() == 2, "R7-1 multi-col GROUP BY must separate NULL vs '', got " + Convert.ToString(rGb.RowCount()));
+        Assert(rGb.IsNull(0, 0) && rGb.GetInt(0, 2) == 2 && rGb.GetInt(0, 3) == 1 && rGb.GetInt(0, 4) == 20,
+            "R7-1 multi-col GROUP BY NULL group: COUNT(*)=2, COUNT(s)=1, SUM(v)=20");
+        Assert(!rGb.IsNull(1, 0) && rGb.GetString(1, 0) == "" && rGb.GetInt(1, 2) == 2 && rGb.GetInt(1, 3) == 2 && rGb.GetInt(1, 4) == 10,
+            "R7-1 multi-col GROUP BY '' group: COUNT(*)=2, COUNT(s)=2, SUM(v)=10");
+
+        // 3. DISTINCT 与 UNION：NULL 与 '' 互不合并
+        DbResult rDist = conn.Query("WITH c AS (SELECT g1 FROM t) SELECT DISTINCT g1 FROM c ORDER BY g1 ASC");
+        Assert(rDist.RowCount() == 2 && rDist.IsNull(0, 0) && !rDist.IsNull(1, 0) && rDist.GetString(1, 0) == "",
+            "R7-1 CTE DISTINCT separates NULL vs ''");
+
+        DbResult rUnion = conn.Query("SELECT g1 FROM t WHERE id = 1 UNION SELECT g1 FROM t WHERE id = 2 ORDER BY g1 ASC");
+        Assert(rUnion.RowCount() == 2 && rUnion.IsNull(0, 0) && !rUnion.IsNull(1, 0) && rUnion.GetString(1, 0) == "",
+            "R7-1 UNION separates NULL vs ''");
+
+        // 4. COALESCE(NULL, '', 'x') 返回 ''（非 NULL），COALESCE(NULL, NULL) 返回 NULL
+        DbResult rCoal = conn.Query("SELECT COALESCE(NULL, '', 'x'), COALESCE(NULL, NULL)");
+        Assert(rCoal.RowCount() == 1 && !rCoal.IsNull(0, 0) && rCoal.GetString(0, 0) == "" && rCoal.IsNull(0, 1),
+            "R7-1 COALESCE preserves empty string and returns NULL when all NULL");
+
+        // 5. 窗口函数：PARTITION BY 区分 NULL 与 ''；LAG 默认返回真实 NULL；累计 SUM/COUNT 正确跳过 NULL
+        DbResult rWin = conn.Query("SELECT id, g1, LAG(v) OVER (PARTITION BY g1 ORDER BY id ASC) AS prev_v, SUM(v) OVER (PARTITION BY g1 ORDER BY id ASC) AS run_sum, COUNT(s) OVER (PARTITION BY g1 ORDER BY id ASC) AS run_cnt FROM t ORDER BY id ASC");
+        Assert(rWin.RowCount() == 4, "R7-1 window row count == 4");
+        // id=1 (g1=NULL, s=NULL, v=NULL): prev_v=NULL, run_sum=NULL, run_cnt=0
+        Assert(rWin.IsNull(0, 2) && rWin.IsNull(0, 3) && rWin.GetInt(0, 4) == 0,
+            "R7-1 window id=1 (NULL partition first row): prev_v=NULL, run_sum=NULL, run_cnt=0");
+        // id=2 (g1='', s='', v=10): prev_v=NULL, run_sum=10, run_cnt=1
+        Assert(rWin.IsNull(1, 2) && rWin.GetInt(1, 3) == 10 && rWin.GetInt(1, 4) == 1,
+            "R7-1 window id=2 ('' partition first row): prev_v=NULL, run_sum=10, run_cnt=1");
+        // id=3 (g1=NULL, s='', v=20): prev_v=NULL (from id=1), run_sum=20, run_cnt=1
+        Assert(rWin.IsNull(2, 2) && rWin.GetInt(2, 3) == 20 && rWin.GetInt(2, 4) == 1,
+            "R7-1 window id=3 (NULL partition second row): prev_v=NULL, run_sum=20, run_cnt=1");
+        // id=4 (g1='', s='a', v=NULL): prev_v=10 (from id=2), run_sum=10, run_cnt=2
+        Assert(rWin.GetInt(3, 2) == 10 && rWin.GetInt(3, 3) == 10 && rWin.GetInt(3, 4) == 2,
+            "R7-1 window id=4 ('' partition second row): prev_v=10, run_sum=10, run_cnt=2");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R7_1_ADV_NULL_GROUP_UNION_WINDOW");
+    }
+
+    private static void TestR7_2_AdvancedThreeValuedLogicAndEmptySubquery() {
+        string dir = "/tmp/cube_r7_2_adv_3vl_subq";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, s TEXT)");
+        conn.Execute("INSERT INTO t (id, v, s) VALUES (1, NULL, NULL), (2, 1, 'apple'), (3, 5, 'banana'), (4, 15, 'cherry')");
+        conn.Execute("CREATE TABLE empty_t (k INTEGER)");
+        conn.Execute("CREATE TABLE null_t (k INTEGER)");
+        conn.Execute("INSERT INTO null_t (k) VALUES (1), (NULL)");
+
+        // 1. 高级引擎 CTE 内三值逻辑：NOT (v = 5), NOT BETWEEN, NOT LIKE, NULL = NULL, NULL < 10, NOT IN (1, NULL)
+        DbResult rNotEq = conn.Query("WITH c AS (SELECT * FROM t) SELECT id FROM c WHERE NOT (v = 5) ORDER BY id ASC");
+        Assert(rNotEq.RowCount() == 2 && rNotEq.GetInt(0, 0) == 2 && rNotEq.GetInt(1, 0) == 4,
+            "R7-2 CTE NOT (v = 5) excludes NULL row");
+
+        DbResult rNotBet = conn.Query("WITH c AS (SELECT * FROM t) SELECT id FROM c WHERE v NOT BETWEEN 1 AND 10 ORDER BY id ASC");
+        Assert(rNotBet.RowCount() == 1 && rNotBet.GetInt(0, 0) == 4,
+            "R7-2 CTE v NOT BETWEEN 1 AND 10 excludes NULL row");
+
+        DbResult rNotLike = conn.Query("WITH c AS (SELECT * FROM t) SELECT id FROM c WHERE s NOT LIKE 'a%' ORDER BY id ASC");
+        Assert(rNotLike.RowCount() == 2 && rNotLike.GetInt(0, 0) == 3 && rNotLike.GetInt(1, 0) == 4,
+            "R7-2 CTE s NOT LIKE 'a%' excludes NULL row");
+
+        Assert(conn.Query("WITH c AS (SELECT * FROM t) SELECT id FROM c WHERE v = NULL").RowCount() == 0,
+            "R7-2 CTE v = NULL returns 0 rows");
+        Assert(conn.Query("WITH c AS (SELECT * FROM t) SELECT id FROM c WHERE v < 10").RowCount() == 2,
+            "R7-2 CTE v < 10 excludes NULL row");
+        Assert(conn.Query("WITH c AS (SELECT * FROM t) SELECT id FROM c WHERE v NOT IN (1, NULL)").RowCount() == 0,
+            "R7-2 CTE v NOT IN (1, NULL) returns 0 rows");
+
+        // 2. 空子查询 IN / NOT IN（绝不能把空集误写成 IN (NULL)）
+        Assert(conn.Query("SELECT id FROM t WHERE v IN (SELECT k FROM empty_t)").RowCount() == 0,
+            "R7-2 IN (empty subquery) returns 0 rows");
+        DbResult rNotInEmpty = conn.Query("SELECT id FROM t WHERE v NOT IN (SELECT k FROM empty_t) ORDER BY id ASC");
+        Assert(rNotInEmpty.RowCount() == 4,
+            "R7-2 NOT IN (empty subquery) returns all 4 rows including NULL, got " + Convert.ToString(rNotInEmpty.RowCount()));
+
+        // 3. 含 NULL 子查询的 NOT IN 必须返回 0 行
+        Assert(conn.Query("SELECT id FROM t WHERE v NOT IN (SELECT k FROM null_t)").RowCount() == 0,
+            "R7-2 NOT IN (subquery with NULL) returns 0 rows");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R7_2_ADV_3VL_AND_EMPTY_SUBQUERY");
+    }
+
+    private static void TestR7_3_AdvancedExprNullPropagationCaseAndHaving() {
+        string dir = "/tmp/cube_r7_3_adv_expr_having";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE e (id INTEGER PRIMARY KEY, grp TEXT, v INTEGER, s TEXT)");
+        conn.Execute("INSERT INTO e (id, grp, v, s) VALUES (1, 'g1', NULL, NULL), (2, 'g1', 10, 'alice'), (3, 'g2', 5, 'bob')");
+
+        // 1. 算术、除以 0、字符串拼接与标量函数 NULL 传播
+        DbResult rProp = conn.Query("WITH c AS (SELECT * FROM e WHERE id = 1) SELECT v + 1, v * 2, 10 / 0, s || 'x', UPPER(s), LENGTH(s), ROUND(v) FROM c");
+        Assert(rProp.RowCount() == 1, "R7-3 expr propagation 1 row");
+        Assert(rProp.IsNull(0, 0) && rProp.IsNull(0, 1) && rProp.IsNull(0, 2)
+            && rProp.IsNull(0, 3) && rProp.IsNull(0, 4) && rProp.IsNull(0, 5) && rProp.IsNull(0, 6),
+            "R7-3 arithmetic/div0/concat/scalar funcs on NULL must all return SQL NULL");
+
+        // 2. CASE WHEN 语义：简单 CASE 中 NULL 绝不匹配 WHEN NULL；省略 ELSE 返回 SQL NULL
+        DbResult rCase = conn.Query("WITH c AS (SELECT * FROM e WHERE id = 1) SELECT CASE v WHEN NULL THEN 'bad' ELSE 'ok' END, CASE WHEN 1 = 0 THEN 'x' END FROM c");
+        Assert(rCase.RowCount() == 1 && rCase.GetString(0, 0) == "ok" && rCase.IsNull(0, 1),
+            "R7-3 CASE WHEN NULL must not match NULL and omitted ELSE returns NULL");
+
+        // 3. HAVING 文本聚合比较（含单引号转义保护）
+        DbResult rHav = conn.Query("SELECT grp, MAX(s) AS mx FROM e GROUP BY grp HAVING MAX(s) = 'alice'");
+        Assert(rHav.RowCount() == 1 && rHav.GetString(0, 0) == "g1" && rHav.GetString(0, 1) == "alice",
+            "R7-3 HAVING MAX(s) = 'alice' must match g1");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R7_3_ADV_EXPR_NULL_CASE_HAVING");
+    }
+
+    private static void TestR7_4_AdvancedJoinNullKeyAndLeftJoinNullPadding() {
+        string dir = "/tmp/cube_r7_4_adv_join_null";
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE l (id INTEGER PRIMARY KEY, k INTEGER)");
+        conn.Execute("CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT)");
+        conn.Execute("INSERT INTO l (id, k) VALUES (1, NULL), (2, 10), (3, 99)");
+        conn.Execute("INSERT INTO r (id, k, tag) VALUES (1, NULL, 'bad'), (2, 10, 'hit')");
+
+        // 1. CTE / 派生表 INNER JOIN：NULL 键绝不匹配 NULL 键
+        DbResult rIj = conn.Query("WITH lc AS (SELECT * FROM l), rc AS (SELECT * FROM r) SELECT lc.id, rc.tag FROM lc INNER JOIN rc ON lc.k = rc.k ORDER BY lc.id ASC");
+        Assert(rIj.RowCount() == 1 && rIj.GetInt(0, 0) == 2 && rIj.GetString(0, 1) == "hit",
+            "R7-4 CTE INNER JOIN must not match NULL = NULL, got " + Convert.ToString(rIj.RowCount()));
+
+        // 2. CTE / 派生表 LEFT JOIN：未匹配行的右表列必须填充真实 SQL NULL（IsNull == true）
+        DbResult rLj = conn.Query("WITH lc AS (SELECT * FROM l), rc AS (SELECT * FROM r) SELECT lc.id, rc.tag FROM lc LEFT JOIN rc ON lc.k = rc.k ORDER BY lc.id ASC");
+        Assert(rLj.RowCount() == 3, "R7-4 CTE LEFT JOIN row count == 3");
+        Assert(rLj.GetInt(0, 0) == 1 && rLj.IsNull(0, 1), "R7-4 CTE LEFT JOIN NULL key unmatched -> rc.tag IS NULL");
+        Assert(rLj.GetInt(1, 0) == 2 && !rLj.IsNull(1, 1) && rLj.GetString(1, 1) == "hit", "R7-4 CTE LEFT JOIN k=10 matched");
+        Assert(rLj.GetInt(2, 0) == 3 && rLj.IsNull(2, 1), "R7-4 CTE LEFT JOIN k=99 unmatched -> rc.tag IS NULL");
+
+        // 3. 嵌套循环非等值 LEFT JOIN 同样填充真实 SQL NULL
+        DbResult rNl = conn.Query("WITH lc AS (SELECT * FROM l), rc AS (SELECT * FROM r) SELECT lc.id, rc.tag FROM lc LEFT JOIN rc ON lc.k = rc.k AND rc.id = 999 ORDER BY lc.id ASC");
+        Assert(rNl.RowCount() == 3 && rNl.IsNull(0, 1) && rNl.IsNull(1, 1) && rNl.IsNull(2, 1),
+            "R7-4 CTE nested-loop LEFT JOIN pads unmatched right cols with SQL NULL");
+
+        conn.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_R7_4_ADV_JOIN_NULL_AND_PADDING");
+    }
+
     public static void Main(string[] args) {
         if (Environment.ArgCount() >= 4 && Environment.ArgAt(0) == "--worker") {
             RunWorker(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
@@ -1626,6 +1801,10 @@ public class Program {
         TestR6_2_RealAndTextAggregatesWithWhereAndGroupBy();
         TestR6_3_JoinThreeValuedPostPredsAndFullAggregates();
         TestR6_4_CoveringCountLimitZeroAndOffset();
+        TestR7_1_AdvancedNullRoundTripGroupUnionWindow();
+        TestR7_2_AdvancedThreeValuedLogicAndEmptySubquery();
+        TestR7_3_AdvancedExprNullPropagationCaseAndHaving();
+        TestR7_4_AdvancedJoinNullKeyAndLeftJoinNullPadding();
         Console.WriteLine("ALL_P0_P1_REGRESSION_TESTS_PASSED");
     }
 }
