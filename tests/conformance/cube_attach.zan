@@ -1,0 +1,168 @@
+using System;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeAttachTests;
+
+public class Program {
+    private static int passed = 0;
+
+    private static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+        Program.passed = Program.passed + 1;
+    }
+
+    private static void ExpectFail(CubeSqlConnection conn, string sql, string label) {
+        bool threw = false;
+        try {
+            conn.Execute(sql);
+        } catch (DbException _ex) {
+            threw = true;
+        }
+        Program.Check(threw, label + " should fail");
+    }
+
+    private static void ExpectQueryFail(CubeSqlConnection conn, string sql, string label) {
+        bool threw = false;
+        try {
+            DbResult _r = conn.Query(sql);
+        } catch (DbException _ex) {
+            threw = true;
+        }
+        Program.Check(threw, label + " should fail");
+    }
+
+    public static void Main() {
+        string dir = "/tmp/cube_r23_attach_test_" + Guid.New();
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        string mainPath = dir + "/main.cube";
+        string auxPath = dir + "/aux.cube";
+
+        try {
+            CubeSqlConnection conn = CubeSqlConnection.Open(mainPath);
+            try {
+                // 1. 初始 PRAGMA database_list 仅含 main
+                DbResult dl0 = conn.Query("PRAGMA database_list");
+                Program.Check(dl0.RowCount() == 1, "initial database_list has 1 row");
+                Program.Check(dl0.GetString(0, 0) == "0", "main seq is 0");
+                Program.Check(dl0.GetString(0, 1) == "main", "row 0 name is main");
+                Program.Check(dl0.GetString(0, 2) == mainPath, "row 0 file is mainPath");
+
+                // 2. ATTACH 文件库与内存库 + 错误边界检查
+                conn.Execute("ATTACH DATABASE '" + auxPath + "' AS aux");
+                conn.Execute("ATTACH ':memory:' AS mem2");
+
+                DbResult dl1 = conn.Query("PRAGMA database_list");
+                Program.Check(dl1.RowCount() == 3, "database_list has 3 rows after 2 ATTACH");
+                Program.Check(dl1.GetString(1, 1) == "aux", "row 1 name is aux");
+                Program.Check(dl1.GetString(1, 2) == auxPath, "row 1 file is auxPath");
+                Program.Check(dl1.GetString(2, 1) == "mem2", "row 2 name is mem2");
+                Program.Check(dl1.GetString(2, 2) == "", "memory attached file is empty");
+
+                Program.ExpectFail(conn, "ATTACH ':memory:' AS aux", "duplicate alias");
+                Program.ExpectFail(conn, "ATTACH ':memory:' AS main", "reserved main");
+                Program.ExpectFail(conn, "ATTACH ':memory:' AS temp", "reserved temp");
+                Program.ExpectFail(conn, "DETACH DATABASE main", "detach main");
+                Program.ExpectFail(conn, "DETACH DATABASE no_such_db", "detach unknown");
+
+                // 3. 限定名 DDL / DML（main.*、aux.*、mem2.*、索引、sqlite_master、PRAGMA schema.*）
+                conn.Execute("CREATE TABLE main.users (id INTEGER PRIMARY KEY, name TEXT, city TEXT)");
+                conn.Execute("INSERT INTO main.users VALUES (1, 'Alice', 'Shanghai'), (2, 'Bob', 'Beijing'), (3, 'Carol', 'Shenzhen')");
+
+                conn.Execute("CREATE TABLE aux.orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER)");
+                conn.Execute("CREATE INDEX aux.idx_orders_uid ON orders(user_id)");
+                conn.Execute("INSERT INTO aux.orders VALUES (101, 1, 500), (102, 1, 300), (103, 2, 900)");
+                conn.Execute("UPDATE aux.orders SET amount = 550 WHERE id = 101");
+                conn.Execute("INSERT INTO aux.orders VALUES (104, 3, 100)");
+                conn.Execute("DELETE FROM aux.orders WHERE id = 104");
+
+                conn.Execute("CREATE TABLE mem2.tags (user_id INTEGER, tag TEXT)");
+                conn.Execute("INSERT INTO mem2.tags VALUES (1, 'vip'), (2, 'pro')");
+
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM main.users") == "3", "main.users count=3");
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM aux.orders") == "3", "aux.orders count=3");
+                Program.Check(conn.ExecuteScalar("SELECT amount FROM aux.orders WHERE id = 101") == "550", "aux.orders updated amount=550");
+
+                DbResult auxMaster = conn.Query("SELECT name FROM aux.sqlite_master WHERE type = 'table' AND name = 'orders'");
+                Program.Check(auxMaster.RowCount() == 1 && auxMaster.GetString(0, 0) == "orders", "aux.sqlite_master lists orders");
+
+                DbResult auxInfo = conn.Query("PRAGMA aux.table_info(orders)");
+                Program.Check(auxInfo.RowCount() == 3, "PRAGMA aux.table_info(orders) has 3 cols");
+
+                // 4. 跨库 JOIN、聚合、UNION ALL、CTE
+                DbResult jRes = conn.Query(
+                    "SELECT u.name, o.amount FROM main.users u JOIN aux.orders o ON u.id = o.user_id ORDER BY o.id");
+                Program.Check(jRes.RowCount() == 3, "cross-db JOIN returns 3 rows");
+                Program.Check(jRes.GetString(0, 0) == "Alice" && jRes.GetString(0, 1) == "550", "join row 0");
+                Program.Check(jRes.GetString(1, 0) == "Alice" && jRes.GetString(1, 1) == "300", "join row 1");
+                Program.Check(jRes.GetString(2, 0) == "Bob" && jRes.GetString(2, 1) == "900", "join row 2");
+
+                DbResult grpRes = conn.Query(
+                    "SELECT u.name, SUM(o.amount) AS total FROM main.users u JOIN aux.orders o ON u.id = o.user_id GROUP BY u.name ORDER BY total DESC");
+                Program.Check(grpRes.RowCount() == 2, "cross-db JOIN GROUP BY returns 2 rows");
+                Program.Check(grpRes.GetString(0, 0) == "Bob" && grpRes.GetString(0, 1) == "900", "grp row 0 Bob=900");
+                Program.Check(grpRes.GetString(1, 0) == "Alice" && grpRes.GetString(1, 1) == "850", "grp row 1 Alice=850");
+
+                DbResult uRes = conn.Query(
+                    "SELECT name AS label FROM main.users WHERE id = 1 UNION ALL SELECT tag AS label FROM mem2.tags WHERE user_id = 1");
+                Program.Check(uRes.RowCount() == 2, "cross-db UNION ALL returns 2 rows");
+                Program.Check(uRes.GetString(0, 0) == "Alice" && uRes.GetString(1, 0) == "vip", "cross-db UNION ALL values");
+
+                DbResult cteRes = conn.Query(
+                    "WITH big_orders AS (SELECT user_id, amount FROM aux.orders WHERE amount >= 500) "
+                    + "SELECT u.name, b.amount FROM main.users u JOIN big_orders b ON u.id = b.user_id ORDER BY b.amount");
+                Program.Check(cteRes.RowCount() == 2, "cross-db CTE returns 2 rows");
+                Program.Check(cteRes.GetString(0, 0) == "Alice" && cteRes.GetString(0, 1) == "550", "cte row 0");
+                Program.Check(cteRes.GetString(1, 0) == "Bob" && cteRes.GetString(1, 1) == "900", "cte row 1");
+
+                // 5. 跨库 INSERT INTO dst_schema.tbl SELECT ... FROM src_schema.tbl
+                conn.Execute("CREATE TABLE aux.user_archive (id INTEGER PRIMARY KEY, name TEXT)");
+                int copied = conn.Execute("INSERT INTO aux.user_archive (id, name) SELECT id, name FROM main.users WHERE id <= 2");
+                Program.Check(copied == 2, "cross-db INSERT SELECT affected=2");
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM aux.user_archive") == "2", "aux.user_archive count=2");
+                Program.Check(conn.ExecuteScalar("SELECT name FROM aux.user_archive WHERE id = 2") == "Bob", "aux.user_archive id=2 is Bob");
+
+                // 6. 跨库事务原子性（BEGIN -> 写 main + aux -> 事务内禁止 ATTACH/DETACH -> ROLLBACK 双库回滚 -> COMMIT 双库持久化）
+                conn.Execute("BEGIN");
+                Program.ExpectFail(conn, "ATTACH ':memory:' AS mem3", "attach inside txn");
+                Program.ExpectFail(conn, "DETACH DATABASE aux", "detach inside txn");
+                conn.Execute("INSERT INTO main.users VALUES (4, 'Dave', 'Hangzhou')");
+                conn.Execute("INSERT INTO aux.orders VALUES (105, 4, 777)");
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM main.users") == "4", "main sees uncommitted row in txn");
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM aux.orders") == "4", "aux sees uncommitted row in txn");
+                conn.Execute("ROLLBACK");
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM main.users") == "3", "main rolled back to 3");
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM aux.orders") == "3", "aux rolled back to 3");
+
+                conn.BeginTransaction();
+                conn.Execute("INSERT INTO main.users VALUES (4, 'Dave', 'Hangzhou')");
+                conn.Execute("INSERT INTO aux.orders VALUES (105, 4, 777)");
+                conn.Commit();
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM main.users") == "4", "main committed 4");
+                Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM aux.orders") == "4", "aux committed 4");
+
+                // 7. DETACH 与重新挂载冷持久化校验 + integrity_check
+                conn.Execute("DETACH DATABASE aux");
+                Program.ExpectQueryFail(conn, "SELECT * FROM aux.orders", "query after detach");
+                DbResult dl2 = conn.Query("PRAGMA database_list");
+                Program.Check(dl2.RowCount() == 2, "database_list has 2 rows after detach aux");
+
+                conn.Execute("ATTACH DATABASE '" + auxPath + "' AS aux2");
+                Program.Check(conn.ExecuteScalar("SELECT amount FROM aux2.orders WHERE id = 105") == "777", "re-attached aux2 persisted txn row");
+                Program.Check(conn.ExecuteScalar("PRAGMA integrity_check") == "ok", "main integrity_check ok");
+                Program.Check(conn.ExecuteScalar("PRAGMA aux2.integrity_check") == "ok", "aux2 integrity_check ok");
+            } finally {
+                conn.Close();
+            }
+
+            Console.WriteLine("PASS cube_attach: " + Convert.ToString(Program.passed) + " checks");
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+    }
+}

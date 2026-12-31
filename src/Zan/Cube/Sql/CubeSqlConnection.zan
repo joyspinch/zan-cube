@@ -225,6 +225,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.tempViews = null;
         this.fts5MetaCache = null;
         this.fts5IndexCache = null;
+        this.attachedDbs = null;
+        this.attachedOrder = null;
+        this.attachedPaths = null;
     }
 
     // 注册为 Zan.Data 的默认 SQLite Provider（DbProvider.SQLite），使 DbPool / ZanSql ORM 零改造切换至 zan-cube。
@@ -392,6 +395,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.txnDisableDenseTables = null;
             this.txnPendingUniqueKeys = null;
             this.savepoints = null;
+            this.BeginAttachedTxsLocked();
         }
     }
 
@@ -453,6 +457,11 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         List<string> stmts = CubeSqlParser.SplitStatements(sql);
         if (stmts.Count == 0) { return 0; }
         if (stmts.Count == 1) {
+            int attachAff0 = 0;
+            if (this.TryExecuteAttachOrQualifiedStmtLocked(stmts[0], prms, out attachAff0)) {
+                this.lastReturningResult = null;
+                return attachAff0;
+            }
             if (this.TryExecuteFts5DdlLocked(stmts[0])) { return 0; }
             if (this.TryExecuteTriggerDdlLocked(stmts[0])) { return 0; }
             if (this.TryExecuteAdvancedDdlLocked(stmts[0])) { return 0; }
@@ -463,12 +472,17 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         }
         int affected = 0;
         for (int i = 0; i < stmts.Count; i = i + 1) {
+            DbParams usePrms0 = i == 0 ? prms : new DbParams();
+            int attachAff = 0;
+            if (this.TryExecuteAttachOrQualifiedStmtLocked(stmts[i], usePrms0, out attachAff)) {
+                affected = attachAff;
+                continue;
+            }
             if (this.TryExecuteFts5DdlLocked(stmts[i])) { continue; }
             if (this.TryExecuteTriggerDdlLocked(stmts[i])) { continue; }
             if (this.TryExecuteAdvancedDdlLocked(stmts[i])) { continue; }
             CubeSqlPlan p = CubeSqlParser.ParseSingle(stmts[i]);
-            DbParams usePrms = i == 0 ? prms : new DbParams();
-            affected = this.ExecutePlanLocked(p, usePrms);
+            affected = this.ExecutePlanLocked(p, usePrms0);
         }
         this.lastReturningResult = null;
         return affected;
@@ -508,25 +522,31 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         return this.Query(sql, new DbParams());
     }
 
+    private DbResult QueryCoreLocked(string sql, DbParams prms) {
+        DbResult? attachRes = this.TryQueryAttachedOrQualifiedLocked(sql, prms);
+        if (attachRes != null) { return attachRes; }
+        DbResult? ftsRes = this.TryExecuteFts5QueryLocked(sql, prms);
+        if (ftsRes != null) { return ftsRes; }
+        DbResult? expRes = this.TryExplainExprIndexQueryLocked(sql, prms);
+        if (expRes != null) { return expRes; }
+        DbResult? idxRes = this.TryQueryViaExprIndexLocked(sql, prms);
+        if (idxRes != null) { return idxRes; }
+        CubeSqlPlan cached;
+        if (this.planCache.TryGetValue(sql, out cached)) {
+            return this.QueryPlanLocked(cached, prms);
+        }
+        if (CubeSqlAdvanced.NeedsAdvancedQuery(sql, this.HasAnyViewsLocked())) {
+            return this.ExecuteAdvancedQueryLocked(sql, prms);
+        }
+        CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, sql);
+        return this.QueryPlanLocked(plan, prms);
+    }
+
     public DbResult Query(string sql, DbParams prms) {
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
             if (sql == null) { throw new DbException("sql is null", 1, DbProvider.SQLite); }
-            DbResult? ftsRes = this.TryExecuteFts5QueryLocked(sql, prms);
-            if (ftsRes != null) { return ftsRes; }
-            DbResult? expRes = this.TryExplainExprIndexQueryLocked(sql, prms);
-            if (expRes != null) { return expRes; }
-            DbResult? idxRes = this.TryQueryViaExprIndexLocked(sql, prms);
-            if (idxRes != null) { return idxRes; }
-            CubeSqlPlan cached;
-            if (this.planCache.TryGetValue(sql, out cached)) {
-                return this.QueryPlanLocked(cached, prms);
-            }
-            if (CubeSqlAdvanced.NeedsAdvancedQuery(sql, this.HasAnyViewsLocked())) {
-                return this.ExecuteAdvancedQueryLocked(sql, prms);
-            }
-            CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, sql);
-            return this.QueryPlanLocked(plan, prms);
+            return this.QueryCoreLocked(sql, prms);
         }
     }
 
@@ -593,6 +613,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             if (this.inTxn) {
                 this.RollbackTxLocked();
             }
+            this.CloseAllAttachedDbsLocked();
             oldDur = this.durMode;
             this.connected = false;
             this.db = null;
@@ -1046,7 +1067,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 }
             }
         }
+        bool hasAttached = this.HasAttachedDbsLocked();
         bool canGroupCommit = se != null
+            && !hasAttached
             && this.activeTx != null
             && this.activeTxHasOps
             && !anyStagedPartialUniq
@@ -1086,12 +1109,20 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             }
             return;
         }
-        if (se != null) {
-            lock (se.sqlCommitLock) {
-                this.CommitTxCoreLocked(true);
+        try {
+            if (se != null) {
+                lock (se.sqlCommitLock) {
+                    this.CommitTxCoreLocked(true);
+                }
+            } else {
+                this.CommitTxCoreLocked(false);
             }
-        } else {
-            this.CommitTxCoreLocked(false);
+        } catch (Exception ex) {
+            if (hasAttached) { this.RollbackAttachedTxsLocked(); }
+            throw ex;
+        }
+        if (hasAttached) {
+            this.CommitAttachedTxsLocked();
         }
     }
 
@@ -1246,6 +1277,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             }
             this.db!.kv!.Checkpoint();
         }
+        this.RollbackAttachedTxsLocked();
     }
 
     private void ClearTableMetaCachesLocked(string name) {

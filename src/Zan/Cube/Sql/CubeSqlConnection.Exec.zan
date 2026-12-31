@@ -400,6 +400,7 @@ public partial class CubeSqlConnection {
                 this.txnDisableDenseTables = null;
                 this.txnPendingUniqueKeys = null;
                 this.savepoints = null;
+                this.BeginAttachedTxsLocked();
             }
             return 0;
         }

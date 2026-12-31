@@ -1,0 +1,505 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// SQLite 兼容 ATTACH DATABASE / DETACH DATABASE、PRAGMA database_list、跨库限定名 (schema.table) 与多库事务协同
+public partial class CubeSqlConnection {
+    private Dict<string, CubeSqlConnection>? attachedDbs;
+    private List<string>? attachedOrder;
+    private Dict<string, string>? attachedPaths;
+
+    internal bool HasAttachedDbsLocked() {
+        return this.attachedDbs != null && this.attachedDbs!.Count > 0;
+    }
+
+    internal CubeSqlConnection? LookupAttachedDbLocked(string schema) {
+        string low = CubeSqlParser.AsciiLower(CubeSqlAdvanced.UnquoteIdent(schema));
+        if (low == "main") { return this; }
+        Dict<string, CubeSqlConnection>? map = this.attachedDbs;
+        if (map != null) {
+            CubeSqlConnection found;
+            if (map.TryGetValue(low, out found)) { return found; }
+        }
+        return null;
+    }
+
+    internal void CloseAllAttachedDbsLocked() {
+        List<string>? order = this.attachedOrder;
+        Dict<string, CubeSqlConnection>? map = this.attachedDbs;
+        if (order != null && map != null) {
+            for (int i = 0; i < order.Count; i = i + 1) {
+                string low = CubeSqlParser.AsciiLower(order[i]);
+                CubeSqlConnection child;
+                if (map.TryGetValue(low, out child)) {
+                    child.Close();
+                }
+            }
+        }
+        if (map != null) { map.Clear(); }
+        if (order != null) { order.Clear(); }
+        if (this.attachedPaths != null) { this.attachedPaths!.Clear(); }
+        this.attachedDbs = null;
+        this.attachedOrder = null;
+        this.attachedPaths = null;
+    }
+
+    internal void BeginAttachedTxsLocked() {
+        List<string>? order = this.attachedOrder;
+        Dict<string, CubeSqlConnection>? map = this.attachedDbs;
+        if (order == null || map == null) { return; }
+        for (int i = 0; i < order.Count; i = i + 1) {
+            string low = CubeSqlParser.AsciiLower(order[i]);
+            CubeSqlConnection child;
+            if (map.TryGetValue(low, out child)) {
+                child.BeginTransaction();
+            }
+        }
+    }
+
+    internal void CommitAttachedTxsLocked() {
+        List<string>? order = this.attachedOrder;
+        Dict<string, CubeSqlConnection>? map = this.attachedDbs;
+        if (order == null || map == null) { return; }
+        for (int i = 0; i < order.Count; i = i + 1) {
+            string low = CubeSqlParser.AsciiLower(order[i]);
+            CubeSqlConnection child;
+            if (map.TryGetValue(low, out child)) {
+                child.Commit();
+            }
+        }
+    }
+
+    internal void RollbackAttachedTxsLocked() {
+        List<string>? order = this.attachedOrder;
+        Dict<string, CubeSqlConnection>? map = this.attachedDbs;
+        if (order == null || map == null) { return; }
+        for (int i = 0; i < order.Count; i = i + 1) {
+            string low = CubeSqlParser.AsciiLower(order[i]);
+            CubeSqlConnection child;
+            if (map.TryGetValue(low, out child)) {
+                child.Rollback();
+            }
+        }
+    }
+
+    internal DbResult QueryPragmaDatabaseListLocked() {
+        DbResult res = new DbResult();
+        res.SetColumnCount(3);
+        res.AddColumnName("seq");
+        res.AddColumnName("name");
+        res.AddColumnName("file");
+
+        string mainFile = (this.sharedEntry != null && this.sharedEntry!.tempDir.Length > 0) ? "" : this.dbKey;
+        List<DbCell> mCells = new List<DbCell>(3);
+        List<string> mTexts = new List<string>(3);
+        DbCell c0 = new DbCell(); c0.kind = 1; c0.ival = 0L; mCells.Add(c0); mTexts.Add("");
+        DbCell c1 = new DbCell(); c1.kind = 2; mCells.Add(c1); mTexts.Add("main");
+        DbCell c2 = new DbCell(); c2.kind = 2; mCells.Add(c2); mTexts.Add(mainFile);
+        res.AddRowCells(mCells, mTexts);
+
+        List<string>? order = this.attachedOrder;
+        Dict<string, string>? paths = this.attachedPaths;
+        if (order != null) {
+            for (int i = 0; i < order.Count; i = i + 1) {
+                string schemaName = order[i];
+                string low = CubeSqlParser.AsciiLower(schemaName);
+                string filePath = "";
+                if (paths != null) {
+                    string p;
+                    if (paths.TryGetValue(low, out p)) { filePath = p; }
+                }
+                List<DbCell> rCells = new List<DbCell>(3);
+                List<string> rTexts = new List<string>(3);
+                DbCell s0 = new DbCell(); s0.kind = 1; s0.ival = (long)(i + 1); rCells.Add(s0); rTexts.Add("");
+                DbCell s1 = new DbCell(); s1.kind = 2; rCells.Add(s1); rTexts.Add(schemaName);
+                DbCell s2 = new DbCell(); s2.kind = 2; rCells.Add(s2); rTexts.Add(filePath);
+                res.AddRowCells(rCells, rTexts);
+            }
+        }
+        return res;
+    }
+
+    private void ExecAttachLocked(string stmt, DbParams prms) {
+        if (this.inTxn) {
+            this.lastError = "cannot ATTACH database within transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string bound = CubeSqlAdvanced.BindParamsIntoSql(CubeSqlAdvanced.TrimSql(stmt), prms);
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(bound);
+        int idx = 1;
+        if (idx < toks.Count && !toks[idx].isString && toks[idx].upper == "DATABASE") {
+            idx = idx + 1;
+        }
+        if (idx >= toks.Count || !toks[idx].isString) {
+            this.lastError = "ATTACH DATABASE expects string path expression";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string rawPath = toks[idx].text;
+        idx = idx + 1;
+        if (idx >= toks.Count || toks[idx].isString || toks[idx].upper != "AS") {
+            this.lastError = "ATTACH DATABASE expects AS <schema>";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        idx = idx + 1;
+        if (idx >= toks.Count || toks[idx].isString) {
+            this.lastError = "ATTACH DATABASE missing schema name";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string schemaName = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+        string low = CubeSqlParser.AsciiLower(schemaName);
+        if (low.Length == 0 || low == "main" || low == "temp") {
+            this.lastError = "database name is reserved: " + schemaName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (this.attachedDbs != null && this.attachedDbs!.ContainsKey(low)) {
+            this.lastError = "database " + schemaName + " is already in use";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        string openPath = rawPath.Length == 0 ? ":memory:" : rawPath;
+        CubeSqlConnection child = CubeSqlConnection.Open(openPath);
+        if (this.attachedDbs == null) { this.attachedDbs = new Dict<string, CubeSqlConnection>(); }
+        if (this.attachedOrder == null) { this.attachedOrder = new List<string>(); }
+        if (this.attachedPaths == null) { this.attachedPaths = new Dict<string, string>(); }
+        this.attachedDbs![low] = child;
+        this.attachedOrder!.Add(schemaName);
+        this.attachedPaths![low] = (openPath == ":memory:") ? "" : openPath;
+        this.planCache.Clear();
+    }
+
+    private void ExecDetachLocked(string stmt) {
+        if (this.inTxn) {
+            this.lastError = "cannot DETACH database within transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(CubeSqlAdvanced.TrimSql(stmt));
+        int idx = 1;
+        if (idx < toks.Count && !toks[idx].isString && toks[idx].upper == "DATABASE") {
+            idx = idx + 1;
+        }
+        if (idx >= toks.Count || toks[idx].isString) {
+            this.lastError = "DETACH DATABASE missing schema name";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string schemaName = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+        string low = CubeSqlParser.AsciiLower(schemaName);
+        if (low == "main" || low == "temp") {
+            this.lastError = "cannot detach database " + schemaName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        Dict<string, CubeSqlConnection>? map = this.attachedDbs;
+        CubeSqlConnection? child = null;
+        if (map != null) {
+            CubeSqlConnection found;
+            if (map.TryGetValue(low, out found)) { child = found; }
+        }
+        if (child == null) {
+            this.lastError = "no such database: " + schemaName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        map!.Remove(low);
+        if (this.attachedPaths != null) { this.attachedPaths!.Remove(low); }
+        List<string>? order = this.attachedOrder;
+        if (order != null) {
+            for (int i = 0; i < order.Count; i = i + 1) {
+                if (CubeSqlParser.AsciiLower(order[i]) == low) {
+                    order.RemoveAt(i);
+                    break;
+                }
+            }
+        }
+        child!.Close();
+        this.planCache.Clear();
+    }
+
+    // 拦截 ATTACH / DETACH、跨库 INSERT INTO ... SELECT ... 以及单目标 schema.obj DDL/DML
+    internal bool TryExecuteAttachOrQualifiedStmtLocked(string stmt, DbParams prms, out int affected) {
+        affected = 0;
+        string s = CubeSqlAdvanced.TrimSql(stmt);
+        if (s.Length == 0) { return false; }
+        string u = CubeSqlAdvanced.AsciiUpper(s);
+
+        if (u.StartsWith("ATTACH ") || u.StartsWith("ATTACH\t") || u.StartsWith("ATTACH\n")) {
+            this.ExecAttachLocked(s, prms);
+            return true;
+        }
+        if (u.StartsWith("DETACH ") || u.StartsWith("DETACH\t") || u.StartsWith("DETACH\n")) {
+            this.ExecDetachLocked(s);
+            return true;
+        }
+        // 热路径守卫：无点号且非跨库语句直接放行
+        if (s.IndexOf(".") < 0) { return false; }
+
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(s);
+        if (toks.Count < 4) { return false; }
+
+        string kw0 = toks[0].upper;
+        // 1. 跨库或限定目标 INSERT [OR ...] INTO [schema.]tbl [(cols)] SELECT / WITH ...
+        if (kw0 == "INSERT") {
+            int r = 0;
+            if (this.TryExecCrossDbInsertSelectLocked(s, toks, prms, out r)) {
+                affected = r;
+                return true;
+            }
+        }
+
+        // 2. 定位单目标 DDL / DML 中的 schema.obj
+        int schemaIdx = CubeSqlConnection.FindTargetSchemaTokenIndex(toks);
+        if (schemaIdx < 0) { return false; }
+        int dotIdx = schemaIdx + 1;
+        string schemaName = CubeSqlAdvanced.UnquoteIdent(toks[schemaIdx].text);
+        CubeSqlConnection? targetConn = this.LookupAttachedDbLocked(schemaName);
+        if (targetConn == null) {
+            this.lastError = "unknown database " + schemaName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string stripped = s.Substring(0, toks[schemaIdx].start) + s.Substring(toks[dotIdx].end);
+        if (targetConn == this) {
+            affected = this.ExecuteCoreLocked(stripped, prms);
+            return true;
+        }
+        affected = targetConn!.Execute(stripped, prms);
+        this.lastChanges = targetConn!.Changes();
+        this.lastInsertId = targetConn!.LastInsertId();
+        return true;
+    }
+
+    private static int FindTargetSchemaTokenIndex(List<CubeAdvToken> toks) {
+        int n = toks.Count;
+        string kw0 = toks[0].upper;
+        int idx = -1;
+        if (kw0 == "CREATE") {
+            int i = 1;
+            if (i < n && (toks[i].upper == "TEMP" || toks[i].upper == "TEMPORARY" || toks[i].upper == "UNIQUE" || toks[i].upper == "VIRTUAL")) {
+                i = i + 1;
+            }
+            if (i < n && (toks[i].upper == "TABLE" || toks[i].upper == "INDEX" || toks[i].upper == "VIEW" || toks[i].upper == "TRIGGER")) {
+                i = i + 1;
+                if (i + 2 < n && toks[i].upper == "IF" && toks[i + 1].upper == "NOT" && toks[i + 2].upper == "EXISTS") {
+                    i = i + 3;
+                }
+                idx = i;
+            }
+        } else if (kw0 == "DROP") {
+            int i = 1;
+            if (i < n && (toks[i].upper == "TABLE" || toks[i].upper == "INDEX" || toks[i].upper == "VIEW" || toks[i].upper == "TRIGGER")) {
+                i = i + 1;
+                if (i + 1 < n && toks[i].upper == "IF" && toks[i + 1].upper == "EXISTS") {
+                    i = i + 2;
+                }
+                idx = i;
+            }
+        } else if (kw0 == "ALTER") {
+            if (n >= 5 && toks[1].upper == "TABLE") {
+                idx = 2;
+            }
+        } else if (kw0 == "INSERT") {
+            int i = 1;
+            if (i + 1 < n && toks[i].upper == "OR") { i = i + 2; }
+            if (i < n && toks[i].upper == "INTO") { idx = i + 1; }
+        } else if (kw0 == "UPDATE") {
+            int i = 1;
+            if (i + 1 < n && toks[i].upper == "OR") { i = i + 2; }
+            idx = i;
+        } else if (kw0 == "DELETE") {
+            if (n >= 5 && toks[1].upper == "FROM") { idx = 2; }
+        }
+        if (idx >= 0 && idx + 2 < n && !toks[idx].isString && toks[idx + 1].text == "." && !toks[idx + 2].isString) {
+            return idx;
+        }
+        return -1;
+    }
+
+    private bool TryExecCrossDbInsertSelectLocked(string s, List<CubeAdvToken> toks, DbParams prms, out int affected) {
+        affected = 0;
+        int n = toks.Count;
+        int i = 1;
+        string orClause = "";
+        if (i + 1 < n && !toks[i].isString && toks[i].upper == "OR") {
+            orClause = "OR " + toks[i + 1].upper + " ";
+            i = i + 2;
+        }
+        if (i >= n || toks[i].upper != "INTO") { return false; }
+        i = i + 1;
+        if (i >= n) { return false; }
+
+        string targetSchema = "main";
+        bool hasExplicitSchema = false;
+        string targetTable = "";
+        if (i + 2 < n && !toks[i].isString && toks[i + 1].text == "." && !toks[i + 2].isString) {
+            targetSchema = CubeSqlAdvanced.UnquoteIdent(toks[i].text);
+            targetTable = CubeSqlAdvanced.UnquoteIdent(toks[i + 2].text);
+            hasExplicitSchema = true;
+            i = i + 3;
+        } else {
+            targetTable = CubeSqlAdvanced.UnquoteIdent(toks[i].text);
+            i = i + 1;
+        }
+
+        string colsPart = "";
+        if (i < n && toks[i].text == "(") {
+            int cp = CubeSqlAdvanced.FindMatchingParen(toks, i);
+            if (cp < 0) { return false; }
+            colsPart = s.Substring(toks[i].start, toks[cp].end - toks[i].start) + " ";
+            i = cp + 1;
+        }
+
+        if (i >= n || (toks[i].upper != "SELECT" && toks[i].upper != "WITH")) {
+            return false;
+        }
+        string selectSql = CubeSqlAdvanced.TrimSql(s.Substring(toks[i].start));
+        // 仅在目标含 schema 前缀或当前存在已挂载库且 SELECT 含限定名时拦截
+        if (!hasExplicitSchema && (!this.HasAttachedDbsLocked() || selectSql.IndexOf(".") < 0)) {
+            return false;
+        }
+
+        CubeSqlConnection? targetConn = this.LookupAttachedDbLocked(targetSchema);
+        if (targetConn == null) {
+            this.lastError = "unknown database " + targetSchema;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        DbResult srcRes = this.QueryCoreLocked(selectSql, prms);
+        int rc = srcRes.RowCount();
+        int cc = srcRes.ColumnCount();
+        if (rc == 0 || cc == 0) {
+            this.lastChanges = 0;
+            affected = 0;
+            return true;
+        }
+
+        StringBuilder ph = new StringBuilder();
+        for (int c = 0; c < cc; c = c + 1) {
+            if (c > 0) { ph.Append(", "); }
+            ph.Append("?");
+        }
+        string insSql = "INSERT " + orClause + "INTO " + targetTable + " " + colsPart + "VALUES (" + ph.ToString() + ")";
+        int inserted = 0;
+        for (int r = 0; r < rc; r = r + 1) {
+            DbParams rp = new DbParams();
+            for (int c = 0; c < cc; c = c + 1) {
+                if (srcRes.IsNull(r, c)) {
+                    rp.AddNull();
+                } else {
+                    string sv = srcRes.GetString(r, c);
+                    rp.Add(sv);
+                }
+            }
+            if (targetConn == this) {
+                inserted = inserted + this.ExecuteCoreLocked(insSql, rp);
+            } else {
+                inserted = inserted + targetConn!.Execute(insSql, rp);
+            }
+        }
+        if (targetConn != this) {
+            this.lastInsertId = targetConn!.LastInsertId();
+        }
+        this.lastChanges = inserted;
+        affected = inserted;
+        return true;
+    }
+
+    // 拦截带 schema.table 或 PRAGMA schema.* 的查询
+    internal DbResult? TryQueryAttachedOrQualifiedLocked(string sql, DbParams prms) {
+        if (sql.IndexOf(".") < 0) { return null; }
+        string s = CubeSqlAdvanced.TrimSql(sql);
+        if (s.Length == 0) { return null; }
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(s);
+        if (toks.Count < 3) { return null; }
+
+        // 1. PRAGMA schema.<pragma>
+        if (!toks[0].isString && toks[0].upper == "PRAGMA" && toks.Count >= 4 && !toks[1].isString && toks[2].text == "." && !toks[3].isString) {
+            string pSchema = CubeSqlAdvanced.UnquoteIdent(toks[1].text);
+            CubeSqlConnection? pConn = this.LookupAttachedDbLocked(pSchema);
+            if (pConn == null) {
+                this.lastError = "unknown database " + pSchema;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            string strippedPragma = "PRAGMA " + s.Substring(toks[2].end);
+            if (pConn == this) {
+                CubeSqlPlan plan = this.GetOrParsePlanLocked(strippedPragma, strippedPragma);
+                return this.QueryPlanLocked(plan, prms);
+            }
+            return pConn!.Query(strippedPragma, prms);
+        }
+
+        if (toks[0].upper != "SELECT" && toks[0].upper != "WITH") {
+            return null;
+        }
+
+        // 2. 扫描所有 FROM / JOIN 后的表源，收集 schema.table 出现位置
+        List<int> qualSchemaIdxs = new List<int>();
+        List<string> qualSchemasLow = new List<string>();
+        bool sawMain = false;
+        bool sawUnqualifiedTable = false;
+        string singleAttachedLow = "";
+        bool multiAttached = false;
+
+        for (int i = 0; i + 1 < toks.Count; i = i + 1) {
+            if (toks[i].isString) { continue; }
+            string u = toks[i].upper;
+            if (u != "FROM" && u != "JOIN") { continue; }
+            int tIdx = i + 1;
+            if (tIdx >= toks.Count || toks[tIdx].text == "(") { continue; }
+            if (tIdx + 2 < toks.Count && !toks[tIdx].isString && toks[tIdx + 1].text == "." && !toks[tIdx + 2].isString) {
+                string sc = CubeSqlAdvanced.UnquoteIdent(toks[tIdx].text);
+                string scLow = CubeSqlParser.AsciiLower(sc);
+                if (this.LookupAttachedDbLocked(sc) == null) {
+                    this.lastError = "no such table: " + sc + "." + toks[tIdx + 2].text;
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+                qualSchemaIdxs.Add(tIdx);
+                qualSchemasLow.Add(scLow);
+                if (scLow == "main") {
+                    sawMain = true;
+                } else {
+                    if (singleAttachedLow.Length == 0) { singleAttachedLow = scLow; }
+                    else if (singleAttachedLow != scLow) { multiAttached = true; }
+                }
+            } else if (!toks[tIdx].isString) {
+                sawUnqualifiedTable = true;
+            }
+        }
+
+        if (qualSchemaIdxs.Count == 0) { return null; }
+
+        // 3. 全部表源指向同一个已挂载库且无 main/未限定表 -> 剥离 schema. 直接委托给该附库执行（支持索引、FTS5、sqlite_master）
+        if (!sawMain && !sawUnqualifiedTable && !multiAttached && singleAttachedLow.Length > 0) {
+            CubeSqlConnection? target = this.LookupAttachedDbLocked(singleAttachedLow);
+            if (target != null && target != this) {
+                string stripped = CubeSqlConnection.StripSchemaPrefixesAt(s, toks, qualSchemaIdxs);
+                return target!.Query(stripped, prms);
+            }
+        }
+
+        // 4. 全部表源指向 main 且无附库 -> 剥离 main. 走主库原生查询路径
+        if (sawMain && singleAttachedLow.Length == 0) {
+            string strippedMain = CubeSqlConnection.StripSchemaPrefixesAt(s, toks, qualSchemaIdxs);
+            return this.QueryCoreLocked(strippedMain, prms);
+        }
+
+        // 5. 跨库查询（main + 附库 / 多附库 JOIN / UNION / CTE / 子查询）-> 交由高级查询引擎执行
+        return this.ExecuteAdvancedQueryLocked(s, prms);
+    }
+
+    private static string StripSchemaPrefixesAt(string sql, List<CubeAdvToken> toks, List<int> schemaIdxs) {
+        StringBuilder sb = new StringBuilder();
+        int cur = 0;
+        for (int k = 0; k < schemaIdxs.Count; k = k + 1) {
+            int sIdx = schemaIdxs[k];
+            int startPos = toks[sIdx].start;
+            int afterDot = toks[sIdx + 1].end;
+            if (startPos > cur) {
+                sb.Append(sql.Substring(cur, startPos - cur));
+            }
+            cur = afterDot;
+        }
+        if (cur < sql.Length) {
+            sb.Append(sql.Substring(cur));
+        }
+        return sb.ToString();
+    }
+}

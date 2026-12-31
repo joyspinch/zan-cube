@@ -1389,7 +1389,7 @@ public partial class CubeSqlConnection {
         }
 
         // 若无 CTE、无视图、无高级特征，直接走原生优化器快路径
-        if (ctes.Count == 0 && !CubeSqlAdvanced.NeedsAdvancedQuery(sql, this.HasAnyViewsLocked())) {
+        if (ctes.Count == 0 && !this.HasAttachedDbsLocked() && !CubeSqlAdvanced.NeedsAdvancedQuery(sql, this.HasAnyViewsLocked())) {
             CubeSqlPlan p = this.GetOrParsePlanLocked(sql, sql);
             return CubeSqlMemTable.FromDbResult(this.QueryPlanLocked(p, new DbParams()));
         }
@@ -1599,6 +1599,28 @@ public partial class CubeSqlConnection {
             if (aIdx < toks.Count && toks[aIdx].upper == "AS") { aIdx = aIdx + 1; }
             if (aIdx < toks.Count) { aliasOut = CubeSqlAdvanced.UnquoteIdent(toks[aIdx].text); }
             return this.EvalAdvancedSelectLocked(subSql, ctes);
+        }
+
+        // 0b. 跨库限定表名 schema.table [AS alias]
+        if (toks.Count >= 3 && !toks[0].isString && toks[1].text == "." && !toks[2].isString) {
+            string scName = CubeSqlAdvanced.UnquoteIdent(toks[0].text);
+            string tblName = CubeSqlAdvanced.UnquoteIdent(toks[2].text);
+            int aIdx = 3;
+            if (aIdx < toks.Count && toks[aIdx].upper == "AS") { aIdx = aIdx + 1; }
+            if (aIdx < toks.Count) { aliasOut = CubeSqlAdvanced.UnquoteIdent(toks[aIdx].text); }
+            else { aliasOut = tblName; }
+            CubeSqlConnection? targetConn = this.LookupAttachedDbLocked(scName);
+            if (targetConn == null) {
+                throw new DbException("no such table: " + scName + "." + tblName, 1, DbProvider.SQLite);
+            }
+            if (targetConn == this) {
+                string lowMain = CubeSqlParser.AsciiLower(tblName);
+                string? vSqlMain = this.LookupViewSqlLocked(lowMain);
+                if (vSqlMain != null) { return this.EvalAdvancedSelectLocked(vSqlMain, ctes); }
+                CubeSqlPlan pm = this.GetOrParsePlanLocked("SELECT * FROM " + tblName, "SELECT * FROM " + tblName);
+                return CubeSqlMemTable.FromDbResult(this.QueryPlanLocked(pm, new DbParams()));
+            }
+            return CubeSqlMemTable.FromDbResult(targetConn!.Query("SELECT * FROM " + tblName));
         }
 
         string name = CubeSqlAdvanced.UnquoteIdent(toks[0].text);

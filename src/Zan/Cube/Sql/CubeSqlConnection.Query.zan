@@ -49,6 +49,9 @@ public partial class CubeSqlConnection {
             if (plan.pragmaName == "foreign_key_list" && plan.pragmaVal.Length > 0) {
                 return this.QueryPragmaForeignKeyListLocked(plan.pragmaVal);
             }
+            if (plan.pragmaName == "database_list") {
+                return this.QueryPragmaDatabaseListLocked();
+            }
             this.ExecPragmaLocked(plan);
             DbResult pr = new DbResult();
             pr.SetColumnCount(1);
