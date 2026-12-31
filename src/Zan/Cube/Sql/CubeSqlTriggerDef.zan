@@ -1,0 +1,104 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Cube;
+
+// SQLite 兼容触发器元数据定义（支持 BEFORE/AFTER、INSERT/UPDATE [OF cols]/DELETE、WHEN、RAISE 与 KV 持久化）
+internal class CubeSqlTriggerDef {
+    public static const int TIMING_BEFORE = 1;
+    public static const int TIMING_AFTER = 2;
+
+    public static const int EVENT_INSERT = 1;
+    public static const int EVENT_UPDATE = 2;
+    public static const int EVENT_DELETE = 3;
+
+    public string name;
+    public string tableName;
+    public int timing;
+    public int eventKind;
+    public List<string> updateCols;
+    public string whenExpr;
+    public List<string> bodyStmts;
+    public string rawSql;
+    public bool isTemp;
+
+    public CubeSqlTriggerDef(
+        string name, string tableName, int timing, int eventKind,
+        List<string> updateCols, string whenExpr, List<string> bodyStmts,
+        string rawSql, bool isTemp) {
+        this.name = name != null ? name : "";
+        this.tableName = tableName != null ? tableName : "";
+        this.timing = timing;
+        this.eventKind = eventKind;
+        this.updateCols = updateCols != null ? updateCols : new List<string>();
+        this.whenExpr = whenExpr != null ? whenExpr : "";
+        this.bodyStmts = bodyStmts != null ? bodyStmts : new List<string>();
+        this.rawSql = rawSql != null ? rawSql : "";
+        this.isTemp = isTemp;
+    }
+
+    public static string EncodeList(List<CubeSqlTriggerDef> list) {
+        if (list == null || list.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            CubeSqlTriggerDef t = list[i];
+            if (i > 0) { sb.Append("\x1d"); }
+            sb.Append(t.name);
+            sb.Append("\x1e");
+            sb.Append(t.tableName);
+            sb.Append("\x1e");
+            sb.Append(Convert.ToString(t.timing));
+            sb.Append("\x1e");
+            sb.Append(Convert.ToString(t.eventKind));
+            sb.Append("\x1e");
+            for (int c = 0; c < t.updateCols.Count; c = c + 1) {
+                if (c > 0) { sb.Append("\x1f"); }
+                sb.Append(t.updateCols[c]);
+            }
+            sb.Append("\x1e");
+            sb.Append(t.whenExpr);
+            sb.Append("\x1e");
+            for (int b = 0; b < t.bodyStmts.Count; b = b + 1) {
+                if (b > 0) { sb.Append("\x1f"); }
+                sb.Append(t.bodyStmts[b]);
+            }
+            sb.Append("\x1e");
+            sb.Append(t.rawSql);
+        }
+        return sb.ToString();
+    }
+
+    public static List<CubeSqlTriggerDef> DecodeList(string raw) {
+        List<CubeSqlTriggerDef> list = new List<CubeSqlTriggerDef>();
+        if (raw == null || raw.Length == 0) { return list; }
+        List<string> recs = raw.Split("\x1d");
+        for (int i = 0; i < recs.Count; i = i + 1) {
+            string rec = recs[i];
+            if (rec.Length == 0) { continue; }
+            List<string> f = rec.Split("\x1e");
+            if (f.Count < 8) { continue; }
+            string name = f[0];
+            string tbl = f[1];
+            int timing = (int)Convert.ToInt64(f[2]);
+            int ev = (int)Convert.ToInt64(f[3]);
+            List<string> ucols = new List<string>();
+            if (f[4].Length > 0) {
+                List<string> up = f[4].Split("\x1f");
+                for (int c = 0; c < up.Count; c = c + 1) {
+                    if (up[c].Length > 0) { ucols.Add(up[c]); }
+                }
+            }
+            string whenExpr = f[5];
+            List<string> bstmts = new List<string>();
+            if (f[6].Length > 0) {
+                List<string> bp = f[6].Split("\x1f");
+                for (int b = 0; b < bp.Count; b = b + 1) {
+                    if (bp[b].Length > 0) { bstmts.Add(bp[b]); }
+                }
+            }
+            string rawSql = f[7];
+            list.Add(new CubeSqlTriggerDef(name, tbl, timing, ev, ucols, whenExpr, bstmts, rawSql, false));
+        }
+        return list;
+    }
+}

@@ -139,6 +139,10 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private bool foreignKeysEnabled;
     private Dict<string, List<CubeSqlFkDef>> fkOutCache;
     private Dict<string, List<CubeSqlFkRef>> fkInCache;
+    private Dict<string, List<CubeSqlTriggerDef>> triggerCache;
+    private Dict<string, CubeSqlTriggerDef>? tempTriggers;
+    private int triggerDepth;
+    private bool triggerHoldingCommitLock;
     private CubeDbTx? activeTx;
     private bool activeTxHasOps;
     private List<string>? txnCreatedTables;
@@ -183,6 +187,10 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.foreignKeysEnabled = false;
         this.fkOutCache = new Dict<string, List<CubeSqlFkDef>>();
         this.fkInCache = new Dict<string, List<CubeSqlFkRef>>();
+        this.triggerCache = new Dict<string, List<CubeSqlTriggerDef>>();
+        this.tempTriggers = null;
+        this.triggerDepth = 0;
+        this.triggerHoldingCommitLock = false;
         this.activeTx = null;
         this.activeTxHasOps = false;
         this.txnCreatedTables = null;
@@ -320,6 +328,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             d.kv!.Delete("__sql_checks:" + tname);
             d.kv!.Delete("__sql_pidx:" + tname);
             d.kv!.Delete("__sql_fks:" + tname);
+            CubeSqlConnection.CleanupTriggersForTableStatic(d, tname);
             CubeSqlConnection.CleanupIndexRegistryForTableStatic(d, tname);
             d.kv!.Delete(k);
             d.DropRecordTable(tname);
@@ -430,6 +439,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         List<string> stmts = CubeSqlParser.SplitStatements(sql);
         if (stmts.Count == 0) { return 0; }
         if (stmts.Count == 1) {
+            if (this.TryExecuteTriggerDdlLocked(stmts[0])) { return 0; }
             if (this.TryExecuteAdvancedDdlLocked(stmts[0])) { return 0; }
             CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, stmts[0]);
             int r1 = this.ExecutePlanLocked(plan, prms);
@@ -438,6 +448,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         }
         int affected = 0;
         for (int i = 0; i < stmts.Count; i = i + 1) {
+            if (this.TryExecuteTriggerDdlLocked(stmts[i])) { continue; }
             if (this.TryExecuteAdvancedDdlLocked(stmts[i])) { continue; }
             CubeSqlPlan p = CubeSqlParser.ParseSingle(stmts[i]);
             DbParams usePrms = i == 0 ? prms : new DbParams();
@@ -585,6 +596,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.partialIdxCache.Clear();
             this.fkOutCache.Clear();
             this.fkInCache.Clear();
+            this.triggerCache.Clear();
+            Dict<string, CubeSqlTriggerDef>? ttm = this.tempTriggers;
+            if (ttm != null) { ttm.Clear(); this.tempTriggers = null; }
             Dict<string, string>? tvm = this.tempViews;
             if (tvm != null) { tvm.Clear(); this.tempViews = null; }
             keyToRelease = this.dbKey;
@@ -688,6 +702,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.partialIdxCache.Clear();
         this.fkOutCache.Clear();
         this.fkInCache.Clear();
+        this.triggerCache.Clear();
         this.seenMetaVersion = ver;
     }
 
@@ -748,6 +763,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.db!.kv!.Delete("__sql_checks:" + name);
             this.db!.kv!.Delete("__sql_pidx:" + name);
             this.db!.kv!.Delete("__sql_fks:" + name);
+            CubeSqlConnection.CleanupTriggersForTableStatic(this.db!, name);
+            this.CleanupTempTriggersForTableLocked(name);
             CubeSqlConnection.CleanupIndexRegistryForTableStatic(this.db!, name);
             this.db!.kv!.Delete("__sql_uncommitted_tbl:" + name);
             this.db!.DropRecordTable(name);
@@ -1209,6 +1226,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.partialIdxCache.Remove(name);
         this.fkOutCache.Remove(name);
         this.fkInCache.Clear();
+        this.triggerCache.Remove(name);
     }
 
     private int GetEffectiveSharedDurModeLocked() {

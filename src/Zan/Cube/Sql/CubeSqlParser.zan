@@ -85,7 +85,7 @@ public class CubeSqlParser {
         return CubeSqlParser.IsIdentStart(c) || (c >= 48 && c <= 57);
     }
 
-    // 按顶层分号拆分多语句 SQL（忽略引号与注释中的分号）
+    // 按顶层分号拆分多语句 SQL（忽略引号、注释以及 CREATE TRIGGER ... BEGIN ... END 内部的分号）
     public static List<string> SplitStatements(string sql) {
         List<string> outList = new List<string>();
         if (sql == null || sql.Length == 0) { return outList; }
@@ -93,6 +93,12 @@ public class CubeSqlParser {
         int start = 0;
         bool inSingle = false;
         bool inDouble = false;
+        int stmtWordCount = 0;
+        string stmtW0 = "";
+        string stmtW1 = "";
+        string stmtW2 = "";
+        bool inCreateTrigger = false;
+        int triggerBlockDepth = 0;
         int i = 0;
         while (i < n) {
             int c = sql[i] & 255;
@@ -122,10 +128,42 @@ public class CubeSqlParser {
                 if (i + 1 < n) { i = i + 2; }
                 continue;
             }
-            if (c == 59) {
+            if (CubeSqlParser.IsIdentStart(c)) {
+                int ws = i;
+                i = i + 1;
+                while (i < n && CubeSqlParser.IsIdentCont(sql[i] & 255)) { i = i + 1; }
+                string w = CubeSqlParser.AsciiUpper(sql.Substring(ws, i - ws));
+                if (stmtWordCount == 0) { stmtW0 = w; stmtWordCount = 1; }
+                else if (stmtWordCount == 1) {
+                    stmtW1 = w;
+                    stmtWordCount = 2;
+                    if (stmtW0 == "CREATE" && stmtW1 == "TRIGGER") { inCreateTrigger = true; }
+                } else if (stmtWordCount == 2) {
+                    stmtW2 = w;
+                    stmtWordCount = 3;
+                    if (stmtW0 == "CREATE" && (stmtW1 == "TEMP" || stmtW1 == "TEMPORARY") && stmtW2 == "TRIGGER") {
+                        inCreateTrigger = true;
+                    }
+                }
+                if (inCreateTrigger) {
+                    if (w == "BEGIN" || w == "CASE") {
+                        triggerBlockDepth = triggerBlockDepth + 1;
+                    } else if (w == "END" && triggerBlockDepth > 0) {
+                        triggerBlockDepth = triggerBlockDepth - 1;
+                    }
+                }
+                continue;
+            }
+            if (c == 59 && triggerBlockDepth == 0) {
                 string part = sql.Substring(start, i - start).Trim();
                 if (part.Length > 0) { outList.Add(part); }
                 start = i + 1;
+                stmtWordCount = 0;
+                stmtW0 = "";
+                stmtW1 = "";
+                stmtW2 = "";
+                inCreateTrigger = false;
+                triggerBlockDepth = 0;
             }
             i = i + 1;
         }

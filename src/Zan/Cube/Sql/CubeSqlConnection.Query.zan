@@ -509,71 +509,160 @@ public partial class CubeSqlConnection {
         return res;
     }
 
-    private static void ExtractSqliteMasterFilters(CubeSqlPred? pred, DbParams prms, ref string filterType, ref string filterName) {
+    private static void ExtractSqliteMasterFilters(CubeSqlPred? pred, DbParams prms, ref string filterType, ref string filterName, ref string filterTblName) {
         if (pred == null) { return; }
         if (pred.kind == CubeSqlPred.PRED_AND) {
-            CubeSqlConnection.ExtractSqliteMasterFilters(pred.left, prms, ref filterType, ref filterName);
-            CubeSqlConnection.ExtractSqliteMasterFilters(pred.right, prms, ref filterType, ref filterName);
+            CubeSqlConnection.ExtractSqliteMasterFilters(pred.left, prms, ref filterType, ref filterName, ref filterTblName);
+            CubeSqlConnection.ExtractSqliteMasterFilters(pred.right, prms, ref filterType, ref filterName, ref filterTblName);
             return;
         }
         if (pred.kind == CubeSqlPred.PRED_CMP && pred.op == CubeSqlPred.OP_EQ && pred.val != null) {
             string cl = CubeSqlParser.AsciiLower(pred.col);
             if (cl == "type") { filterType = CubeSqlConnection.EvalText(pred.val!, prms); }
-            else if (cl == "name" || cl == "tbl_name") { filterName = CubeSqlConnection.EvalText(pred.val!, prms); }
+            else if (cl == "name") { filterName = CubeSqlConnection.EvalText(pred.val!, prms); }
+            else if (cl == "tbl_name") { filterTblName = CubeSqlConnection.EvalText(pred.val!, prms); }
         }
     }
 
     private DbResult QueryVirtualOrConstLocked(CubeSqlPlan plan, List<CubeSqlSelectItem> sel, DbParams prms) {
         DbResult res = new DbResult();
-        res.SetColumnCount(sel.Count);
-        for (int i = 0; i < sel.Count; i = i + 1) { res.AddColumnName(sel[i].alias); }
         string tblLow = CubeSqlParser.AsciiLower(plan.tableName);
         if (tblLow == "sqlite_master" || tblLow == "sqlite_schema") {
+            bool isStar = sel.Count == 1 && sel[0].kind == CubeSqlSelectItem.SEL_STAR;
+            if (isStar) {
+                res.SetColumnCount(5);
+                res.AddColumnName("type");
+                res.AddColumnName("name");
+                res.AddColumnName("tbl_name");
+                res.AddColumnName("rootpage");
+                res.AddColumnName("sql");
+            } else {
+                res.SetColumnCount(sel.Count);
+                for (int i = 0; i < sel.Count; i = i + 1) { res.AddColumnName(sel[i].alias); }
+            }
             string filterType = "";
             string filterName = "";
-            CubeSqlConnection.ExtractSqliteMasterFilters(plan.wherePred, prms, ref filterType, ref filterName);
-            List<string> matched = new List<string>();
-            if (filterType.Length == 0 || CubeSqlParser.AsciiLower(filterType) == "table") {
-                if (filterName.Length > 0) {
-                    if (this.TableExistsLocked(filterName)) { matched.Add(filterName); }
-                } else {
-                    ZanDatabase d = this.db!;
-                    CubeSharedDbEntry? se2 = this.sharedEntry;
-                    for (int t = 0; t < d.recordTables.Count; t = t + 1) {
-                        string tn = d.recordTables[t].name;
-                        if (!this.IsTableDroppedInTxLocked(tn) && (se2 == null || !se2.IsTableHiddenFromConn(tn, this.connId))) {
-                            matched.Add(tn);
-                        }
+            string filterTblName = "";
+            CubeSqlConnection.ExtractSqliteMasterFilters(plan.wherePred, prms, ref filterType, ref filterName, ref filterTblName);
+            string ftLow = CubeSqlParser.AsciiLower(filterType);
+            string fnLow = CubeSqlParser.AsciiLower(filterName);
+            string ftbLow = CubeSqlParser.AsciiLower(filterTblName);
+
+            List<string> mTypes = new List<string>();
+            List<string> mNames = new List<string>();
+            List<string> mTblNames = new List<string>();
+            List<string> mSqls = new List<string>();
+
+            if (ftLow.Length == 0 || ftLow == "table") {
+                ZanDatabase d = this.db!;
+                CubeSharedDbEntry? se2 = this.sharedEntry;
+                for (int t = 0; t < d.recordTables.Count; t = t + 1) {
+                    string tn = d.recordTables[t].name;
+                    if (this.IsTableDroppedInTxLocked(tn)) { continue; }
+                    if (se2 != null && se2.IsTableHiddenFromConn(tn, this.connId)) { continue; }
+                    string tnLow = CubeSqlParser.AsciiLower(tn);
+                    if (fnLow.Length > 0 && tnLow != fnLow) { continue; }
+                    if (ftbLow.Length > 0 && tnLow != ftbLow) { continue; }
+                    mTypes.Add("table");
+                    mNames.Add(tn);
+                    mTblNames.Add(tn);
+                    mSqls.Add("");
+                }
+            }
+
+            if (ftLow.Length == 0 || ftLow == "view") {
+                Dict<string, bool> seenViews = new Dict<string, bool>();
+                ZanDatabase? dv = this.db;
+                if (dv != null && dv.kv != null) {
+                    List<KvEntry> ventries = new List<KvEntry>();
+                    int vn = dv.kv!.ScanPrefix("__sql_view:", 0, ventries);
+                    string vpfx = "__sql_view:";
+                    for (int vi = 0; vi < vn && vi < ventries.Count; vi = vi + 1) {
+                        string vk = ventries[vi].key;
+                        if (vk.Length <= vpfx.Length) { continue; }
+                        string vname = vk.Substring(vpfx.Length);
+                        string vnLow = CubeSqlParser.AsciiLower(vname);
+                        seenViews[vnLow] = true;
+                        if (fnLow.Length > 0 && vnLow != fnLow) { continue; }
+                        if (ftbLow.Length > 0 && vnLow != ftbLow) { continue; }
+                        mTypes.Add("view");
+                        mNames.Add(vname);
+                        mTblNames.Add(vname);
+                        mSqls.Add("CREATE VIEW " + vname + " AS " + ventries[vi].val);
+                    }
+                }
+                Dict<string, string>? tvm = this.tempViews;
+                if (tvm != null && tvm.Count > 0) {
+                    foreach (string vname in tvm) {
+                        string vnLow = CubeSqlParser.AsciiLower(vname);
+                        if (seenViews.ContainsKey(vnLow)) { continue; }
+                        if (fnLow.Length > 0 && vnLow != fnLow) { continue; }
+                        if (ftbLow.Length > 0 && vnLow != ftbLow) { continue; }
+                        mTypes.Add("view");
+                        mNames.Add(vname);
+                        mTblNames.Add(vname);
+                        mSqls.Add("CREATE TEMP VIEW " + vname + " AS " + tvm[vname]);
                     }
                 }
             }
+
+            if (ftLow.Length == 0 || ftLow == "trigger") {
+                List<CubeSqlTriggerDef> allTrs = this.ListAllTriggersLocked();
+                for (int ti = 0; ti < allTrs.Count; ti = ti + 1) {
+                    CubeSqlTriggerDef td = allTrs[ti];
+                    if (fnLow.Length > 0 && CubeSqlParser.AsciiLower(td.name) != fnLow) { continue; }
+                    if (ftbLow.Length > 0 && CubeSqlParser.AsciiLower(td.tableName) != ftbLow) { continue; }
+                    mTypes.Add("trigger");
+                    mNames.Add(td.name);
+                    mTblNames.Add(td.tableName);
+                    mSqls.Add(td.rawSql);
+                }
+            }
+
             if (sel.Count == 1 && (sel[0].kind == CubeSqlSelectItem.SEL_COUNT_STAR || sel[0].kind == CubeSqlSelectItem.SEL_COUNT_COL)) {
                 List<DbCell> cells = new List<DbCell>(1);
                 List<string> texts = new List<string>(1);
-                DbCell c = new DbCell(); c.kind = 1; c.ival = (long)matched.Count;
+                DbCell c = new DbCell(); c.kind = 1; c.ival = (long)mNames.Count;
                 cells.Add(c); texts.Add("");
                 res.AddRowCells(cells, texts);
                 return res;
             }
-            for (int t = 0; t < matched.Count; t = t + 1) {
-                string tname = matched[t];
-                List<DbCell> cells = new List<DbCell>(sel.Count);
-                List<string> texts = new List<string>(sel.Count);
-                for (int i = 0; i < sel.Count; i = i + 1) {
-                    CubeSqlSelectItem it = sel[i];
-                    DbCell c = new DbCell();
-                    if (it.kind == CubeSqlSelectItem.SEL_CONST_INT) {
-                        c.kind = 1; c.ival = it.constInt;
-                        cells.Add(c); texts.Add("");
-                    } else if (CubeSqlParser.AsciiLower(it.colName) == "name" || CubeSqlParser.AsciiLower(it.colName) == "tbl_name") {
-                        c.kind = 2; cells.Add(c); texts.Add(tname);
-                    } else if (CubeSqlParser.AsciiLower(it.colName) == "type") {
-                        c.kind = 2; cells.Add(c); texts.Add("table");
-                    } else {
-                        c.kind = 2; cells.Add(c); texts.Add("");
+            for (int t = 0; t < mNames.Count; t = t + 1) {
+                if (isStar) {
+                    List<DbCell> cells = new List<DbCell>(5);
+                    List<string> texts = new List<string>(5);
+                    DbCell c0 = new DbCell(); c0.kind = 2; cells.Add(c0); texts.Add(mTypes[t]);
+                    DbCell c1 = new DbCell(); c1.kind = 2; cells.Add(c1); texts.Add(mNames[t]);
+                    DbCell c2 = new DbCell(); c2.kind = 2; cells.Add(c2); texts.Add(mTblNames[t]);
+                    DbCell c3 = new DbCell(); c3.kind = 1; c3.ival = 0L; cells.Add(c3); texts.Add("");
+                    DbCell c4 = new DbCell(); c4.kind = 2; cells.Add(c4); texts.Add(mSqls[t]);
+                    res.AddRowCells(cells, texts);
+                } else {
+                    List<DbCell> cells = new List<DbCell>(sel.Count);
+                    List<string> texts = new List<string>(sel.Count);
+                    for (int i = 0; i < sel.Count; i = i + 1) {
+                        CubeSqlSelectItem it = sel[i];
+                        DbCell c = new DbCell();
+                        string cnLow = CubeSqlParser.AsciiLower(it.colName);
+                        if (it.kind == CubeSqlSelectItem.SEL_CONST_INT) {
+                            c.kind = 1; c.ival = it.constInt;
+                            cells.Add(c); texts.Add("");
+                        } else if (cnLow == "name") {
+                            c.kind = 2; cells.Add(c); texts.Add(mNames[t]);
+                        } else if (cnLow == "tbl_name") {
+                            c.kind = 2; cells.Add(c); texts.Add(mTblNames[t]);
+                        } else if (cnLow == "type") {
+                            c.kind = 2; cells.Add(c); texts.Add(mTypes[t]);
+                        } else if (cnLow == "sql") {
+                            c.kind = 2; cells.Add(c); texts.Add(mSqls[t]);
+                        } else if (cnLow == "rootpage") {
+                            c.kind = 1; c.ival = 0L; cells.Add(c); texts.Add("");
+                        } else {
+                            c.kind = 2; cells.Add(c); texts.Add("");
+                        }
                     }
+                    res.AddRowCells(cells, texts);
                 }
-                res.AddRowCells(cells, texts);
                 if (plan.hasLimit) { break; }
             }
             if (res.RowCount() == 0 && sel.Count == 1 && sel[0].kind == CubeSqlSelectItem.SEL_CONST_INT) {
@@ -585,6 +674,8 @@ public partial class CubeSqlConnection {
             }
             return res;
         }
+        res.SetColumnCount(sel.Count);
+        for (int i = 0; i < sel.Count; i = i + 1) { res.AddColumnName(sel[i].alias); }
         List<DbCell> cRow = new List<DbCell>(sel.Count);
         List<string> tRow = new List<string>(sel.Count);
         for (int i = 0; i < sel.Count; i = i + 1) {

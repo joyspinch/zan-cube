@@ -1,0 +1,298 @@
+using System;
+using System.IO;
+using Zan.Data;
+using Zan.Cube;
+
+namespace CubeTriggersTest;
+
+public class Program {
+    private static int passed = 0;
+    private static int failed = 0;
+
+    private static void Assert(bool cond, string name) {
+        if (cond) {
+            Program.passed = Program.passed + 1;
+        } else {
+            Program.failed = Program.failed + 1;
+            Console.WriteLine("[FAIL] " + name);
+        }
+    }
+
+    private static int ExpectDbError(CubeSqlConnection conn, string sql) {
+        try {
+            conn.Execute(sql);
+            return 0;
+        } catch (DbException ex) {
+            return ex.Code > 0 ? ex.Code : 1;
+        }
+    }
+
+    private static string ExpectDbErrorMsg(CubeSqlConnection conn, string sql) {
+        try {
+            conn.Execute(sql);
+            return "";
+        } catch (DbException ex) {
+            return ex.Message;
+        }
+    }
+
+    private static void TestDdlTempAndSqliteMaster(string dir) {
+        string path = dir + "/trg_ddl";
+        CubeSqlConnection c1 = CubeSqlConnection.Open(path);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(path);
+        try {
+            c1.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price INT)");
+            c1.Execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT)");
+            c1.Execute("CREATE VIEW v_items AS SELECT id, name FROM items");
+
+            // Create persistent trigger + IF NOT EXISTS + duplicate error
+            c1.Execute("CREATE TRIGGER trg_ins_items AFTER INSERT ON items BEGIN INSERT INTO logs (msg) VALUES (NEW.name); END");
+            c1.Execute("CREATE TRIGGER IF NOT EXISTS trg_ins_items AFTER INSERT ON items BEGIN INSERT INTO logs (msg) VALUES (NEW.name); END");
+            Program.Assert(Program.ExpectDbError(c1, "CREATE TRIGGER trg_ins_items AFTER INSERT ON items BEGIN INSERT INTO logs (msg) VALUES ('dup'); END") > 0, "trg_dup_error");
+
+            // Unknown table / unknown UPDATE OF column rejected
+            Program.Assert(Program.ExpectDbError(c1, "CREATE TRIGGER trg_bad_tbl AFTER INSERT ON no_such_tbl BEGIN INSERT INTO logs (msg) VALUES ('x'); END") > 0, "trg_bad_table");
+            Program.Assert(Program.ExpectDbError(c1, "CREATE TRIGGER trg_bad_col AFTER UPDATE OF no_such_col ON items BEGIN INSERT INTO logs (msg) VALUES ('x'); END") > 0, "trg_bad_update_col");
+
+            // TEMP TRIGGER is connection-scoped
+            c1.Execute("CREATE TEMP TRIGGER trg_temp_items AFTER INSERT ON items BEGIN INSERT INTO logs (msg) VALUES ('temp_hit'); END");
+
+            // sqlite_master exposes table, view, and trigger
+            DbResult rTrg = c1.Query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'");
+            Program.Assert(rTrg.RowCount() == 2, "sqlite_master_triggers_c1_count");
+
+            DbResult rTrg2 = c2.Query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'");
+            Program.Assert(rTrg2.RowCount() == 1, "sqlite_master_triggers_c2_no_temp");
+            Program.Assert(rTrg2.GetString(0, 1) == "trg_ins_items", "sqlite_master_trg_name");
+            Program.Assert(rTrg2.GetString(0, 2) == "items", "sqlite_master_trg_tbl_name");
+            Program.Assert(rTrg2.GetString(0, 3).IndexOf("CREATE TRIGGER") >= 0, "sqlite_master_trg_sql");
+
+            DbResult rView = c1.Query("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE type = 'view'");
+            Program.Assert(rView.RowCount() == 1, "sqlite_schema_view_count");
+            Program.Assert(rView.GetString(0, 1) == "v_items", "sqlite_schema_view_name");
+            Program.Assert(rView.GetString(0, 3).IndexOf("SELECT id, name FROM items") >= 0, "sqlite_schema_view_sql");
+
+            // c1 insert fires both persistent & temp trigger; c2 insert fires only persistent trigger
+            c1.Execute("INSERT INTO items (id, name, price) VALUES (1, 'Pen', 10)");
+            Program.Assert(c1.ExecuteScalar("SELECT COUNT(*) FROM logs") == "2", "trg_c1_fires_both");
+            c2.Execute("INSERT INTO items (id, name, price) VALUES (2, 'Book', 20)");
+            Program.Assert(c2.ExecuteScalar("SELECT COUNT(*) FROM logs") == "3", "trg_c2_fires_only_persistent");
+
+            // DROP TRIGGER + IF EXISTS + missing error
+            c1.Execute("DROP TRIGGER trg_temp_items");
+            Program.Assert(Program.ExpectDbError(c1, "DROP TRIGGER trg_temp_items") > 0, "trg_drop_missing_err");
+            c1.Execute("DROP TRIGGER IF EXISTS trg_temp_items");
+            Program.Assert(c1.Query("SELECT name FROM sqlite_master WHERE type = 'trigger'").RowCount() == 1, "trg_after_drop_temp");
+
+            // DROP TABLE cleans up its triggers automatically
+            c1.Execute("DROP TABLE items");
+            Program.Assert(c1.Query("SELECT name FROM sqlite_master WHERE type = 'trigger'").RowCount() == 0, "trg_dropped_with_table");
+        } finally {
+            c1.Close();
+            c2.Close();
+        }
+    }
+
+    private static void TestInsertTriggersWhenAndRaise(string dir) {
+        string path = dir + "/trg_insert";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price INT)");
+            conn.Execute("CREATE TABLE audit (id INTEGER PRIMARY KEY, action TEXT, pid INT, val INT)");
+
+            // BEFORE INSERT validation using WHEN + RAISE(ABORT)
+            conn.Execute("CREATE TRIGGER trg_no_neg_price BEFORE INSERT ON products WHEN NEW.price < 0 BEGIN SELECT RAISE(ABORT, 'negative price'); END");
+            // BEFORE INSERT skipping zero-price items using WHEN + RAISE(IGNORE)
+            conn.Execute("CREATE TRIGGER trg_skip_zero BEFORE INSERT ON products WHEN NEW.price = 0 BEGIN SELECT RAISE(IGNORE); END");
+            // BEFORE INSERT using CASE WHEN ... THEN RAISE(ABORT, ...) END
+            conn.Execute("CREATE TRIGGER trg_max_price BEFORE INSERT ON products BEGIN SELECT CASE WHEN NEW.price > 10000 THEN RAISE(ABORT, 'price too high') ELSE 0 END; END");
+            // AFTER INSERT audit log
+            conn.Execute("CREATE TRIGGER trg_audit_ins AFTER INSERT ON products BEGIN INSERT INTO audit (action, pid, val) VALUES ('INS', NEW.id, NEW.price); END");
+
+            // Normal insert
+            int ch1 = conn.Execute("INSERT INTO products (id, name, price) VALUES (1, 'Apple', 50)");
+            Program.Assert(ch1 == 1, "ins_normal_changes_1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM audit WHERE action = 'INS' AND pid = 1 AND val = 50") == "1", "ins_after_audit_ok");
+
+            // RAISE(IGNORE) skips row cleanly without error
+            int chSkip = conn.Execute("INSERT INTO products (id, name, price) VALUES (2, 'Free', 0)");
+            Program.Assert(chSkip == 0, "ins_raise_ignore_changes_0");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products WHERE id = 2") == "0", "ins_raise_ignore_not_inserted");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM audit") == "1", "ins_raise_ignore_no_audit");
+
+            // Multi-row INSERT with one skipped row
+            int chMix = conn.Execute("INSERT INTO products (id, name, price) VALUES (3, 'Pear', 30), (4, 'Sample', 0), (5, 'Peach', 40)");
+            Program.Assert(chMix == 2, "ins_multirow_with_ignore_changes_2");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products") == "3", "ins_multirow_with_ignore_rows");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM audit") == "3", "ins_multirow_with_ignore_audit");
+
+            // RAISE(ABORT) single row
+            string msgNeg = Program.ExpectDbErrorMsg(conn, "INSERT INTO products (id, name, price) VALUES (6, 'Bad', -5)");
+            Program.Assert(msgNeg.IndexOf("negative price") >= 0, "ins_raise_abort_msg");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products WHERE id = 6") == "0", "ins_raise_abort_no_row");
+
+            // CASE WHEN ... THEN RAISE(ABORT)
+            string msgHigh = Program.ExpectDbErrorMsg(conn, "INSERT INTO products (id, name, price) VALUES (7, 'Gold', 99999)");
+            Program.Assert(msgHigh.IndexOf("price too high") >= 0, "ins_case_raise_abort_msg");
+
+            // Multi-row INSERT failing on row 2 MUST roll back row 1 AND row 1's audit log atomically!
+            int errMulti = Program.ExpectDbError(conn, "INSERT INTO products (id, name, price) VALUES (10, 'GoodRow', 100), (11, 'BadRow', -1)");
+            Program.Assert(errMulti == 19, "ins_multirow_abort_err_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products WHERE id = 10") == "0", "ins_multirow_abort_rb_row1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM audit WHERE pid = 10") == "0", "ins_multirow_abort_rb_audit1");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestUpdateOfAndDeleteTriggers(string dir) {
+        string path = dir + "/trg_upd_del";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, balance INT, locked INT)");
+            conn.Execute("CREATE TABLE history (id INTEGER PRIMARY KEY, aid INT, old_bal INT, new_bal INT)");
+            conn.Execute("CREATE TABLE trash (id INTEGER PRIMARY KEY, aid INT, name TEXT)");
+
+            conn.Execute("INSERT INTO accounts (id, name, balance, locked) VALUES (1, 'Alice', 100, 0), (2, 'Bob', 200, 1), (3, 'Carol', 300, 0)");
+
+            // UPDATE OF balance: fires ONLY when balance changes
+            conn.Execute("CREATE TRIGGER trg_bal_hist AFTER UPDATE OF balance ON accounts BEGIN INSERT INTO history (aid, old_bal, new_bal) VALUES (OLD.id, OLD.balance, NEW.balance); END");
+            // BEFORE UPDATE: prevent negative balance
+            conn.Execute("CREATE TRIGGER trg_no_overdraft BEFORE UPDATE ON accounts WHEN NEW.balance < 0 BEGIN SELECT RAISE(ABORT, 'overdraft'); END");
+            // BEFORE UPDATE: ignore updates to locked accounts
+            conn.Execute("CREATE TRIGGER trg_skip_locked BEFORE UPDATE ON accounts WHEN OLD.locked = 1 BEGIN SELECT RAISE(IGNORE); END");
+
+            // Updating name only must NOT fire UPDATE OF balance trigger
+            conn.Execute("UPDATE accounts SET name = 'Alice2' WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM history") == "0", "upd_of_non_target_col_no_fire");
+
+            // Setting balance to same value must NOT fire UPDATE OF balance trigger
+            conn.Execute("UPDATE accounts SET balance = 100 WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM history") == "0", "upd_of_same_val_no_fire");
+
+            // Changing balance fires trigger with OLD & NEW
+            conn.Execute("UPDATE accounts SET balance = 150 WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM history") == "1", "upd_of_changed_fires");
+            Program.Assert(conn.ExecuteScalar("SELECT old_bal FROM history WHERE aid = 1") == "100", "upd_old_val");
+            Program.Assert(conn.ExecuteScalar("SELECT new_bal FROM history WHERE aid = 1") == "150", "upd_new_val");
+
+            // Batch UPDATE hitting locked row (RAISE(IGNORE)) skips Bob, updates Alice & Carol
+            int chUpd = conn.Execute("UPDATE accounts SET balance = balance + 10");
+            Program.Assert(chUpd == 2, "upd_ignore_locked_changes_2");
+            Program.Assert(conn.ExecuteScalar("SELECT balance FROM accounts WHERE id = 1") == "160", "upd_alice_160");
+            Program.Assert(conn.ExecuteScalar("SELECT balance FROM accounts WHERE id = 2") == "200", "upd_bob_unchanged_200");
+            Program.Assert(conn.ExecuteScalar("SELECT balance FROM accounts WHERE id = 3") == "310", "upd_carol_310");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM history") == "3", "upd_history_count_3");
+
+            // Batch UPDATE where one row triggers overdraft RAISE(ABORT) rolls back ALL rows & history
+            int errOd = Program.ExpectDbError(conn, "UPDATE accounts SET balance = balance - 200");
+            Program.Assert(errOd == 19, "upd_abort_overdraft_19");
+            Program.Assert(conn.ExecuteScalar("SELECT balance FROM accounts WHERE id = 1") == "160", "upd_abort_rb_alice");
+            Program.Assert(conn.ExecuteScalar("SELECT balance FROM accounts WHERE id = 3") == "310", "upd_abort_rb_carol");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM history") == "3", "upd_abort_rb_history");
+
+            // DELETE triggers: BEFORE DELETE skip locked + AFTER DELETE archive OLD.*
+            conn.Execute("CREATE TRIGGER trg_del_skip_locked BEFORE DELETE ON accounts WHEN OLD.locked = 1 BEGIN SELECT RAISE(IGNORE); END");
+            conn.Execute("CREATE TRIGGER trg_del_archive AFTER DELETE ON accounts BEGIN INSERT INTO trash (aid, name) VALUES (OLD.id, OLD.name); END");
+
+            int chDel = conn.Execute("DELETE FROM accounts WHERE id <= 2");
+            Program.Assert(chDel == 1, "del_ignore_locked_changes_1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM accounts WHERE id = 1") == "0", "del_alice_deleted");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM accounts WHERE id = 2") == "1", "del_bob_kept");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM trash WHERE aid = 1 AND name = 'Alice2'") == "1", "del_after_archive_ok");
+
+            // BEFORE DELETE RAISE(ABORT) rolls back
+            conn.Execute("CREATE TRIGGER trg_del_protect_carol BEFORE DELETE ON accounts WHEN OLD.id = 3 BEGIN SELECT RAISE(ABORT, 'protected'); END");
+            int errDel = Program.ExpectDbError(conn, "DELETE FROM accounts WHERE id = 3");
+            Program.Assert(errDel == 19, "del_abort_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM accounts WHERE id = 3") == "1", "del_abort_kept");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestChainedTriggersTxSavepointRecursionAndReopen(string dir) {
+        string path = dir + "/trg_chain";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INT)");
+            conn.Execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, oid INT, amount INT)");
+            conn.Execute("CREATE TABLE alerts (id INTEGER PRIMARY KEY, lid INT, msg TEXT)");
+
+            // Chain: orders -> ledger -> alerts; alerts aborts if amount > 500
+            conn.Execute("CREATE TRIGGER trg_ord_to_led AFTER INSERT ON orders BEGIN INSERT INTO ledger (oid, amount) VALUES (NEW.id, NEW.amount); END");
+            conn.Execute("CREATE TRIGGER trg_led_to_alrt AFTER INSERT ON ledger BEGIN SELECT CASE WHEN NEW.amount > 500 THEN RAISE(ABORT, 'limit exceeded') ELSE 0 END; INSERT INTO alerts (lid, msg) VALUES (NEW.oid, 'ok'); END");
+
+            // Successful 3-table chain
+            conn.Execute("INSERT INTO orders (id, amount) VALUES (1, 200)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders") == "1", "chain_ok_orders");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM ledger WHERE oid = 1 AND amount = 200") == "1", "chain_ok_ledger");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM alerts WHERE lid = 1 AND msg = 'ok'") == "1", "chain_ok_alerts");
+
+            // Failing chain in autocommit rolls back orders AND ledger atomically
+            string msgChain = Program.ExpectDbErrorMsg(conn, "INSERT INTO orders (id, amount) VALUES (2, 999)");
+            Program.Assert(msgChain.IndexOf("limit exceeded") >= 0, "chain_abort_msg");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders") == "1", "chain_abort_rb_orders");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM ledger") == "1", "chain_abort_rb_ledger");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM alerts") == "1", "chain_abort_rb_alerts");
+
+            // Failing chain inside explicit BEGIN ... SAVEPOINT ... COMMIT preserves prior statements
+            conn.Execute("BEGIN");
+            conn.Execute("INSERT INTO orders (id, amount) VALUES (3, 150)");
+            conn.Execute("SAVEPOINT sp_t");
+            int errInTx = Program.ExpectDbError(conn, "INSERT INTO orders (id, amount) VALUES (4, 888)");
+            Program.Assert(errInTx == 19, "chain_intx_abort_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE id = 4") == "0", "chain_intx_rb_ord4");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM ledger WHERE oid = 4") == "0", "chain_intx_rb_led4");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE id = 3") == "1", "chain_intx_kept_ord3");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM alerts WHERE lid = 3") == "1", "chain_intx_kept_alrt3");
+            conn.Execute("RELEASE sp_t");
+            conn.Execute("COMMIT");
+
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders") == "2", "chain_tx_committed_orders");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM ledger") == "2", "chain_tx_committed_ledger");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM alerts") == "2", "chain_tx_committed_alerts");
+
+            // Recursion depth limit (> 32 throws cleanly without stack overflow)
+            conn.Execute("CREATE TABLE loop_t (id INTEGER PRIMARY KEY, n INT)");
+            conn.Execute("CREATE TRIGGER trg_inf_loop AFTER INSERT ON loop_t BEGIN INSERT INTO loop_t (n) VALUES (NEW.n); END");
+            string msgRec = Program.ExpectDbErrorMsg(conn, "INSERT INTO loop_t (n) VALUES (1)");
+            Program.Assert(msgRec.IndexOf("recursion") >= 0, "trg_recursion_limit_err");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM loop_t") == "0", "trg_recursion_rb_atomic");
+            conn.Execute("DROP TABLE loop_t");
+
+            // Add a TEMP trigger to confirm it is gone after cold reopen
+            conn.Execute("CREATE TEMP TRIGGER trg_temp_gone AFTER INSERT ON orders BEGIN INSERT INTO alerts (lid, msg) VALUES (NEW.id, 'temp'); END");
+        } finally {
+            conn.Close();
+        }
+
+        // Cold reopen verifies persistent triggers survive & fire, temp trigger is gone, integrity_check == ok
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(path);
+        try {
+            Program.Assert(conn2.Query("SELECT name FROM sqlite_master WHERE type = 'trigger'").RowCount() == 2, "reopen_persistent_triggers_2");
+            conn2.Execute("INSERT INTO orders (id, amount) VALUES (5, 300)");
+            Program.Assert(conn2.ExecuteScalar("SELECT COUNT(*) FROM ledger WHERE oid = 5 AND amount = 300") == "1", "reopen_trg_fires_ledger");
+            Program.Assert(conn2.ExecuteScalar("SELECT COUNT(*) FROM alerts WHERE lid = 5") == "1", "reopen_trg_no_temp_alert");
+            Program.Assert(conn2.ExecuteScalar("PRAGMA integrity_check") == "ok", "reopen_integrity_ok");
+        } finally {
+            conn2.Close();
+        }
+    }
+
+    public static int Main(string[] args) {
+        string dir = "/tmp/cube_r18_triggers_test";
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        try {
+            Program.TestDdlTempAndSqliteMaster(dir);
+            Program.TestInsertTriggersWhenAndRaise(dir);
+            Program.TestUpdateOfAndDeleteTriggers(dir);
+            Program.TestChainedTriggersTxSavepointRecursionAndReopen(dir);
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+        Console.WriteLine("cube_triggers: passed=" + Convert.ToString(Program.passed) + " failed=" + Convert.ToString(Program.failed));
+        return Program.failed == 0 ? 0 : 1;
+    }
+}

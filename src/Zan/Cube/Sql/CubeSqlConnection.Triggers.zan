@@ -1,0 +1,633 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// SQLite 兼容触发器引擎：CREATE/DROP TRIGGER、OLD/NEW 替换、WHEN 过滤、RAISE(ABORT/ROLLBACK/FAIL/IGNORE) 与原子递归执行
+public partial class CubeSqlConnection {
+    private static const int MAX_TRIGGER_DEPTH = 32;
+    private static const int TRIGGER_RESULT_OK = 0;
+    private static const int TRIGGER_RESULT_IGNORE = 1;
+
+    private static bool IsTriggerDdl(string sql) {
+        if (sql == null || sql.Length == 0) { return false; }
+        string u = CubeSqlAdvanced.AsciiUpper(CubeSqlAdvanced.TrimSql(sql));
+        return u.StartsWith("CREATE TRIGGER ")
+            || u.StartsWith("CREATE TEMP TRIGGER ")
+            || u.StartsWith("CREATE TEMPORARY TRIGGER ")
+            || u.StartsWith("DROP TRIGGER ");
+    }
+
+    internal static void CleanupTriggersForTableStatic(ZanDatabase d, string tableName) {
+        if (d.kv == null) { return; }
+        string raw = d.kv!.Get("__sql_triggers:" + tableName);
+        if (raw != null && raw.Length > 0) {
+            List<CubeSqlTriggerDef> defs = CubeSqlTriggerDef.DecodeList(raw);
+            for (int i = 0; i < defs.Count; i = i + 1) {
+                d.kv!.Delete("__sql_trigger_idx:" + CubeSqlParser.AsciiLower(defs[i].name));
+            }
+            d.kv!.Delete("__sql_triggers:" + tableName);
+        }
+    }
+
+    private void CleanupTempTriggersForTableLocked(string tableName) {
+        Dict<string, CubeSqlTriggerDef>? tt = this.tempTriggers;
+        if (tt == null || tt.Count == 0) { return; }
+        string tblLow = CubeSqlParser.AsciiLower(tableName);
+        List<string> toRemove = new List<string>();
+        foreach (string k in tt) {
+            if (CubeSqlParser.AsciiLower(tt[k].tableName) == tblLow) {
+                toRemove.Add(k);
+            }
+        }
+        for (int i = 0; i < toRemove.Count; i = i + 1) {
+            tt.Remove(toRemove[i]);
+        }
+    }
+
+    private List<CubeSqlTriggerDef> GetTableTriggersLocked(string tableName) {
+        List<CubeSqlTriggerDef> cached;
+        if (this.triggerCache.TryGetValue(tableName, out cached)) {
+            return cached;
+        }
+        List<CubeSqlTriggerDef> list = new List<CubeSqlTriggerDef>();
+        ZanDatabase? d = this.db;
+        if (d != null && d.kv != null) {
+            string raw = d.kv!.Get("__sql_triggers:" + tableName);
+            if (raw != null && raw.Length > 0) {
+                List<CubeSqlTriggerDef> persisted = CubeSqlTriggerDef.DecodeList(raw);
+                for (int i = 0; i < persisted.Count; i = i + 1) { list.Add(persisted[i]); }
+            }
+        }
+        Dict<string, CubeSqlTriggerDef>? tt = this.tempTriggers;
+        if (tt != null && tt.Count > 0) {
+            string tblLow = CubeSqlParser.AsciiLower(tableName);
+            foreach (string k in tt) {
+                CubeSqlTriggerDef td = tt[k];
+                if (CubeSqlParser.AsciiLower(td.tableName) == tblLow) {
+                    list.Add(td);
+                }
+            }
+        }
+        this.triggerCache[tableName] = list;
+        return list;
+    }
+
+    private bool HasTriggersForTableLocked(string tableName, int eventKind) {
+        List<CubeSqlTriggerDef> trs = this.GetTableTriggersLocked(tableName);
+        for (int i = 0; i < trs.Count; i = i + 1) {
+            if (trs[i].eventKind == eventKind) { return true; }
+        }
+        return false;
+    }
+
+    internal List<CubeSqlTriggerDef> ListAllTriggersLocked() {
+        List<CubeSqlTriggerDef> all = new List<CubeSqlTriggerDef>();
+        ZanDatabase? d = this.db;
+        if (d != null && d.kv != null) {
+            List<KvEntry> entries = new List<KvEntry>();
+            int n = d.kv!.ScanPrefix("__sql_triggers:", 0, entries);
+            string pfx = "__sql_triggers:";
+            for (int i = 0; i < n && i < entries.Count; i = i + 1) {
+                string k = entries[i].key;
+                if (k.Length <= pfx.Length) { continue; }
+                string tname = k.Substring(pfx.Length);
+                if (this.IsTableDroppedInTxLocked(tname)) { continue; }
+                List<CubeSqlTriggerDef> defs = CubeSqlTriggerDef.DecodeList(entries[i].val);
+                for (int j = 0; j < defs.Count; j = j + 1) { all.Add(defs[j]); }
+            }
+        }
+        Dict<string, CubeSqlTriggerDef>? tt = this.tempTriggers;
+        if (tt != null && tt.Count > 0) {
+            foreach (string k in tt) {
+                CubeSqlTriggerDef td = tt[k];
+                if (!this.IsTableDroppedInTxLocked(td.tableName)) {
+                    all.Add(td);
+                }
+            }
+        }
+        return all;
+    }
+
+    internal bool TryExecuteTriggerDdlLocked(string stmt) {
+        if (!CubeSqlConnection.IsTriggerDdl(stmt)) { return false; }
+        this.SyncSharedMetaCacheLocked();
+        string s = CubeSqlAdvanced.TrimSql(stmt);
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(s);
+        if (toks.Count < 3) { return false; }
+
+        if (toks[0].upper == "DROP" && toks[1].upper == "TRIGGER") {
+            this.ExecDropTriggerLocked(toks);
+            return true;
+        }
+        if (toks[0].upper == "CREATE") {
+            this.ExecCreateTriggerLocked(s, toks);
+            return true;
+        }
+        return false;
+    }
+
+    private void ExecDropTriggerLocked(List<CubeAdvToken> toks) {
+        int idx = 2;
+        bool ifExists = false;
+        if (idx + 1 < toks.Count && toks[idx].upper == "IF" && toks[idx + 1].upper == "EXISTS") {
+            ifExists = true;
+            idx = idx + 2;
+        }
+        if (idx >= toks.Count) {
+            throw new DbException("DROP TRIGGER missing trigger name", 1, DbProvider.SQLite);
+        }
+        string trName = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+        string trLow = CubeSqlParser.AsciiLower(trName);
+        bool removed = false;
+
+        Dict<string, CubeSqlTriggerDef>? tt = this.tempTriggers;
+        if (tt != null) {
+            CubeSqlTriggerDef td;
+            if (tt.TryGetValue(trLow, out td)) {
+                tt.Remove(trLow);
+                this.triggerCache.Remove(td.tableName);
+                removed = true;
+            }
+        }
+
+        if (!removed && this.db != null && this.db!.kv != null) {
+            string tname = this.db!.kv!.Get("__sql_trigger_idx:" + trLow);
+            if (tname != null && tname.Length > 0) {
+                string raw = this.db!.kv!.Get("__sql_triggers:" + tname);
+                List<CubeSqlTriggerDef> defs = CubeSqlTriggerDef.DecodeList(raw);
+                List<CubeSqlTriggerDef> kept = new List<CubeSqlTriggerDef>();
+                for (int i = 0; i < defs.Count; i = i + 1) {
+                    if (CubeSqlParser.AsciiLower(defs[i].name) != trLow) {
+                        kept.Add(defs[i]);
+                    }
+                }
+                if (kept.Count == 0) {
+                    this.db!.kv!.Delete("__sql_triggers:" + tname);
+                } else {
+                    this.db!.kv!.Put("__sql_triggers:" + tname, CubeSqlTriggerDef.EncodeList(kept));
+                }
+                this.db!.kv!.Delete("__sql_trigger_idx:" + trLow);
+                this.db!.kv!.Checkpoint();
+                this.triggerCache.Remove(tname);
+                this.BumpSharedMetaVersionLocked();
+                removed = true;
+            }
+        }
+
+        if (!removed && !ifExists) {
+            this.lastError = "no such trigger: " + trName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        this.planCache.Clear();
+    }
+
+    private void ExecCreateTriggerLocked(string rawSql, List<CubeAdvToken> toks) {
+        int idx = 1;
+        bool isTemp = false;
+        if (idx < toks.Count && (toks[idx].upper == "TEMP" || toks[idx].upper == "TEMPORARY")) {
+            isTemp = true;
+            idx = idx + 1;
+        }
+        if (idx >= toks.Count || toks[idx].upper != "TRIGGER") {
+            throw new DbException("expected TRIGGER after CREATE", 1, DbProvider.SQLite);
+        }
+        idx = idx + 1;
+        bool ifNotExists = false;
+        if (idx + 2 < toks.Count && toks[idx].upper == "IF" && toks[idx + 1].upper == "NOT" && toks[idx + 2].upper == "EXISTS") {
+            ifNotExists = true;
+            idx = idx + 3;
+        }
+        if (idx >= toks.Count) {
+            throw new DbException("CREATE TRIGGER missing trigger name", 1, DbProvider.SQLite);
+        }
+        string trName = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+        string trLow = CubeSqlParser.AsciiLower(trName);
+        idx = idx + 1;
+
+        int timing = CubeSqlTriggerDef.TIMING_BEFORE;
+        if (idx < toks.Count && toks[idx].upper == "BEFORE") {
+            timing = CubeSqlTriggerDef.TIMING_BEFORE;
+            idx = idx + 1;
+        } else if (idx < toks.Count && toks[idx].upper == "AFTER") {
+            timing = CubeSqlTriggerDef.TIMING_AFTER;
+            idx = idx + 1;
+        } else if (idx + 1 < toks.Count && toks[idx].upper == "INSTEAD" && toks[idx + 1].upper == "OF") {
+            throw new DbException("INSTEAD OF triggers are not supported", 1, DbProvider.SQLite);
+        }
+
+        if (idx >= toks.Count) {
+            throw new DbException("CREATE TRIGGER missing event (INSERT/UPDATE/DELETE)", 1, DbProvider.SQLite);
+        }
+        int eventKind = 0;
+        List<string> updateCols = new List<string>();
+        if (toks[idx].upper == "INSERT") {
+            eventKind = CubeSqlTriggerDef.EVENT_INSERT;
+            idx = idx + 1;
+        } else if (toks[idx].upper == "DELETE") {
+            eventKind = CubeSqlTriggerDef.EVENT_DELETE;
+            idx = idx + 1;
+        } else if (toks[idx].upper == "UPDATE") {
+            eventKind = CubeSqlTriggerDef.EVENT_UPDATE;
+            idx = idx + 1;
+            if (idx < toks.Count && toks[idx].upper == "OF") {
+                idx = idx + 1;
+                while (idx < toks.Count && toks[idx].upper != "ON") {
+                    updateCols.Add(CubeSqlAdvanced.UnquoteIdent(toks[idx].text));
+                    idx = idx + 1;
+                    if (idx < toks.Count && toks[idx].text == ",") { idx = idx + 1; }
+                    else { break; }
+                }
+                if (updateCols.Count == 0) {
+                    throw new DbException("CREATE TRIGGER UPDATE OF missing column list", 1, DbProvider.SQLite);
+                }
+            }
+        } else {
+            throw new DbException("CREATE TRIGGER expected INSERT, UPDATE, or DELETE", 1, DbProvider.SQLite);
+        }
+
+        if (idx >= toks.Count || toks[idx].upper != "ON") {
+            throw new DbException("CREATE TRIGGER expected ON", 1, DbProvider.SQLite);
+        }
+        idx = idx + 1;
+        if (idx >= toks.Count) {
+            throw new DbException("CREATE TRIGGER missing table name", 1, DbProvider.SQLite);
+        }
+        string tableName = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+        idx = idx + 1;
+
+        if (idx + 2 < toks.Count && toks[idx].upper == "FOR" && toks[idx + 1].upper == "EACH" && toks[idx + 2].upper == "ROW") {
+            idx = idx + 3;
+        }
+
+        // 查找 BEGIN 与匹配的末尾 END
+        int beginIdx = -1;
+        int whenIdx = -1;
+        int pDepth = 0;
+        for (int k = idx; k < toks.Count; k = k + 1) {
+            if (toks[k].isString) { continue; }
+            if (toks[k].text == "(") { pDepth = pDepth + 1; continue; }
+            if (toks[k].text == ")") { if (pDepth > 0) { pDepth = pDepth - 1; } continue; }
+            if (pDepth > 0) { continue; }
+            if (toks[k].upper == "WHEN" && whenIdx < 0) {
+                whenIdx = k;
+            } else if (toks[k].upper == "BEGIN") {
+                beginIdx = k;
+                break;
+            }
+        }
+        if (beginIdx < 0) {
+            throw new DbException("CREATE TRIGGER missing BEGIN", 1, DbProvider.SQLite);
+        }
+        int endIdx = -1;
+        for (int k = toks.Count - 1; k > beginIdx; k = k - 1) {
+            if (!toks[k].isString && toks[k].upper == "END") {
+                endIdx = k;
+                break;
+            }
+        }
+        if (endIdx < 0 || endIdx <= beginIdx) {
+            throw new DbException("CREATE TRIGGER missing END", 1, DbProvider.SQLite);
+        }
+
+        string whenExpr = "";
+        if (whenIdx >= 0 && whenIdx < beginIdx) {
+            whenExpr = CubeSqlAdvanced.TrimSql(rawSql.Substring(toks[whenIdx].end, toks[beginIdx].start - toks[whenIdx].end));
+        }
+
+        string bodyRaw = rawSql.Substring(toks[beginIdx].end, toks[endIdx].start - toks[beginIdx].end).Trim();
+        List<string> bodyStmts = CubeSqlParser.SplitStatements(bodyRaw);
+        if (bodyStmts.Count == 0) {
+            throw new DbException("CREATE TRIGGER body cannot be empty", 1, DbProvider.SQLite);
+        }
+
+        // 校验表和列存在
+        if (!this.TableExistsLocked(tableName)) {
+            this.lastError = "no such table: " + tableName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        RecordTable rt = this.RequireTableLocked(tableName);
+        RecordSchema schema = rt.Schema();
+        for (int c = 0; c < updateCols.Count; c = c + 1) {
+            if (schema.FindColumn(updateCols[c]) == null) {
+                this.lastError = "no such column: " + updateCols[c];
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+        }
+
+        // 检查重名触发器
+        bool exists = false;
+        if (this.tempTriggers != null && this.tempTriggers!.ContainsKey(trLow)) {
+            exists = true;
+        }
+        if (!exists && this.db != null && this.db!.kv != null) {
+            string exTbl = this.db!.kv!.Get("__sql_trigger_idx:" + trLow);
+            if (exTbl != null && exTbl.Length > 0) { exists = true; }
+        }
+        if (exists) {
+            if (ifNotExists) { return; }
+            this.lastError = "trigger " + trName + " already exists";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        CubeSqlTriggerDef def = new CubeSqlTriggerDef(
+            trName, tableName, timing, eventKind, updateCols, whenExpr, bodyStmts, rawSql, isTemp);
+
+        if (isTemp) {
+            if (this.tempTriggers == null) {
+                this.tempTriggers = new Dict<string, CubeSqlTriggerDef>();
+            }
+            this.tempTriggers![trLow] = def;
+            this.triggerCache.Remove(tableName);
+        } else {
+            string existingRaw = this.db!.kv!.Get("__sql_triggers:" + tableName);
+            List<CubeSqlTriggerDef> defs = CubeSqlTriggerDef.DecodeList(existingRaw);
+            defs.Add(def);
+            this.db!.kv!.Put("__sql_triggers:" + tableName, CubeSqlTriggerDef.EncodeList(defs));
+            this.db!.kv!.Put("__sql_trigger_idx:" + trLow, tableName);
+            this.db!.kv!.Checkpoint();
+            this.triggerCache.Remove(tableName);
+            this.BumpSharedMetaVersionLocked();
+        }
+        this.planCache.Clear();
+    }
+
+    private static string FormatRowColSqlLiteral(RecordRow row, RecordColumn col) {
+        if (row.IsNullCol(col.colIndex)) { return "NULL"; }
+        int dt = col.dataType;
+        if (dt == RecordDataType.Int64) { return Convert.ToString(row.GetInt64Fast(col)); }
+        if (dt == RecordDataType.Int32) { return Convert.ToString(row.GetInt32Fast(col)); }
+        if (dt == RecordDataType.Bool) { return row.GetBool(col.name) ? "1" : "0"; }
+        if (dt == RecordDataType.Float64) { return Convert.ToString(row.GetFloat64(col.name)); }
+        if (dt == RecordDataType.Float32) { return Convert.ToString((double)row.GetFloat32(col.name)); }
+        string sv = row.GetStr(col.name);
+        return "'" + sv.Replace("'", "''") + "'";
+    }
+
+    private static string FormatRowColMemVal(RecordRow row, RecordColumn col) {
+        if (row.IsNullCol(col.colIndex)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+        int dt = col.dataType;
+        if (dt == RecordDataType.Int64) { return Convert.ToString(row.GetInt64Fast(col)); }
+        if (dt == RecordDataType.Int32) { return Convert.ToString(row.GetInt32Fast(col)); }
+        if (dt == RecordDataType.Bool) { return row.GetBool(col.name) ? "1" : "0"; }
+        if (dt == RecordDataType.Float64) { return Convert.ToString(row.GetFloat64(col.name)); }
+        if (dt == RecordDataType.Float32) { return Convert.ToString((double)row.GetFloat32(col.name)); }
+        return row.GetStr(col.name);
+    }
+
+    private static CubeSqlMemTable BuildTriggerEnvTable(RecordRow? oldRow, RecordRow? newRow, int rowId, RecordSchema schema) {
+        CubeSqlMemTable mt = new CubeSqlMemTable();
+        List<string> r = new List<string>();
+        if (oldRow != null) {
+            mt.cols.Add("OLD.rowid");
+            r.Add(Convert.ToString(rowId));
+            for (int i = 0; i < schema.columns.Count; i = i + 1) {
+                RecordColumn col = schema.columns[i];
+                mt.cols.Add("OLD." + col.name);
+                r.Add(CubeSqlConnection.FormatRowColMemVal(oldRow, col));
+            }
+        }
+        if (newRow != null) {
+            mt.cols.Add("NEW.rowid");
+            r.Add(Convert.ToString(rowId));
+            for (int i = 0; i < schema.columns.Count; i = i + 1) {
+                RecordColumn col = schema.columns[i];
+                mt.cols.Add("NEW." + col.name);
+                r.Add(CubeSqlConnection.FormatRowColMemVal(newRow, col));
+            }
+        }
+        mt.rows.Add(r);
+        return mt;
+    }
+
+    private static string SubstituteTriggerRefs(string stmt, RecordRow? oldRow, RecordRow? newRow, int rowId, RecordSchema schema) {
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(stmt);
+        if (toks.Count < 3) { return stmt; }
+        StringBuilder sb = new StringBuilder();
+        int lastPos = 0;
+        int i = 0;
+        while (i < toks.Count) {
+            if (i + 2 < toks.Count && !toks[i].isString && toks[i + 1].text == "." && !toks[i + 2].isString) {
+                string q = toks[i].upper;
+                if (q == "OLD" || q == "NEW") {
+                    RecordRow? srcRow = q == "OLD" ? oldRow : newRow;
+                    if (srcRow == null) {
+                        throw new DbException("no such column: " + toks[i].text + "." + toks[i + 2].text, 1, DbProvider.SQLite);
+                    }
+                    string colName = toks[i + 2].text;
+                    string lit = "NULL";
+                    RecordColumn? col = schema.FindColumn(colName);
+                    if (col != null) {
+                        lit = CubeSqlConnection.FormatRowColSqlLiteral(srcRow, col);
+                    } else if (CubeSqlParser.AsciiLower(colName) == "rowid") {
+                        lit = Convert.ToString(rowId);
+                    } else {
+                        throw new DbException("no such column: " + toks[i].text + "." + colName, 1, DbProvider.SQLite);
+                    }
+                    sb.Append(stmt.Substring(lastPos, toks[i].start - lastPos));
+                    sb.Append(lit);
+                    lastPos = toks[i + 2].end;
+                    i = i + 3;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        if (lastPos == 0) { return stmt; }
+        sb.Append(stmt.Substring(lastPos));
+        return sb.ToString();
+    }
+
+    // 处理触发器体内的 SELECT RAISE(...) 或 SELECT CASE WHEN ... THEN RAISE(...) [ELSE ...] END
+    // 返回：0=未触发 RAISE（继续普通执行或已处理无异常），1=触发 RAISE(IGNORE)，异常=触发 RAISE(ABORT/ROLLBACK/FAIL)
+    private int EvalTriggerRaiseStmtLocked(string stmt, CubeSqlMemTable envTbl, out bool handled) {
+        handled = false;
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(stmt);
+        if (toks.Count < 4 || toks[0].upper != "SELECT") { return 0; }
+        bool hasRaise = false;
+        for (int i = 1; i < toks.Count; i = i + 1) {
+            if (!toks[i].isString && toks[i].upper == "RAISE" && i + 1 < toks.Count && toks[i + 1].text == "(") {
+                hasRaise = true;
+                break;
+            }
+        }
+        if (!hasRaise) { return 0; }
+        handled = true;
+
+        // 1. 直接 SELECT RAISE(...)
+        if (toks[1].upper == "RAISE" && toks[2].text == "(") {
+            return this.ExecuteRaiseCallLocked(stmt, toks, 1);
+        }
+
+        // 2. SELECT CASE WHEN <cond> THEN <expr> [WHEN ... THEN ...] [ELSE <expr>] END
+        if (toks[1].upper == "CASE") {
+            int depth = 0;
+            int subCase = 0;
+            List<int> whenIdxs = new List<int>();
+            List<int> thenIdxs = new List<int>();
+            int elseIdx = -1;
+            int endIdx = toks.Count - 1;
+            for (int i = 2; i < toks.Count; i = i + 1) {
+                if (toks[i].isString) { continue; }
+                if (toks[i].text == "(") { depth = depth + 1; continue; }
+                if (toks[i].text == ")") { if (depth > 0) { depth = depth - 1; } continue; }
+                if (depth > 0) { continue; }
+                string u = toks[i].upper;
+                if (u == "CASE") { subCase = subCase + 1; continue; }
+                if (u == "END") {
+                    if (subCase > 0) { subCase = subCase - 1; continue; }
+                    endIdx = i;
+                    break;
+                }
+                if (subCase > 0) { continue; }
+                if (u == "WHEN") { whenIdxs.Add(i); }
+                else if (u == "THEN") { thenIdxs.Add(i); }
+                else if (u == "ELSE") { elseIdx = i; }
+            }
+            for (int w = 0; w < whenIdxs.Count && w < thenIdxs.Count; w = w + 1) {
+                int wPos = whenIdxs[w];
+                int tPos = thenIdxs[w];
+                int nextPos = (w + 1 < whenIdxs.Count) ? whenIdxs[w + 1] : (elseIdx >= 0 ? elseIdx : endIdx);
+                string condSql = CubeSqlAdvanced.TrimSql(stmt.Substring(toks[wPos].end, toks[tPos].start - toks[wPos].end));
+                if (CubeSqlAdvanced.EvalCond(condSql, envTbl, envTbl.rows[0])) {
+                    string thenSql = CubeSqlAdvanced.TrimSql(stmt.Substring(toks[tPos].end, toks[nextPos].start - toks[tPos].end));
+                    List<CubeAdvToken> ttoks = CubeSqlAdvanced.Tokenize(thenSql);
+                    if (ttoks.Count >= 3 && ttoks[0].upper == "RAISE" && ttoks[1].text == "(") {
+                        return this.ExecuteRaiseCallLocked(thenSql, ttoks, 0);
+                    }
+                    return 0;
+                }
+            }
+            if (elseIdx >= 0 && elseIdx < endIdx) {
+                string elseSql = CubeSqlAdvanced.TrimSql(stmt.Substring(toks[elseIdx].end, toks[endIdx].start - toks[elseIdx].end));
+                List<CubeAdvToken> etoks = CubeSqlAdvanced.Tokenize(elseSql);
+                if (etoks.Count >= 3 && etoks[0].upper == "RAISE" && etoks[1].text == "(") {
+                    return this.ExecuteRaiseCallLocked(elseSql, etoks, 0);
+                }
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    private int ExecuteRaiseCallLocked(string src, List<CubeAdvToken> toks, int raiseIdx) {
+        int openP = raiseIdx + 1;
+        int closeP = CubeSqlAdvanced.FindMatchingParen(toks, openP);
+        if (closeP < 0) {
+            throw new DbException("syntax error in RAISE()", 1, DbProvider.SQLite);
+        }
+        string inner = CubeSqlAdvanced.TrimSql(src.Substring(toks[openP].end, toks[closeP].start - toks[openP].end));
+        List<string> args = CubeSqlAdvanced.SplitTopLevelCommas(inner);
+        if (args.Count == 0) {
+            throw new DbException("RAISE() requires an action argument", 1, DbProvider.SQLite);
+        }
+        string action = CubeSqlAdvanced.AsciiUpper(CubeSqlAdvanced.TrimSql(args[0]));
+        if (action == "IGNORE") {
+            return CubeSqlConnection.TRIGGER_RESULT_IGNORE;
+        }
+        string msg = "trigger raised " + action;
+        if (args.Count >= 2) {
+            string rawMsg = CubeSqlAdvanced.TrimSql(args[1]);
+            if (rawMsg.Length >= 2 && rawMsg[0] == '\'' && rawMsg[rawMsg.Length - 1] == '\'') {
+                msg = rawMsg.Substring(1, rawMsg.Length - 2).Replace("''", "'");
+            } else {
+                msg = rawMsg;
+            }
+        }
+        if (action == "ABORT" || action == "ROLLBACK" || action == "FAIL") {
+            this.lastError = msg;
+            throw new DbException(msg, 19, DbProvider.SQLite);
+        }
+        throw new DbException("unsupported RAISE action: " + action, 1, DbProvider.SQLite);
+    }
+
+    private int FireTriggersLocked(
+        string tableName, int timing, int eventKind,
+        RecordRow? oldRow, RecordRow? newRow, int rowId,
+        RecordSchema schema, CubeDbTx tx, bool holdingCommitLock) {
+        List<CubeSqlTriggerDef> trs = this.GetTableTriggersLocked(tableName);
+        if (trs.Count == 0) { return CubeSqlConnection.TRIGGER_RESULT_OK; }
+
+        bool anyMatch = false;
+        for (int i = 0; i < trs.Count; i = i + 1) {
+            if (trs[i].timing == timing && trs[i].eventKind == eventKind) { anyMatch = true; break; }
+        }
+        if (!anyMatch) { return CubeSqlConnection.TRIGGER_RESULT_OK; }
+
+        if (this.triggerDepth >= CubeSqlConnection.MAX_TRIGGER_DEPTH) {
+            this.lastError = "too many levels of trigger recursion";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        CubeSqlMemTable? envTbl = null;
+
+        for (int i = 0; i < trs.Count; i = i + 1) {
+            CubeSqlTriggerDef tr = trs[i];
+            if (tr.timing != timing || tr.eventKind != eventKind) { continue; }
+
+            // UPDATE OF col1, col2 过滤：仅当列值发生变化时触发
+            if (eventKind == CubeSqlTriggerDef.EVENT_UPDATE && tr.updateCols.Count > 0 && oldRow != null && newRow != null) {
+                bool colChanged = false;
+                for (int c = 0; c < tr.updateCols.Count; c = c + 1) {
+                    RecordColumn? rc = schema.FindColumn(tr.updateCols[c]);
+                    if (rc != null && !CubeSqlConnection.RowColEquals(oldRow, newRow, rc)) {
+                        colChanged = true;
+                        break;
+                    }
+                }
+                if (!colChanged) { continue; }
+            }
+
+            if (tr.whenExpr.Length > 0) {
+                if (envTbl == null) { envTbl = CubeSqlConnection.BuildTriggerEnvTable(oldRow, newRow, rowId, schema); }
+                if (!CubeSqlAdvanced.EvalCond(tr.whenExpr, envTbl!, envTbl!.rows[0])) {
+                    continue;
+                }
+            }
+
+            // 执行触发器体内的每条语句（共享同一个 CubeDbTx，支持嵌套触发与原子回滚）
+            this.triggerDepth = this.triggerDepth + 1;
+            bool prevInTxn = this.inTxn;
+            CubeDbTx? prevActiveTx = this.activeTx;
+            bool prevActiveTxHasOps = this.activeTxHasOps;
+            int prevLastChanges = this.lastChanges;
+            long prevLastInsertId = this.lastInsertId;
+            DbResult? prevLastReturning = this.lastReturningResult;
+            bool prevHoldingLock = this.triggerHoldingCommitLock;
+            try {
+                this.inTxn = true;
+                this.activeTx = tx;
+                this.activeTxHasOps = true;
+                this.triggerHoldingCommitLock = holdingCommitLock;
+
+                for (int b = 0; b < tr.bodyStmts.Count; b = b + 1) {
+                    string rawBodyStmt = tr.bodyStmts[b];
+                    if (rawBodyStmt.Length == 0) { continue; }
+                    if (envTbl == null) { envTbl = CubeSqlConnection.BuildTriggerEnvTable(oldRow, newRow, rowId, schema); }
+                    bool raiseHandled = false;
+                    int raiseRes = this.EvalTriggerRaiseStmtLocked(rawBodyStmt, envTbl!, out raiseHandled);
+                    if (raiseHandled) {
+                        if (raiseRes == CubeSqlConnection.TRIGGER_RESULT_IGNORE) {
+                            return CubeSqlConnection.TRIGGER_RESULT_IGNORE;
+                        }
+                        continue;
+                    }
+                    string substSql = CubeSqlConnection.SubstituteTriggerRefs(rawBodyStmt, oldRow, newRow, rowId, schema);
+                    CubeSqlPlan bodyPlan = CubeSqlParser.ParseSingle(substSql);
+                    int _affected = this.ExecutePlanLocked(bodyPlan, new DbParams());
+                }
+            } finally {
+                this.inTxn = prevInTxn;
+                this.activeTx = prevActiveTx;
+                this.activeTxHasOps = prevActiveTxHasOps;
+                this.lastChanges = prevLastChanges;
+                this.lastInsertId = prevLastInsertId;
+                this.lastReturningResult = prevLastReturning;
+                this.triggerHoldingCommitLock = prevHoldingLock;
+                this.triggerDepth = this.triggerDepth - 1;
+            }
+        }
+        return CubeSqlConnection.TRIGGER_RESULT_OK;
+    }
+}
