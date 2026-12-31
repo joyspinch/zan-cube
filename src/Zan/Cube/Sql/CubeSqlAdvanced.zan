@@ -135,13 +135,20 @@ internal static class CubeSqlAdvanced {
 
     public static string AsciiUpper(string s) {
         if (s == null || s.Length == 0) { return ""; }
-        string outS = "";
-        for (int i = 0; i < s.Length; i = i + 1) {
-            int ch = (int)s[i];
-            if (ch >= 97 && ch <= 122) { ch = ch - 32; }
-            outS = outS + Convert.ToChar(ch);
+        StringBuilder sb = new StringBuilder();
+        int segStart = 0;
+        int n = s.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int ch = (int)s[i] & 255;
+            if (ch >= 97 && ch <= 122) {
+                if (i > segStart) { sb.Append(s.Substring(segStart, i - segStart)); }
+                sb.Append(Convert.ToChar(ch - 32));
+                segStart = i + 1;
+            }
         }
-        return outS;
+        if (segStart == 0) { return s; }
+        if (segStart < n) { sb.Append(s.Substring(segStart, n - segStart)); }
+        return sb.ToString();
     }
 
     public static string TrimSql(string s) {
@@ -185,22 +192,36 @@ internal static class CubeSqlAdvanced {
             if (c == '\'') {
                 int st = i;
                 i = i + 1;
-                string val = "";
+                int segStart = i;
+                StringBuilder? sb = null;
                 while (i < n) {
                     if (sql[i] == '\'') {
                         if (i + 1 < n && sql[i + 1] == '\'') {
-                            val = val + "'";
+                            if (sb == null) { sb = new StringBuilder(); }
+                            if (i > segStart) { sb.Append(sql.Substring(segStart, i - segStart)); }
+                            sb.Append("'");
                             i = i + 2;
+                            segStart = i;
                         } else {
+                            int endPos = i;
                             i = i + 1;
+                            string val = sb != null
+                                ? (sb.ToString() + (endPos > segStart ? sql.Substring(segStart, endPos - segStart) : ""))
+                                : sql.Substring(segStart, endPos - segStart);
+                            toks.Add(new CubeAdvToken(val, st, i, true, false));
+                            segStart = -1;
                             break;
                         }
                     } else {
-                        val = val + sql[i];
                         i = i + 1;
                     }
                 }
-                toks.Add(new CubeAdvToken(val, st, i, true, false));
+                if (segStart >= 0) {
+                    string val = sb != null
+                        ? (sb.ToString() + (i > segStart ? sql.Substring(segStart, i - segStart) : ""))
+                        : sql.Substring(segStart, i - segStart);
+                    toks.Add(new CubeAdvToken(val, st, i, true, false));
+                }
                 continue;
             }
             // 引号标识符 "..." / `...`
@@ -208,11 +229,11 @@ internal static class CubeSqlAdvanced {
                 char q = c;
                 int st = i;
                 i = i + 1;
-                string val = "";
+                int valStart = i;
                 while (i < n && sql[i] != q) {
-                    val = val + sql[i];
                     i = i + 1;
                 }
+                string val = sql.Substring(valStart, i - valStart);
                 if (i < n) { i = i + 1; }
                 toks.Add(new CubeAdvToken(val, st, i, false, true));
                 continue;
@@ -346,17 +367,16 @@ internal static class CubeSqlAdvanced {
 
     public static string BindParamsIntoSql(string sql, DbParams prms) {
         if (prms == null || prms.Count() == 0 || sql.IndexOf("?") < 0) { return sql; }
-        string outS = "";
+        StringBuilder sb = new StringBuilder();
+        int segStart = 0;
         int pIdx = 0;
         bool inStr = false;
         int n = sql.Length;
         for (int i = 0; i < n; i = i + 1) {
             char c = sql[i];
             if (inStr) {
-                outS = outS + c;
                 if (c == '\'') {
                     if (i + 1 < n && sql[i + 1] == '\'') {
-                        outS = outS + "'";
                         i = i + 1;
                     } else {
                         inStr = false;
@@ -366,28 +386,31 @@ internal static class CubeSqlAdvanced {
             }
             if (c == '\'') {
                 inStr = true;
-                outS = outS + c;
                 continue;
             }
             if (c == '?' && pIdx < prms.Count()) {
+                if (i > segStart) { sb.Append(sql.Substring(segStart, i - segStart)); }
                 int curIdx = pIdx;
                 pIdx = pIdx + 1;
                 int kind = prms.KindAt(curIdx);
                 if (kind == DbParams.KindNull) {
-                    outS = outS + "NULL";
+                    sb.Append("NULL");
                 } else if (kind == DbParams.KindInt) {
-                    outS = outS + Convert.ToString(prms.IntAt(curIdx));
+                    sb.Append(Convert.ToString(prms.IntAt(curIdx)));
                 } else if (kind == DbParams.KindDouble) {
-                    outS = outS + Convert.ToString(prms.DoubleAt(curIdx));
+                    sb.Append(Convert.ToString(prms.DoubleAt(curIdx)));
                 } else {
                     string sv = prms.TextAt(curIdx);
-                    outS = outS + "'" + sv.Replace("'", "''") + "'";
+                    sb.Append("'");
+                    sb.Append(sv.Replace("'", "''"));
+                    sb.Append("'");
                 }
+                segStart = i + 1;
                 continue;
             }
-            outS = outS + c;
         }
-        return outS;
+        if (segStart < n) { sb.Append(sql.Substring(segStart, n - segStart)); }
+        return sb.ToString();
     }
 
     public static bool MatchLike(string text, string pat) {

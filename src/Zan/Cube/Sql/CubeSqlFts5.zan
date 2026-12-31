@@ -1,0 +1,1224 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// FTS5 虚拟表元数据
+internal class CubeFts5Meta {
+    public string tableName;
+    public List<string> cols;
+    public List<bool> unindexed;
+    public string tokenizer; // "unicode61" | "ascii" | "porter"
+    public string createSql;
+
+    public CubeFts5Meta(string tableName) {
+        this.tableName = tableName;
+        this.cols = new List<string>();
+        this.unindexed = new List<bool>();
+        this.tokenizer = "unicode61";
+        this.createSql = "";
+    }
+
+    public int FindColIndex(string name) {
+        string low = CubeSqlParser.AsciiLower(name);
+        for (int i = 0; i < this.cols.Count; i = i + 1) {
+            if (CubeSqlParser.AsciiLower(this.cols[i]) == low) { return i; }
+        }
+        return -1;
+    }
+}
+
+// 词元在原始文本中的精确位置跨度
+internal class CubeFts5TokenSpan {
+    public string term;
+    public int byteStart;
+    public int byteLen;
+    public int pos;
+
+    public CubeFts5TokenSpan(string term, int byteStart, int byteLen, int pos) {
+        this.term = term;
+        this.byteStart = byteStart;
+        this.byteLen = byteLen;
+        this.pos = pos;
+    }
+}
+
+// 倒排表中的单条出现记录
+internal class CubeFts5Posting {
+    public int docIdx;
+    public int colIdx;
+    public int pos;
+
+    public CubeFts5Posting(int docIdx, int colIdx, int pos) {
+        this.docIdx = docIdx;
+        this.colIdx = colIdx;
+        this.pos = pos;
+    }
+}
+
+// 单个文档在内存 FTS5 索引中的快照
+internal class CubeFts5Doc {
+    public int rowId;
+    public List<string> colTexts;
+    public List<List<CubeFts5TokenSpan>> colSpans;
+    public int totalIndexedTokens;
+
+    public CubeFts5Doc(int rowId) {
+        this.rowId = rowId;
+        this.colTexts = new List<string>();
+        this.colSpans = new List<List<CubeFts5TokenSpan>>();
+        this.totalIndexedTokens = 0;
+    }
+}
+
+// 内存 FTS5 倒排索引（按 writeVersion 惰性构建与缓存，事务内自动基于可见快照实时构建）
+internal class CubeFts5Index {
+    public int builtWriteVersion;
+    public CubeFts5Meta meta;
+    public List<CubeFts5Doc> docs;
+    public Dict<string, List<CubeFts5Posting>> postings;
+    public Dict<string, int> docFreq;
+    public double avgDocLen;
+
+    public CubeFts5Index(CubeFts5Meta meta, int writeVer) {
+        this.builtWriteVersion = writeVer;
+        this.meta = meta;
+        this.docs = new List<CubeFts5Doc>();
+        this.postings = new Dict<string, List<CubeFts5Posting>>();
+        this.docFreq = new Dict<string, int>();
+        this.avgDocLen = 1.0;
+    }
+}
+
+// FTS5 查询 AST 节点
+internal class CubeFts5QueryNode {
+    public static const int Q_TERM = 1;
+    public static const int Q_PREFIX = 2;
+    public static const int Q_PHRASE = 3;
+    public static const int Q_AND = 4;
+    public static const int Q_OR = 5;
+    public static const int Q_NOT = 6;
+    public static const int Q_NEAR = 7;
+
+    public int kind;
+    public string term;
+    public List<string>? terms;
+    public List<int>? colFilter;
+    public int nearDist;
+    public CubeFts5QueryNode? left;
+    public CubeFts5QueryNode? right;
+
+    public CubeFts5QueryNode(int kind) {
+        this.kind = kind;
+        this.term = "";
+        this.terms = null;
+        this.colFilter = null;
+        this.nearDist = 10;
+        this.left = null;
+        this.right = null;
+    }
+}
+
+// FTS5 分词器、查询解析器、BM25 打分与 highlight/snippet 引擎
+internal static class CubeFts5Engine {
+    public static string StemPorterLight(string w) {
+        int n = w.Length;
+        if (n <= 3) { return w; }
+        if (n > 4 && w.EndsWith("ies")) { return w.Substring(0, n - 3) + "y"; }
+        if (n > 5 && w.EndsWith("tion")) { return w.Substring(0, n - 4) + "t"; }
+        if (n > 5 && w.EndsWith("ment")) { return w.Substring(0, n - 4); }
+        if (n > 5 && w.EndsWith("ness")) { return w.Substring(0, n - 4); }
+        if (n > 5 && w.EndsWith("ing")) {
+            string stem = w.Substring(0, n - 3);
+            if (stem.Length >= 2 && stem[stem.Length - 1] == stem[stem.Length - 2]) {
+                stem = stem.Substring(0, stem.Length - 1);
+            }
+            return stem;
+        }
+        if (n > 4 && w.EndsWith("ed")) {
+            string stem = w.Substring(0, n - 2);
+            if (stem.Length >= 2 && stem[stem.Length - 1] == stem[stem.Length - 2]) {
+                stem = stem.Substring(0, stem.Length - 1);
+            }
+            return stem;
+        }
+        if (n > 4 && w.EndsWith("ly")) { return w.Substring(0, n - 2); }
+        if (n > 4 && w.EndsWith("es")) { return w.Substring(0, n - 2); }
+        if (n > 3 && w.EndsWith("s") && !w.EndsWith("ss")) { return w.Substring(0, n - 1); }
+        return w;
+    }
+
+    private static bool IsAsciiWordChar(int b) {
+        return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+    }
+
+    private static int Utf8CharLen(string s, int i) {
+        int b = (int)s[i] & 255;
+        if (b < 128) { return 1; }
+        if ((b & 224) == 192 && i + 1 < s.Length) { return 2; }
+        if ((b & 240) == 224 && i + 2 < s.Length) { return 3; }
+        if ((b & 248) == 240 && i + 3 < s.Length) { return 4; }
+        return 1;
+    }
+
+    public static List<CubeFts5TokenSpan> TokenizeText(string text, string tokenizer) {
+        List<CubeFts5TokenSpan> spans = new List<CubeFts5TokenSpan>();
+        if (text == null || text.Length == 0) { return spans; }
+        bool isPorter = tokenizer == "porter";
+        bool isAsciiOnly = tokenizer == "ascii";
+        int n = text.Length;
+        int i = 0;
+        int tokPos = 0;
+        while (i < n) {
+            int b = (int)text[i] & 255;
+            if (CubeFts5Engine.IsAsciiWordChar(b)) {
+                int st = i;
+                i = i + 1;
+                while (i < n && CubeFts5Engine.IsAsciiWordChar((int)text[i] & 255)) {
+                    i = i + 1;
+                }
+                string raw = CubeSqlParser.AsciiLower(text.Substring(st, i - st));
+                string term = isPorter ? CubeFts5Engine.StemPorterLight(raw) : raw;
+                spans.Add(new CubeFts5TokenSpan(term, st, i - st, tokPos));
+                tokPos = tokPos + 1;
+                continue;
+            }
+            if (!isAsciiOnly && b >= 128) {
+                int clen = CubeFts5Engine.Utf8CharLen(text, i);
+                // 3 字节及以上 UTF-8（含 CJK 汉字）按单字切分以支持中文精确/短语检索
+                if (clen >= 3) {
+                    string chTerm = text.Substring(i, clen);
+                    spans.Add(new CubeFts5TokenSpan(chTerm, i, clen, tokPos));
+                    tokPos = tokPos + 1;
+                    i = i + clen;
+                    continue;
+                }
+                // 2 字节拉丁扩展等连续合并为词
+                int st = i;
+                i = i + clen;
+                while (i < n && ((int)text[i] & 255) >= 128) {
+                    int cl2 = CubeFts5Engine.Utf8CharLen(text, i);
+                    if (cl2 >= 3) { break; }
+                    i = i + cl2;
+                }
+                string uTerm = text.Substring(st, i - st);
+                spans.Add(new CubeFts5TokenSpan(uTerm, st, i - st, tokPos));
+                tokPos = tokPos + 1;
+                continue;
+            }
+            i = i + 1;
+        }
+        return spans;
+    }
+
+    public static string NormalizeSingleTerm(string raw, string tokenizer) {
+        List<CubeFts5TokenSpan> sp = CubeFts5Engine.TokenizeText(raw, tokenizer);
+        if (sp.Count == 0) { return CubeSqlParser.AsciiLower(raw); }
+        return sp[0].term;
+    }
+
+    // ---- FTS5 查询词法与递归下降解析 ----
+
+    private static List<string> LexQuery(string q) {
+        List<string> toks = new List<string>();
+        if (q == null) { return toks; }
+        int n = q.Length;
+        int i = 0;
+        while (i < n) {
+            int c = (int)q[i] & 255;
+            if (c <= 32) { i = i + 1; continue; }
+            if (c == 34) { // "..."
+                int st = i;
+                i = i + 1;
+                StringBuilder sb = new StringBuilder();
+                sb.Append("\"");
+                while (i < n) {
+                    if (q[i] == '"') {
+                        if (i + 1 < n && q[i + 1] == '"') { sb.Append("\""); i = i + 2; }
+                        else { i = i + 1; break; }
+                    } else {
+                        sb.Append(q.Substring(i, 1));
+                        i = i + 1;
+                    }
+                }
+                sb.Append("\"");
+                toks.Add(sb.ToString());
+                continue;
+            }
+            if (c == 40 || c == 41 || c == 58 || c == 123 || c == 125 || c == 44) {
+                toks.Add(q.Substring(i, 1));
+                i = i + 1;
+                continue;
+            }
+            int st2 = i;
+            while (i < n) {
+                int c2 = (int)q[i] & 255;
+                if (c2 <= 32 || c2 == 40 || c2 == 41 || c2 == 58 || c2 == 123 || c2 == 125 || c2 == 44 || c2 == 34) {
+                    break;
+                }
+                i = i + 1;
+            }
+            toks.Add(q.Substring(st2, i - st2));
+        }
+        return toks;
+    }
+
+    public static CubeFts5QueryNode? ParseQuery(string queryStr, CubeFts5Meta meta) {
+        List<string> toks = CubeFts5Engine.LexQuery(queryStr);
+        if (toks.Count == 0) { return null; }
+        int pos = 0;
+        return CubeFts5Engine.ParseOr(toks, ref pos, meta, null);
+    }
+
+    private static CubeFts5QueryNode? ParseOr(List<string> toks, ref int pos, CubeFts5Meta meta, List<int>? colFilter) {
+        CubeFts5QueryNode? left = CubeFts5Engine.ParseAnd(toks, ref pos, meta, colFilter);
+        while (pos < toks.Count && toks[pos] == "OR") {
+            pos = pos + 1;
+            CubeFts5QueryNode? right = CubeFts5Engine.ParseAnd(toks, ref pos, meta, colFilter);
+            if (left == null) { left = right; }
+            else if (right != null) {
+                CubeFts5QueryNode node = new CubeFts5QueryNode(CubeFts5QueryNode.Q_OR);
+                node.left = left;
+                node.right = right;
+                left = node;
+            }
+        }
+        return left;
+    }
+
+    private static CubeFts5QueryNode? ParseAnd(List<string> toks, ref int pos, CubeFts5Meta meta, List<int>? colFilter) {
+        CubeFts5QueryNode? left = CubeFts5Engine.ParseNot(toks, ref pos, meta, colFilter);
+        while (pos < toks.Count) {
+            string t = toks[pos];
+            if (t == ")" || t == "OR") { break; }
+            if (t == "AND") { pos = pos + 1; }
+            CubeFts5QueryNode? right = CubeFts5Engine.ParseNot(toks, ref pos, meta, colFilter);
+            if (right == null) { break; }
+            if (left == null) { left = right; }
+            else {
+                CubeFts5QueryNode node = new CubeFts5QueryNode(CubeFts5QueryNode.Q_AND);
+                node.left = left;
+                node.right = right;
+                left = node;
+            }
+        }
+        return left;
+    }
+
+    private static CubeFts5QueryNode? ParseNot(List<string> toks, ref int pos, CubeFts5Meta meta, List<int>? colFilter) {
+        CubeFts5QueryNode? left = CubeFts5Engine.ParsePrimary(toks, ref pos, meta, colFilter);
+        while (pos < toks.Count && toks[pos] == "NOT") {
+            pos = pos + 1;
+            CubeFts5QueryNode? right = CubeFts5Engine.ParsePrimary(toks, ref pos, meta, colFilter);
+            if (left != null && right != null) {
+                CubeFts5QueryNode node = new CubeFts5QueryNode(CubeFts5QueryNode.Q_NOT);
+                node.left = left;
+                node.right = right;
+                left = node;
+            }
+        }
+        return left;
+    }
+
+    private static CubeFts5QueryNode? ParsePrimary(List<string> toks, ref int pos, CubeFts5Meta meta, List<int>? colFilter) {
+        if (pos >= toks.Count) { return null; }
+        string t = toks[pos];
+
+        // 括号分组 (...)
+        if (t == "(") {
+            pos = pos + 1;
+            CubeFts5QueryNode? inner = CubeFts5Engine.ParseOr(toks, ref pos, meta, colFilter);
+            if (pos < toks.Count && toks[pos] == ")") { pos = pos + 1; }
+            return inner;
+        }
+
+        // 多列过滤 {col1 col2} : expr
+        if (t == "{") {
+            pos = pos + 1;
+            List<int> cf = new List<int>();
+            while (pos < toks.Count && toks[pos] != "}") {
+                int ci = meta.FindColIndex(toks[pos]);
+                if (ci >= 0) { cf.Add(ci); }
+                pos = pos + 1;
+            }
+            if (pos < toks.Count && toks[pos] == "}") { pos = pos + 1; }
+            if (pos < toks.Count && toks[pos] == ":") { pos = pos + 1; }
+            return CubeFts5Engine.ParsePrimary(toks, ref pos, meta, cf);
+        }
+
+        // NEAR(t1 t2 [, dist])
+        if (t == "NEAR" && pos + 1 < toks.Count && toks[pos + 1] == "(") {
+            pos = pos + 2;
+            List<string> nterms = new List<string>();
+            int dist = 10;
+            while (pos < toks.Count && toks[pos] != ")") {
+                if (toks[pos] == ",") {
+                    pos = pos + 1;
+                    if (pos < toks.Count && toks[pos] != ")") {
+                        double dd = 10.0;
+                        if (CubeSqlAdvanced.TryParseDouble(toks[pos], out dd)) { dist = (int)dd; }
+                        pos = pos + 1;
+                    }
+                    continue;
+                }
+                string rawT = toks[pos];
+                if (rawT.Length >= 2 && rawT[0] == '"' && rawT[rawT.Length - 1] == '"') {
+                    rawT = rawT.Substring(1, rawT.Length - 2);
+                }
+                List<CubeFts5TokenSpan> sp = CubeFts5Engine.TokenizeText(rawT, meta.tokenizer);
+                for (int k = 0; k < sp.Count; k = k + 1) { nterms.Add(sp[k].term); }
+                pos = pos + 1;
+            }
+            if (pos < toks.Count && toks[pos] == ")") { pos = pos + 1; }
+            CubeFts5QueryNode nNode = new CubeFts5QueryNode(CubeFts5QueryNode.Q_NEAR);
+            nNode.terms = nterms;
+            nNode.nearDist = dist;
+            nNode.colFilter = colFilter;
+            return nNode;
+        }
+
+        // 单列过滤 col : expr
+        if (pos + 1 < toks.Count && toks[pos + 1] == ":") {
+            int ci = meta.FindColIndex(t);
+            List<int> cf = new List<int>();
+            if (ci >= 0) { cf.Add(ci); }
+            pos = pos + 2;
+            return CubeFts5Engine.ParsePrimary(toks, ref pos, meta, cf);
+        }
+
+        // 短语查询 "term1 term2 ..."
+        if (t.Length >= 2 && t[0] == '"' && t[t.Length - 1] == '"') {
+            pos = pos + 1;
+            string inner = t.Substring(1, t.Length - 2);
+            List<CubeFts5TokenSpan> sp = CubeFts5Engine.TokenizeText(inner, meta.tokenizer);
+            if (sp.Count == 0) { return null; }
+            if (sp.Count == 1) {
+                CubeFts5QueryNode tn = new CubeFts5QueryNode(CubeFts5QueryNode.Q_TERM);
+                tn.term = sp[0].term;
+                tn.colFilter = colFilter;
+                return tn;
+            }
+            CubeFts5QueryNode pn = new CubeFts5QueryNode(CubeFts5QueryNode.Q_PHRASE);
+            List<string> pts = new List<string>(sp.Count);
+            for (int k = 0; k < sp.Count; k = k + 1) { pts.Add(sp[k].term); }
+            pn.terms = pts;
+            pn.colFilter = colFilter;
+            return pn;
+        }
+
+        // 普通词元或前缀查询 term*
+        pos = pos + 1;
+        if (t.EndsWith("*") && t.Length > 1) {
+            string baseS = t.Substring(0, t.Length - 1);
+            CubeFts5QueryNode px = new CubeFts5QueryNode(CubeFts5QueryNode.Q_PREFIX);
+            px.term = CubeSqlParser.AsciiLower(baseS);
+            px.colFilter = colFilter;
+            return px;
+        }
+        List<CubeFts5TokenSpan> sp2 = CubeFts5Engine.TokenizeText(t, meta.tokenizer);
+        if (sp2.Count == 0) { return null; }
+        if (sp2.Count == 1) {
+            CubeFts5QueryNode tn2 = new CubeFts5QueryNode(CubeFts5QueryNode.Q_TERM);
+            tn2.term = sp2[0].term;
+            tn2.colFilter = colFilter;
+            return tn2;
+        }
+        // 如中文多字词自动转为短语匹配
+        CubeFts5QueryNode pn2 = new CubeFts5QueryNode(CubeFts5QueryNode.Q_PHRASE);
+        List<string> pts2 = new List<string>(sp2.Count);
+        for (int k = 0; k < sp2.Count; k = k + 1) { pts2.Add(sp2[k].term); }
+        pn2.terms = pts2;
+        pn2.colFilter = colFilter;
+        return pn2;
+    }
+
+    private static bool ColAllowed(List<int>? colFilter, int colIdx) {
+        if (colFilter == null) { return true; }
+        for (int i = 0; i < colFilter.Count; i = i + 1) {
+            if (colFilter[i] == colIdx) { return true; }
+        }
+        return false;
+    }
+
+    public static Dict<int, bool> EvalQueryDocs(CubeFts5QueryNode? node, CubeFts5Index idx) {
+        Dict<int, bool> res = new Dict<int, bool>();
+        if (node == null) { return res; }
+        int k = node.kind;
+        if (k == CubeFts5QueryNode.Q_TERM) {
+            List<CubeFts5Posting> plist;
+            if (idx.postings.TryGetValue(node.term, out plist)) {
+                for (int i = 0; i < plist.Count; i = i + 1) {
+                    if (CubeFts5Engine.ColAllowed(node.colFilter, plist[i].colIdx)) {
+                        res[plist[i].docIdx] = true;
+                    }
+                }
+            }
+            return res;
+        }
+        if (k == CubeFts5QueryNode.Q_PREFIX) {
+            string pfx = node.term;
+            foreach (string term in idx.postings) {
+                if (term.StartsWith(pfx)) {
+                    List<CubeFts5Posting> plist = idx.postings[term];
+                    for (int i = 0; i < plist.Count; i = i + 1) {
+                        if (CubeFts5Engine.ColAllowed(node.colFilter, plist[i].colIdx)) {
+                            res[plist[i].docIdx] = true;
+                        }
+                    }
+                }
+            }
+            return res;
+        }
+        if (k == CubeFts5QueryNode.Q_PHRASE && node.terms != null && node.terms!.Count > 0) {
+            List<string> terms = node.terms!;
+            List<CubeFts5Posting> p0;
+            if (!idx.postings.TryGetValue(terms[0], out p0)) { return res; }
+            for (int i = 0; i < p0.Count; i = i + 1) {
+                CubeFts5Posting cand = p0[i];
+                if (!CubeFts5Engine.ColAllowed(node.colFilter, cand.colIdx)) { continue; }
+                if (res.ContainsKey(cand.docIdx)) { continue; }
+                List<CubeFts5TokenSpan> spans = idx.docs[cand.docIdx].colSpans[cand.colIdx];
+                int basePos = cand.pos;
+                if (basePos + terms.Count > spans.Count) { continue; }
+                bool ok = true;
+                for (int t = 1; t < terms.Count; t = t + 1) {
+                    if (spans[basePos + t].term != terms[t]) { ok = false; break; }
+                }
+                if (ok) { res[cand.docIdx] = true; }
+            }
+            return res;
+        }
+        if (k == CubeFts5QueryNode.Q_NEAR && node.terms != null && node.terms!.Count >= 2) {
+            List<string> terms = node.terms!;
+            int maxDist = node.nearDist;
+            List<CubeFts5Posting> p0;
+            if (!idx.postings.TryGetValue(terms[0], out p0)) { return res; }
+            for (int i = 0; i < p0.Count; i = i + 1) {
+                CubeFts5Posting cand = p0[i];
+                if (!CubeFts5Engine.ColAllowed(node.colFilter, cand.colIdx)) { continue; }
+                if (res.ContainsKey(cand.docIdx)) { continue; }
+                List<CubeFts5TokenSpan> spans = idx.docs[cand.docIdx].colSpans[cand.colIdx];
+                int startP = cand.pos;
+                bool allNear = true;
+                for (int t = 1; t < terms.Count; t = t + 1) {
+                    bool foundT = false;
+                    int lo = startP - maxDist - 1;
+                    if (lo < 0) { lo = 0; }
+                    int hi = startP + maxDist + 1;
+                    if (hi >= spans.Count) { hi = spans.Count - 1; }
+                    for (int p = lo; p <= hi; p = p + 1) {
+                        if (spans[p].term == terms[t]) { foundT = true; break; }
+                    }
+                    if (!foundT) { allNear = false; break; }
+                }
+                if (allNear) { res[cand.docIdx] = true; }
+            }
+            return res;
+        }
+        if (k == CubeFts5QueryNode.Q_AND) {
+            Dict<int, bool> l = CubeFts5Engine.EvalQueryDocs(node.left, idx);
+            Dict<int, bool> r = CubeFts5Engine.EvalQueryDocs(node.right, idx);
+            foreach (int docIdx in l) {
+                if (r.ContainsKey(docIdx)) { res[docIdx] = true; }
+            }
+            return res;
+        }
+        if (k == CubeFts5QueryNode.Q_OR) {
+            Dict<int, bool> l = CubeFts5Engine.EvalQueryDocs(node.left, idx);
+            Dict<int, bool> r = CubeFts5Engine.EvalQueryDocs(node.right, idx);
+            foreach (int docIdx in l) { res[docIdx] = true; }
+            foreach (int docIdx in r) { res[docIdx] = true; }
+            return res;
+        }
+        if (k == CubeFts5QueryNode.Q_NOT) {
+            Dict<int, bool> l = CubeFts5Engine.EvalQueryDocs(node.left, idx);
+            Dict<int, bool> r = CubeFts5Engine.EvalQueryDocs(node.right, idx);
+            foreach (int docIdx in l) {
+                if (!r.ContainsKey(docIdx)) { res[docIdx] = true; }
+            }
+            return res;
+        }
+        return res;
+    }
+
+    public static void CollectQueryTerms(CubeFts5QueryNode? node, CubeFts5Index idx, List<string> outTerms, Dict<string, bool> seen) {
+        if (node == null) { return; }
+        int k = node.kind;
+        if (k == CubeFts5QueryNode.Q_TERM) {
+            if (!seen.ContainsKey(node.term)) { seen[node.term] = true; outTerms.Add(node.term); }
+            return;
+        }
+        if (k == CubeFts5QueryNode.Q_PREFIX) {
+            foreach (string t in idx.postings) {
+                if (t.StartsWith(node.term) && !seen.ContainsKey(t)) {
+                    seen[t] = true;
+                    outTerms.Add(t);
+                }
+            }
+            return;
+        }
+        if ((k == CubeFts5QueryNode.Q_PHRASE || k == CubeFts5QueryNode.Q_NEAR) && node.terms != null) {
+            for (int i = 0; i < node.terms!.Count; i = i + 1) {
+                string t = node.terms![i];
+                if (!seen.ContainsKey(t)) { seen[t] = true; outTerms.Add(t); }
+            }
+            return;
+        }
+        if (k == CubeFts5QueryNode.Q_AND || k == CubeFts5QueryNode.Q_OR) {
+            CubeFts5Engine.CollectQueryTerms(node.left, idx, outTerms, seen);
+            CubeFts5Engine.CollectQueryTerms(node.right, idx, outTerms, seen);
+            return;
+        }
+        if (k == CubeFts5QueryNode.Q_NOT) {
+            CubeFts5Engine.CollectQueryTerms(node.left, idx, outTerms, seen);
+        }
+    }
+
+    // Okapi BM25（遵循 SQLite FTS5 约定：返回负值，越负越相关，便于 ORDER BY rank ASC）
+    public static double ComputeBm25(CubeFts5Index idx, int docIdx, List<string> qTerms, List<double>? colWeights) {
+        if (qTerms.Count == 0 || idx.docs.Count == 0) { return 0.0; }
+        CubeFts5Doc doc = idx.docs[docIdx];
+        double nDocs = (double)idx.docs.Count;
+        double dl = (double)doc.totalIndexedTokens;
+        double avgdl = idx.avgDocLen > 0.0 ? idx.avgDocLen : 1.0;
+        double k1 = 1.2;
+        double b = 0.75;
+        double score = 0.0;
+        for (int qi = 0; qi < qTerms.Count; qi = qi + 1) {
+            string term = qTerms[qi];
+            int df = 0;
+            if (!idx.docFreq.TryGetValue(term, out df) || df <= 0) { continue; }
+            double tf = 0.0;
+            for (int c = 0; c < doc.colSpans.Count; c = c + 1) {
+                if (idx.meta.unindexed[c]) { continue; }
+                double w = (colWeights != null && c < colWeights.Count) ? colWeights[c] : 1.0;
+                if (w == 0.0) { continue; }
+                List<CubeFts5TokenSpan> spans = doc.colSpans[c];
+                int hits = 0;
+                for (int s = 0; s < spans.Count; s = s + 1) {
+                    if (spans[s].term == term) { hits = hits + 1; }
+                }
+                tf = tf + (double)hits * w;
+            }
+            if (tf <= 0.0) { continue; }
+            double idf = Math.Log((nDocs - (double)df + 0.5) / ((double)df + 0.5) + 1.0);
+            double denom = tf + k1 * (1.0 - b + b * (dl / avgdl));
+            score = score - (idf * ((tf * (k1 + 1.0)) / denom));
+        }
+        return score;
+    }
+
+    public static string ComputeHighlight(
+        CubeFts5Doc doc, int colIdx, string openTag, string closeTag, Dict<string, bool> termSet) {
+        if (colIdx < 0 || colIdx >= doc.colTexts.Count) { return ""; }
+        string text = doc.colTexts[colIdx];
+        List<CubeFts5TokenSpan> spans = doc.colSpans[colIdx];
+        StringBuilder sb = new StringBuilder();
+        int cursor = 0;
+        for (int i = 0; i < spans.Count; i = i + 1) {
+            CubeFts5TokenSpan sp = spans[i];
+            if (!termSet.ContainsKey(sp.term)) { continue; }
+            if (sp.byteStart < cursor) { continue; }
+            if (sp.byteStart > cursor) {
+                sb.Append(text.Substring(cursor, sp.byteStart - cursor));
+            }
+            sb.Append(openTag);
+            sb.Append(text.Substring(sp.byteStart, sp.byteLen));
+            sb.Append(closeTag);
+            cursor = sp.byteStart + sp.byteLen;
+        }
+        if (cursor < text.Length) {
+            sb.Append(text.Substring(cursor));
+        }
+        return sb.ToString();
+    }
+
+    public static string ComputeSnippet(
+        CubeFts5Doc doc, int colIdxReq, string openTag, string closeTag, string ellipsis, int maxTokens, Dict<string, bool> termSet) {
+        int colIdx = colIdxReq;
+        if (colIdx < 0) {
+            // colIdx == -1：自动选择命中词数最多的列
+            int bestCol = 0;
+            int bestHits = -1;
+            for (int c = 0; c < doc.colSpans.Count; c = c + 1) {
+                int h = 0;
+                List<CubeFts5TokenSpan> cs = doc.colSpans[c];
+                for (int s = 0; s < cs.Count; s = s + 1) {
+                    if (termSet.ContainsKey(cs[s].term)) { h = h + 1; }
+                }
+                if (h > bestHits) { bestHits = h; bestCol = c; }
+            }
+            colIdx = bestCol;
+        }
+        if (colIdx < 0 || colIdx >= doc.colTexts.Count) { return ""; }
+        string text = doc.colTexts[colIdx];
+        List<CubeFts5TokenSpan> spans = doc.colSpans[colIdx];
+        if (spans.Count == 0 || maxTokens <= 0) { return text; }
+        if (spans.Count <= maxTokens) {
+            return CubeFts5Engine.ComputeHighlight(doc, colIdx, openTag, closeTag, termSet);
+        }
+        // 滑动窗口寻找包含最多命中词的窗口 [bestStart, bestStart + maxTokens)
+        int bestStart = 0;
+        int bestScore = -1;
+        for (int s = 0; s <= spans.Count - maxTokens; s = s + 1) {
+            int sc = 0;
+            for (int k = 0; k < maxTokens; k = k + 1) {
+                if (termSet.ContainsKey(spans[s + k].term)) { sc = sc + 1; }
+            }
+            if (sc > bestScore) { bestScore = sc; bestStart = s; }
+        }
+        int endTok = bestStart + maxTokens - 1;
+        int winByteStart = spans[bestStart].byteStart;
+        int winByteEnd = spans[endTok].byteStart + spans[endTok].byteLen;
+        StringBuilder sb = new StringBuilder();
+        if (bestStart > 0) { sb.Append(ellipsis); }
+        int cursor = winByteStart;
+        for (int i = bestStart; i <= endTok; i = i + 1) {
+            CubeFts5TokenSpan sp = spans[i];
+            if (!termSet.ContainsKey(sp.term)) { continue; }
+            if (sp.byteStart > cursor) {
+                sb.Append(text.Substring(cursor, sp.byteStart - cursor));
+            }
+            sb.Append(openTag);
+            sb.Append(text.Substring(sp.byteStart, sp.byteLen));
+            sb.Append(closeTag);
+            cursor = sp.byteStart + sp.byteLen;
+        }
+        if (cursor < winByteEnd) {
+            sb.Append(text.Substring(cursor, winByteEnd - cursor));
+        }
+        if (endTok < spans.Count - 1) { sb.Append(ellipsis); }
+        return sb.ToString();
+    }
+}
+
+// CubeSqlConnection FTS5 虚拟表 DDL、索引构建与 MATCH 查询集成
+public partial class CubeSqlConnection {
+    private Dict<string, CubeFts5Meta>? fts5MetaCache;
+    private Dict<string, CubeFts5Index>? fts5IndexCache;
+
+    private CubeFts5Meta? GetFts5MetaLocked(string tableName) {
+        if (tableName == null || tableName.Length == 0) { return null; }
+        string low = CubeSqlParser.AsciiLower(tableName);
+        Dict<string, CubeFts5Meta>? mc = this.fts5MetaCache;
+        if (mc != null) {
+            CubeFts5Meta hit;
+            if (mc.TryGetValue(low, out hit)) { return hit; }
+        }
+        ZanDatabase? d = this.db;
+        if (d == null || d.kv == null) { return null; }
+        string raw = d.kv!.Get("__sql_fts5:" + low);
+        if (raw == null || raw.Length == 0) { return null; }
+        List<string> parts = raw.Split("\x1e");
+        if (parts.Count < 4) { return null; }
+        CubeFts5Meta meta = new CubeFts5Meta(parts[0]);
+        meta.tokenizer = parts[1];
+        meta.createSql = parts[2];
+        List<string> colEntries = parts[3].Split("\x1f");
+        for (int i = 0; i < colEntries.Count; i = i + 1) {
+            string ce = colEntries[i];
+            if (ce.Length == 0) { continue; }
+            if (ce.EndsWith(":U")) {
+                meta.cols.Add(ce.Substring(0, ce.Length - 2));
+                meta.unindexed.Add(true);
+            } else {
+                meta.cols.Add(ce);
+                meta.unindexed.Add(false);
+            }
+        }
+        if (this.fts5MetaCache == null) { this.fts5MetaCache = new Dict<string, CubeFts5Meta>(); }
+        this.fts5MetaCache![low] = meta;
+        return meta;
+    }
+
+    private void SaveFts5MetaLocked(CubeFts5Meta meta) {
+        string low = CubeSqlParser.AsciiLower(meta.tableName);
+        StringBuilder colsEnc = new StringBuilder();
+        for (int i = 0; i < meta.cols.Count; i = i + 1) {
+            if (i > 0) { colsEnc.Append("\x1f"); }
+            colsEnc.Append(meta.cols[i]);
+            if (meta.unindexed[i]) { colsEnc.Append(":U"); }
+        }
+        string enc = meta.tableName + "\x1e" + meta.tokenizer + "\x1e" + meta.createSql + "\x1e" + colsEnc.ToString();
+        this.db!.kv!.Put("__sql_fts5:" + low, enc);
+        if (this.fts5MetaCache == null) { this.fts5MetaCache = new Dict<string, CubeFts5Meta>(); }
+        this.fts5MetaCache![low] = meta;
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    internal void ClearFts5CacheForTableLocked(string name) {
+        string low = CubeSqlParser.AsciiLower(name);
+        if (this.fts5MetaCache != null) { this.fts5MetaCache!.Remove(low); }
+        if (this.fts5IndexCache != null) { this.fts5IndexCache!.Remove(low); }
+    }
+
+    internal void ClearAllFts5CachesLocked() {
+        if (this.fts5MetaCache != null) { this.fts5MetaCache!.Clear(); }
+        if (this.fts5IndexCache != null) { this.fts5IndexCache!.Clear(); }
+    }
+
+    // 解析并执行 CREATE VIRTUAL TABLE [IF NOT EXISTS] name USING fts5(...)
+    internal bool TryExecuteFts5DdlLocked(string stmt) {
+        string s = CubeSqlAdvanced.TrimSql(stmt);
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(s);
+        if (toks.Count < 6) { return false; }
+        if (toks[0].upper != "CREATE" || toks[1].upper != "VIRTUAL" || toks[2].upper != "TABLE") {
+            return false;
+        }
+        int idx = 3;
+        bool ifNotExists = false;
+        if (idx + 2 < toks.Count && toks[idx].upper == "IF" && toks[idx + 1].upper == "NOT" && toks[idx + 2].upper == "EXISTS") {
+            ifNotExists = true;
+            idx = idx + 3;
+        }
+        if (idx >= toks.Count) {
+            throw new DbException("CREATE VIRTUAL TABLE missing table name", 1, DbProvider.SQLite);
+        }
+        string tname = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+        idx = idx + 1;
+        if (idx >= toks.Count || toks[idx].upper != "USING") {
+            throw new DbException("CREATE VIRTUAL TABLE expected USING", 1, DbProvider.SQLite);
+        }
+        idx = idx + 1;
+        if (idx >= toks.Count || toks[idx].upper != "FTS5") {
+            throw new DbException("unsupported virtual table module: " + (idx < toks.Count ? toks[idx].text : ""), 1, DbProvider.SQLite);
+        }
+        idx = idx + 1;
+        if (idx >= toks.Count || toks[idx].text != "(") {
+            throw new DbException("FTS5 expected '(' column specification", 1, DbProvider.SQLite);
+        }
+        int cp = CubeSqlAdvanced.FindMatchingParen(toks, idx);
+        if (cp < 0) {
+            throw new DbException("FTS5 unclosed '('", 1, DbProvider.SQLite);
+        }
+        if (this.TableExistsLocked(tname)) {
+            if (ifNotExists) { return true; }
+            throw new DbException("table already exists: " + tname, 1, DbProvider.SQLite);
+        }
+
+        string inner = s.Substring(toks[idx].end, toks[cp].start - toks[idx].end);
+        List<string> items = CubeSqlAdvanced.SplitTopLevelCommas(inner);
+        CubeFts5Meta meta = new CubeFts5Meta(tname);
+        meta.createSql = s;
+        for (int i = 0; i < items.Count; i = i + 1) {
+            string it = CubeSqlAdvanced.TrimSql(items[i]);
+            if (it.Length == 0) { continue; }
+            List<CubeAdvToken> itToks = CubeSqlAdvanced.Tokenize(it);
+            if (itToks.Count == 0) { continue; }
+            // tokenize = 'porter' / 'unicode61' / 'ascii'
+            if (itToks.Count >= 3 && itToks[0].upper == "TOKENIZE" && itToks[1].text == "=") {
+                string tkVal = CubeSqlParser.AsciiLower(itToks[2].text.Trim());
+                if (tkVal.IndexOf("porter") >= 0) { meta.tokenizer = "porter"; }
+                else if (tkVal.IndexOf("ascii") >= 0) { meta.tokenizer = "ascii"; }
+                else { meta.tokenizer = "unicode61"; }
+                continue;
+            }
+            // 其他 FTS5 选项（如 content=''、prefix='2 3'）跳过不作为列
+            if (itToks.Count >= 2 && itToks[1].text == "=") { continue; }
+            string colName = CubeSqlAdvanced.UnquoteIdent(itToks[0].text);
+            bool isUnidx = false;
+            for (int k = 1; k < itToks.Count; k = k + 1) {
+                if (itToks[k].upper == "UNINDEXED") { isUnidx = true; }
+            }
+            meta.cols.Add(colName);
+            meta.unindexed.Add(isUnidx);
+        }
+        if (meta.cols.Count == 0) {
+            throw new DbException("FTS5 table requires at least one column", 1, DbProvider.SQLite);
+        }
+
+        // 构建底层标准 RecordTable 存储，天然继承全部事务/WAL/冷重启/DROP TABLE 能力
+        StringBuilder createDdl = new StringBuilder();
+        createDdl.Append("CREATE TABLE ");
+        createDdl.Append(tname);
+        createDdl.Append(" (");
+        for (int i = 0; i < meta.cols.Count; i = i + 1) {
+            if (i > 0) { createDdl.Append(", "); }
+            createDdl.Append(meta.cols[i]);
+            createDdl.Append(" TEXT");
+        }
+        createDdl.Append(")");
+        CubeSqlPlan cplan = CubeSqlParser.ParseSingle(createDdl.ToString());
+        this.ExecCreateTableLocked(cplan);
+        this.SaveFts5MetaLocked(meta);
+        this.planCache.Clear();
+        return true;
+    }
+
+    private CubeFts5Index BuildOrGetFts5IndexLocked(CubeFts5Meta meta) {
+        string low = CubeSqlParser.AsciiLower(meta.tableName);
+        int curVer = this.sharedEntry != null ? (int)this.sharedEntry!.writeVersion.Load() : 0;
+        if (this.activeTx == null && this.fts5IndexCache != null) {
+            CubeFts5Index cached;
+            if (this.fts5IndexCache!.TryGetValue(low, out cached) && cached.builtWriteVersion == curVer) {
+                return cached;
+            }
+        }
+        if (this.inTxn && this.bulkRows != null && this.bulkRows!.Count > 0) {
+            this.FlushBulkToActiveTxLocked();
+        }
+        RecordTable rt = this.RequireTableLocked(meta.tableName);
+        RecordSchema schema = rt.Schema();
+        CubeFts5Index idx = new CubeFts5Index(meta, curVer);
+
+        List<int> rowIds = new List<int>();
+        List<List<string>> rowVals = new List<List<string>>();
+        if (this.activeTx != null) {
+            this.activeTx!.ScanVisible(meta.tableName, (int rid, RecordRow row) => {
+                rowIds.Add(rid);
+                List<string> vals = new List<string>(meta.cols.Count);
+                for (int c = 0; c < meta.cols.Count; c = c + 1) {
+                    RecordColumn? rc = schema.FindColumn(meta.cols[c]);
+                    if (rc == null || row.IsNullCol(rc.colIndex)) { vals.Add(""); }
+                    else { vals.Add(row.GetStr(rc.name)); }
+                }
+                rowVals.Add(vals);
+                return true;
+            });
+        } else {
+            rt.ScanZeroAlloc((int rid, RecordRow row) => {
+                rowIds.Add(rid);
+                List<string> vals = new List<string>(meta.cols.Count);
+                for (int c = 0; c < meta.cols.Count; c = c + 1) {
+                    RecordColumn? rc = schema.FindColumn(meta.cols[c]);
+                    if (rc == null || row.IsNullCol(rc.colIndex)) { vals.Add(""); }
+                    else { vals.Add(row.GetStr(rc.name)); }
+                }
+                rowVals.Add(vals);
+                return true;
+            });
+        }
+
+        long totalToksAll = 0L;
+        for (int di = 0; di < rowIds.Count; di = di + 1) {
+            CubeFts5Doc doc = new CubeFts5Doc(rowIds[di]);
+            Dict<string, bool> docTerms = new Dict<string, bool>();
+            List<string> vals = rowVals[di];
+            for (int c = 0; c < meta.cols.Count; c = c + 1) {
+                string txt = vals[c];
+                doc.colTexts.Add(txt);
+                List<CubeFts5TokenSpan> spans = CubeFts5Engine.TokenizeText(txt, meta.tokenizer);
+                doc.colSpans.Add(spans);
+                if (!meta.unindexed[c]) {
+                    doc.totalIndexedTokens = doc.totalIndexedTokens + spans.Count;
+                    for (int s = 0; s < spans.Count; s = s + 1) {
+                        string term = spans[s].term;
+                        List<CubeFts5Posting> plist;
+                        if (!idx.postings.TryGetValue(term, out plist)) {
+                            plist = new List<CubeFts5Posting>();
+                            idx.postings[term] = plist;
+                        }
+                        plist.Add(new CubeFts5Posting(di, c, spans[s].pos));
+                        docTerms[term] = true;
+                    }
+                }
+            }
+            foreach (string dt in docTerms) {
+                int prev = 0;
+                idx.docFreq.TryGetValue(dt, out prev);
+                idx.docFreq[dt] = prev + 1;
+            }
+            totalToksAll = totalToksAll + (long)doc.totalIndexedTokens;
+            idx.docs.Add(doc);
+        }
+        if (idx.docs.Count > 0) {
+            idx.avgDocLen = (double)totalToksAll / (double)idx.docs.Count;
+            if (idx.avgDocLen <= 0.0) { idx.avgDocLen = 1.0; }
+        }
+        if (this.activeTx == null) {
+            if (this.fts5IndexCache == null) { this.fts5IndexCache = new Dict<string, CubeFts5Index>(); }
+            this.fts5IndexCache![low] = idx;
+        }
+        return idx;
+    }
+
+    // 快速拦截包含 FTS5 MATCH / 表值简写 / bm25 / highlight / snippet 的 SELECT 查询
+    internal DbResult? TryExecuteFts5QueryLocked(string sqlRaw, DbParams prms) {
+        if (sqlRaw == null || sqlRaw.Length == 0) { return null; }
+        string u = CubeSqlAdvanced.AsciiUpper(CubeSqlAdvanced.TrimSql(sqlRaw));
+        if (!u.StartsWith("SELECT ")) { return null; }
+        bool hasFtsHint = u.IndexOf(" MATCH ") >= 0 || u.IndexOf("BM25(") >= 0
+            || u.IndexOf("HIGHLIGHT(") >= 0 || u.IndexOf("SNIPPET(") >= 0;
+
+        string bound = CubeSqlAdvanced.BindParamsIntoSql(CubeSqlAdvanced.TrimSql(sqlRaw), prms);
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(bound);
+        if (toks.Count < 4) { return null; }
+
+        int fromIdx = -1;
+        int whereIdx = -1;
+        int orderIdx = -1;
+        int limitIdx = -1;
+        int offsetIdx = -1;
+        int depth = 0;
+        for (int i = 1; i < toks.Count; i = i + 1) {
+            if (toks[i].isString) { continue; }
+            if (toks[i].text == "(") { depth = depth + 1; continue; }
+            if (toks[i].text == ")") { depth = depth - 1; continue; }
+            if (depth > 0) { continue; }
+            string tu = toks[i].upper;
+            if (tu == "FROM" && fromIdx < 0) { fromIdx = i; }
+            else if (tu == "WHERE" && whereIdx < 0) { whereIdx = i; }
+            else if (tu == "ORDER" && i + 1 < toks.Count && toks[i + 1].upper == "BY" && orderIdx < 0) { orderIdx = i; }
+            else if (tu == "LIMIT" && limitIdx < 0) { limitIdx = i; }
+            else if (tu == "OFFSET" && offsetIdx < 0) { offsetIdx = i; }
+        }
+        if (fromIdx < 0 || fromIdx + 1 >= toks.Count) { return null; }
+
+        string tblName = CubeSqlAdvanced.UnquoteIdent(toks[fromIdx + 1].text);
+        CubeFts5Meta? meta = this.GetFts5MetaLocked(tblName);
+        if (meta == null) { return null; }
+
+        // 检查表值简写：FROM docs('query')
+        string matchQuery = "";
+        bool hasMatch = false;
+        string matchColFilter = "";
+        if (fromIdx + 2 < toks.Count && toks[fromIdx + 2].text == "(") {
+            int cp = CubeSqlAdvanced.FindMatchingParen(toks, fromIdx + 2);
+            if (cp > fromIdx + 2) {
+                string argSql = CubeSqlAdvanced.TrimSql(bound.Substring(toks[fromIdx + 2].end, toks[cp].start - toks[fromIdx + 2].end));
+                CubeSqlMemTable emptyT = new CubeSqlMemTable();
+                matchQuery = CubeSqlAdvanced.EvalExpr(argSql, emptyT, new List<string>());
+                hasMatch = true;
+            }
+        }
+        if (!hasFtsHint && !hasMatch) { return null; }
+
+        // 解析 WHERE 中的 <tbl|col> MATCH '<query>' 以及可能并存的残余 AND 条件
+        string residualWhere = "";
+        if (whereIdx >= 0) {
+            int wEnd = bound.Length;
+            if (orderIdx >= 0) { wEnd = toks[orderIdx].start; }
+            else if (limitIdx >= 0) { wEnd = toks[limitIdx].start; }
+            string whereSql = CubeSqlAdvanced.TrimSql(bound.Substring(toks[whereIdx].end, wEnd - toks[whereIdx].end));
+            List<CubeAdvToken> wtoks = CubeSqlAdvanced.Tokenize(whereSql);
+            int mIdx = -1;
+            int wd = 0;
+            for (int i = 0; i < wtoks.Count; i = i + 1) {
+                if (wtoks[i].isString) { continue; }
+                if (wtoks[i].text == "(") { wd = wd + 1; continue; }
+                if (wtoks[i].text == ")") { wd = wd - 1; continue; }
+                if (wd == 0 && wtoks[i].upper == "MATCH") { mIdx = i; break; }
+            }
+            if (mIdx > 0 && mIdx + 1 < wtoks.Count) {
+                string lhsName = CubeSqlAdvanced.UnquoteIdent(wtoks[mIdx - 1].text);
+                if (CubeSqlParser.AsciiLower(lhsName) != CubeSqlParser.AsciiLower(meta.tableName) && meta.FindColIndex(lhsName) >= 0) {
+                    matchColFilter = lhsName;
+                }
+                string rhsExpr = wtoks[mIdx + 1].isString
+                    ? ("'" + wtoks[mIdx + 1].text.Replace("'", "''") + "'")
+                    : wtoks[mIdx + 1].text;
+                CubeSqlMemTable emptyT2 = new CubeSqlMemTable();
+                matchQuery = CubeSqlAdvanced.EvalExpr(rhsExpr, emptyT2, new List<string>());
+                hasMatch = true;
+                // 剥离 MATCH 原子后保留其余 AND 残余条件
+                int matchStart = wtoks[mIdx - 1].start;
+                int matchEnd = wtoks[mIdx + 1].end;
+                string before = CubeSqlAdvanced.TrimSql(whereSql.Substring(0, matchStart));
+                string after = CubeSqlAdvanced.TrimSql(whereSql.Substring(matchEnd));
+                if (CubeSqlAdvanced.AsciiUpper(before).EndsWith(" AND")) {
+                    before = CubeSqlAdvanced.TrimSql(before.Substring(0, before.Length - 4));
+                }
+                if (CubeSqlAdvanced.AsciiUpper(after).StartsWith("AND ")) {
+                    after = CubeSqlAdvanced.TrimSql(after.Substring(4));
+                }
+                if (before.Length > 0 && after.Length > 0) { residualWhere = before + " AND " + after; }
+                else if (before.Length > 0) { residualWhere = before; }
+                else if (after.Length > 0) { residualWhere = after; }
+            } else {
+                residualWhere = whereSql;
+            }
+        }
+
+        CubeFts5Index idx = this.BuildOrGetFts5IndexLocked(meta);
+        string effQuery = matchQuery;
+        if (matchColFilter.Length > 0 && effQuery.Length > 0) {
+            effQuery = matchColFilter + " : (" + effQuery + ")";
+        }
+
+        CubeFts5QueryNode? qAst = hasMatch ? CubeFts5Engine.ParseQuery(effQuery, meta) : null;
+        List<int> matchedDocIdxs = new List<int>();
+        if (hasMatch) {
+            Dict<int, bool> hitMap = CubeFts5Engine.EvalQueryDocs(qAst, idx);
+            for (int di = 0; di < idx.docs.Count; di = di + 1) {
+                if (hitMap.ContainsKey(di)) { matchedDocIdxs.Add(di); }
+            }
+        } else {
+            for (int di = 0; di < idx.docs.Count; di = di + 1) { matchedDocIdxs.Add(di); }
+        }
+
+        List<string> qTerms = new List<string>();
+        Dict<string, bool> qTermSet = new Dict<string, bool>();
+        if (qAst != null) {
+            CubeFts5Engine.CollectQueryTerms(qAst, idx, qTerms, qTermSet);
+        }
+
+        // 构造包含 rowid + 所有列 + rank 的临时上下文表，以复用排序/投影/残余 WHERE
+        CubeSqlMemTable baseTbl = new CubeSqlMemTable();
+        baseTbl.cols.Add("rowid");
+        for (int c = 0; c < meta.cols.Count; c = c + 1) { baseTbl.cols.Add(meta.cols[c]); }
+        baseTbl.cols.Add("rank");
+
+        List<int> keptDocIdxs = new List<int>();
+        for (int m = 0; m < matchedDocIdxs.Count; m = m + 1) {
+            int di = matchedDocIdxs[m];
+            CubeFts5Doc doc = idx.docs[di];
+            double bm = hasMatch ? CubeFts5Engine.ComputeBm25(idx, di, qTerms, null) : 0.0;
+            List<string> row = new List<string>(meta.cols.Count + 2);
+            row.Add(Convert.ToString(doc.rowId));
+            for (int c = 0; c < meta.cols.Count; c = c + 1) { row.Add(doc.colTexts[c]); }
+            row.Add(CubeSqlAdvanced.FormatNumber(bm));
+            if (residualWhere.Length > 0 && !CubeSqlAdvanced.EvalCond(residualWhere, baseTbl, row)) {
+                continue;
+            }
+            baseTbl.rows.Add(row);
+            keptDocIdxs.Add(di);
+        }
+
+        // 解析投影列表，支持 *、rowid、rank、普通列、bm25(tbl[, w...])、highlight(tbl, col, o, c)、snippet(tbl, col, o, c, e, n)
+        string projClause = CubeSqlAdvanced.TrimSql(bound.Substring(toks[0].end, toks[fromIdx].start - toks[0].end));
+        List<string> projItems = CubeSqlAdvanced.SplitTopLevelCommas(projClause);
+        CubeSqlMemTable outTbl = new CubeSqlMemTable();
+        List<string> pExprs = new List<string>();
+        List<bool> isStar = new List<bool>();
+        for (int p = 0; p < projItems.Count; p = p + 1) {
+            string pe = "";
+            string pa = "";
+            CubeSqlAdvanced.SplitExprAndAlias(projItems[p], out pe, out pa);
+            if (pe == "*") {
+                isStar.Add(true);
+                pExprs.Add("*");
+                for (int c = 0; c < meta.cols.Count; c = c + 1) { outTbl.cols.Add(meta.cols[c]); }
+            } else {
+                isStar.Add(false);
+                pExprs.Add(pe);
+                outTbl.cols.Add(pa.Length > 0 ? pa : pe);
+            }
+        }
+
+        for (int r = 0; r < baseTbl.rows.Count; r = r + 1) {
+            int di = keptDocIdxs[r];
+            CubeFts5Doc doc = idx.docs[di];
+            List<string> outRow = new List<string>(outTbl.cols.Count);
+            for (int p = 0; p < pExprs.Count; p = p + 1) {
+                if (isStar[p]) {
+                    for (int c = 0; c < meta.cols.Count; c = c + 1) { outRow.Add(doc.colTexts[c]); }
+                } else {
+                    outRow.Add(CubeSqlConnection.EvalFts5ProjExpr(pExprs[p], baseTbl, baseTbl.rows[r], idx, di, qTerms, qTermSet));
+                }
+            }
+            outTbl.rows.Add(outRow);
+        }
+
+        // ORDER BY（支持 rank / bm25(...) / 投影别名 / 表列）
+        if (orderIdx >= 0) {
+            int ordEnd = limitIdx >= 0 ? toks[limitIdx].start : bound.Length;
+            string ordClause = CubeSqlAdvanced.TrimSql(bound.Substring(toks[orderIdx + 1].end, ordEnd - toks[orderIdx + 1].end));
+            // 为 ORDER BY 构造合并视图（输出列 + 隐藏 rank/rowid/基础列）
+            CubeSqlMemTable sortCtx = new CubeSqlMemTable();
+            for (int c = 0; c < outTbl.cols.Count; c = c + 1) { sortCtx.cols.Add(outTbl.cols[c]); }
+            for (int c = 0; c < baseTbl.cols.Count; c = c + 1) { sortCtx.cols.Add(baseTbl.cols[c]); }
+            for (int r = 0; r < outTbl.rows.Count; r = r + 1) {
+                List<string> sr = new List<string>(outTbl.cols.Count + baseTbl.cols.Count);
+                for (int c = 0; c < outTbl.rows[r].Count; c = c + 1) { sr.Add(outTbl.rows[r][c]); }
+                for (int c = 0; c < baseTbl.rows[r].Count; c = c + 1) { sr.Add(baseTbl.rows[r][c]); }
+                sortCtx.rows.Add(sr);
+            }
+            // 将 ORDER BY 中的 bm25(tbl) 映射为 rank 列（带权重则预先求值到临时列）
+            string normOrd = CubeSqlConnection.RewriteFts5OrderClause(ordClause, sortCtx, idx, keptDocIdxs, qTerms);
+            this.SortMemTable(sortCtx, normOrd);
+            List<List<string>> sortedOut = new List<List<string>>(sortCtx.rows.Count);
+            for (int r = 0; r < sortCtx.rows.Count; r = r + 1) {
+                List<string> trimmed = new List<string>(outTbl.cols.Count);
+                for (int c = 0; c < outTbl.cols.Count; c = c + 1) { trimmed.Add(sortCtx.rows[r][c]); }
+                sortedOut.Add(trimmed);
+            }
+            outTbl.rows = sortedOut;
+        }
+
+        // LIMIT / OFFSET
+        if (limitIdx >= 0 && limitIdx + 1 < toks.Count) {
+            int limVal = (int)Convert.ToInt64(toks[limitIdx + 1].text);
+            int offVal = 0;
+            if (offsetIdx >= 0 && offsetIdx + 1 < toks.Count) {
+                offVal = (int)Convert.ToInt64(toks[offsetIdx + 1].text);
+            }
+            this.SliceMemTable(outTbl, offVal, limVal);
+        }
+        return outTbl.ToDbResult();
+    }
+
+    private static string RewriteFts5OrderClause(
+        string ordClause, CubeSqlMemTable sortCtx, CubeFts5Index idx, List<int> keptDocIdxs, List<string> qTerms) {
+        List<string> items = CubeSqlAdvanced.SplitTopLevelCommas(ordClause);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            string it = CubeSqlAdvanced.TrimSql(items[i]);
+            List<CubeAdvToken> oit = CubeSqlAdvanced.Tokenize(it);
+            string dir = "";
+            string exprPart = it;
+            if (oit.Count >= 2 && (oit[oit.Count - 1].upper == "DESC" || oit[oit.Count - 1].upper == "ASC")) {
+                dir = " " + oit[oit.Count - 1].upper;
+                exprPart = CubeSqlAdvanced.TrimSql(it.Substring(0, oit[oit.Count - 1].start));
+            }
+            string up = CubeSqlAdvanced.AsciiUpper(exprPart);
+            if (up.StartsWith("BM25(")) {
+                string synCol = "__fts5_ord_" + Convert.ToString(i);
+                sortCtx.cols.Add(synCol);
+                for (int r = 0; r < sortCtx.rows.Count; r = r + 1) {
+                    string val = CubeSqlConnection.EvalFts5ProjExpr(exprPart, sortCtx, sortCtx.rows[r], idx, keptDocIdxs[r], qTerms, new Dict<string, bool>());
+                    sortCtx.rows[r].Add(val);
+                }
+                sb.Append(synCol + dir);
+            } else {
+                sb.Append(it);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string EvalFts5ProjExpr(
+        string exprRaw, CubeSqlMemTable baseTbl, List<string> baseRow,
+        CubeFts5Index idx, int docIdx, List<string> qTerms, Dict<string, bool> qTermSet) {
+        string expr = CubeSqlAdvanced.TrimSql(exprRaw);
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(expr);
+        if (toks.Count >= 3 && toks[1].text == "(" && CubeSqlAdvanced.FindMatchingParen(toks, 1) == toks.Count - 1) {
+            string fn = toks[0].upper;
+            string inner = expr.Substring(toks[1].end, toks[toks.Count - 1].start - toks[1].end);
+            List<string> args = CubeSqlAdvanced.SplitTopLevelCommas(inner);
+            if (fn == "BM25") {
+                List<double>? weights = null;
+                if (args.Count > 1) {
+                    weights = new List<double>(args.Count - 1);
+                    for (int a = 1; a < args.Count; a = a + 1) {
+                        string ws = CubeSqlAdvanced.EvalExpr(args[a], baseTbl, baseRow);
+                        double wd = 1.0;
+                        CubeSqlAdvanced.TryParseDouble(ws, out wd);
+                        weights.Add(wd);
+                    }
+                }
+                double score = CubeFts5Engine.ComputeBm25(idx, docIdx, qTerms, weights);
+                return CubeSqlAdvanced.FormatNumber(score);
+            }
+            if (fn == "HIGHLIGHT" && args.Count >= 4) {
+                double colD = 0.0;
+                CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[1], baseTbl, baseRow), out colD);
+                string openT = CubeSqlAdvanced.EvalExpr(args[2], baseTbl, baseRow);
+                string closeT = CubeSqlAdvanced.EvalExpr(args[3], baseTbl, baseRow);
+                return CubeFts5Engine.ComputeHighlight(idx.docs[docIdx], (int)colD, openT, closeT, qTermSet);
+            }
+            if (fn == "SNIPPET" && args.Count >= 6) {
+                double colD = -1.0;
+                CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[1], baseTbl, baseRow), out colD);
+                string openT = CubeSqlAdvanced.EvalExpr(args[2], baseTbl, baseRow);
+                string closeT = CubeSqlAdvanced.EvalExpr(args[3], baseTbl, baseRow);
+                string ell = CubeSqlAdvanced.EvalExpr(args[4], baseTbl, baseRow);
+                double maxD = 10.0;
+                CubeSqlAdvanced.TryParseDouble(CubeSqlAdvanced.EvalExpr(args[5], baseTbl, baseRow), out maxD);
+                return CubeFts5Engine.ComputeSnippet(idx.docs[docIdx], (int)colD, openT, closeT, ell, (int)maxD, qTermSet);
+            }
+        }
+        return CubeSqlAdvanced.EvalExpr(expr, baseTbl, baseRow);
+    }
+}

@@ -1,0 +1,281 @@
+using System;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeFts5Conformance;
+
+public static class Program {
+    private static void Fail(string msg) {
+        Console.WriteLine("FAIL: " + msg);
+        Environment.Exit(1);
+    }
+
+    private static void AssertTrue(bool cond, string label) {
+        if (!cond) {
+            Program.Fail(label);
+        }
+    }
+
+    private static void AssertEqInt(int actual, int expected, string label) {
+        if (actual != expected) {
+            Program.Fail(label + " expected=" + Convert.ToString(expected) + " actual=" + Convert.ToString(actual));
+        }
+    }
+
+    private static void AssertEqStr(string actual, string expected, string label) {
+        if (actual != expected) {
+            Program.Fail(label + " expected='" + expected + "' actual='" + actual + "'");
+        }
+    }
+
+    public static void Main() {
+        string dir = "/tmp/cube_r22_fts5_" + Guid.New();
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/fts5_test.db";
+
+        try {
+            Program.TestBasicAndBoolean(dbPath);
+            Program.TestPrefixPhraseNearAndColumns(dbPath);
+            Program.TestCjkAndPorter(dbPath);
+            Program.TestBm25HighlightSnippet(dbPath);
+            Program.TestDmlTxAndReopen(dbPath);
+            Console.WriteLine("cube_fts5 OK");
+        } finally {
+            if (Directory.Exists(dir)) {
+                Directory.DeleteRecursive(dir);
+            }
+        }
+    }
+
+    private static void TestBasicAndBoolean(string dbPath) {
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            conn.Execute("CREATE VIRTUAL TABLE docs USING fts5(title, body, tag UNINDEXED)");
+            conn.Execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(title, body, tag UNINDEXED)");
+
+            conn.Execute("INSERT INTO docs(title, body, tag) VALUES ('SQLite Guide', 'SQLite is a lightweight relational database engine', 'secret_tag_alpha')");
+            conn.Execute("INSERT INTO docs(title, body, tag) VALUES ('Zan Cube Engine', 'Zan Cube provides full text search and ACID transactions', 'secret_tag_beta')");
+            conn.Execute("INSERT INTO docs(title, body, tag) VALUES ('Database Internals', 'BTree storage engine with WAL and MVCC snapshot isolation', 'secret_tag_gamma')");
+            conn.Execute("INSERT INTO docs(title, body, tag) VALUES ('Search Ranking', 'BM25 ranking algorithm for database full text search', 'secret_tag_delta')");
+
+            // 1. Basic term & case-insensitive
+            DbResult r1 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'SQLITE'");
+            Program.AssertEqInt(r1.RowCount(), 1, "case-insensitive term count");
+            Program.AssertEqStr(r1.GetString(0, 0), "SQLite Guide", "case-insensitive term title");
+
+            // 2. Implicit AND
+            DbResult r2 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'database engine' ORDER BY rowid");
+            Program.AssertEqInt(r2.RowCount(), 2, "implicit AND count");
+            Program.AssertEqStr(r2.GetString(0, 0), "SQLite Guide", "implicit AND row 0");
+            Program.AssertEqStr(r2.GetString(1, 0), "Database Internals", "implicit AND row 1");
+
+            // 3. Explicit OR
+            DbResult r3 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'sqlite OR mvcc' ORDER BY rowid");
+            Program.AssertEqInt(r3.RowCount(), 2, "explicit OR count");
+            Program.AssertEqStr(r3.GetString(0, 0), "SQLite Guide", "OR row 0");
+            Program.AssertEqStr(r3.GetString(1, 0), "Database Internals", "OR row 1");
+
+            // 4. NOT & Parentheses
+            DbResult r4 = conn.Query("SELECT title FROM docs WHERE docs MATCH '(database OR search) NOT mvcc' ORDER BY rowid");
+            Program.AssertEqInt(r4.RowCount(), 3, "parens + NOT count");
+            Program.AssertEqStr(r4.GetString(0, 0), "SQLite Guide", "parens NOT row 0");
+            Program.AssertEqStr(r4.GetString(1, 0), "Zan Cube Engine", "parens NOT row 1");
+            Program.AssertEqStr(r4.GetString(2, 0), "Search Ranking", "parens NOT row 2");
+
+            // 5. UNINDEXED column must not be indexed, but is still selectable
+            DbResult r5 = conn.Query("SELECT title, tag FROM docs WHERE docs MATCH 'secret_tag_alpha'");
+            Program.AssertEqInt(r5.RowCount(), 0, "UNINDEXED column excluded from search");
+            DbResult r5b = conn.Query("SELECT tag FROM docs WHERE docs MATCH 'sqlite'");
+            Program.AssertEqInt(r5b.RowCount(), 1, "UNINDEXED column still returned");
+            Program.AssertEqStr(r5b.GetString(0, 0), "secret_tag_alpha", "UNINDEXED column value");
+
+            // 6. Table-valued shorthand & residual WHERE + LIMIT/OFFSET
+            DbResult r6 = conn.Query("SELECT rowid, title FROM docs('database') WHERE rowid > 1 ORDER BY rowid LIMIT 1 OFFSET 1");
+            Program.AssertEqInt(r6.RowCount(), 1, "table-valued + residual + limit/offset count");
+            Program.AssertEqStr(r6.GetString(0, 1), "Search Ranking", "table-valued + residual + limit/offset title");
+
+            // 7. Parameterized MATCH
+            DbParams ps = new DbParams();
+            ps.Add("acid");
+            DbResult r7 = conn.Query("SELECT title FROM docs WHERE docs MATCH ?", ps);
+            Program.AssertEqInt(r7.RowCount(), 1, "parameterized MATCH count");
+            Program.AssertEqStr(r7.GetString(0, 0), "Zan Cube Engine", "parameterized MATCH title");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestPrefixPhraseNearAndColumns(string dbPath) {
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            // Prefix query
+            DbResult rp = conn.Query("SELECT title FROM docs WHERE docs MATCH 'transact*' ORDER BY rowid");
+            Program.AssertEqInt(rp.RowCount(), 1, "prefix count");
+            Program.AssertEqStr(rp.GetString(0, 0), "Zan Cube Engine", "prefix title");
+
+            // Exact phrase
+            DbResult rph = conn.Query("SELECT title FROM docs WHERE docs MATCH '\"full text search\"' ORDER BY rowid");
+            Program.AssertEqInt(rph.RowCount(), 2, "phrase count");
+            Program.AssertEqStr(rph.GetString(0, 0), "Zan Cube Engine", "phrase row 0");
+            Program.AssertEqStr(rph.GetString(1, 0), "Search Ranking", "phrase row 1");
+
+            DbResult rphMiss = conn.Query("SELECT title FROM docs WHERE docs MATCH '\"text full search\"'");
+            Program.AssertEqInt(rphMiss.RowCount(), 0, "phrase order mismatch");
+
+            // NEAR(a b, dist)
+            // In row 1: "SQLite(0) is(1) a(2) lightweight(3) relational(4) database(5) engine(6)" -> dist(lightweight, database) = 1
+            DbResult rn1 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'NEAR(lightweight database, 1)'");
+            Program.AssertEqInt(rn1.RowCount(), 1, "NEAR dist=1 hit");
+            Program.AssertEqStr(rn1.GetString(0, 0), "SQLite Guide", "NEAR dist=1 title");
+
+            DbResult rn0 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'NEAR(lightweight database, 0)'");
+            Program.AssertEqInt(rn0.RowCount(), 0, "NEAR dist=0 miss");
+
+            // Column filter in query syntax
+            DbResult rc1 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'title:engine'");
+            Program.AssertEqInt(rc1.RowCount(), 1, "col:term count");
+            Program.AssertEqStr(rc1.GetString(0, 0), "Zan Cube Engine", "col:term title");
+
+            DbResult rc2 = conn.Query("SELECT title FROM docs WHERE docs MATCH '{title body}:mvcc'");
+            Program.AssertEqInt(rc2.RowCount(), 1, "col set filter count");
+            Program.AssertEqStr(rc2.GetString(0, 0), "Database Internals", "col set filter title");
+
+            // Column-specific MATCH in WHERE
+            DbResult rc3 = conn.Query("SELECT title FROM docs WHERE title MATCH 'database'");
+            Program.AssertEqInt(rc3.RowCount(), 1, "WHERE col MATCH count");
+            Program.AssertEqStr(rc3.GetString(0, 0), "Database Internals", "WHERE col MATCH title");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestCjkAndPorter(string dbPath) {
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            // CJK tokenization & phrase search
+            conn.Execute("CREATE VIRTUAL TABLE zh_docs USING fts5(title, content)");
+            conn.Execute("INSERT INTO zh_docs VALUES ('引擎指南', 'Zan Cube 原生支持高性能全文检索与事务隔离')");
+            conn.Execute("INSERT INTO zh_docs VALUES ('索引设计', '倒排索引让全文搜索达到毫秒级响应')");
+
+            DbResult rzh1 = conn.Query("SELECT title FROM zh_docs WHERE zh_docs MATCH '\"全文检索\"'");
+            Program.AssertEqInt(rzh1.RowCount(), 1, "CJK phrase count");
+            Program.AssertEqStr(rzh1.GetString(0, 0), "引擎指南", "CJK phrase title");
+
+            DbResult rzh2 = conn.Query("SELECT title FROM zh_docs WHERE zh_docs MATCH '全文' ORDER BY rowid");
+            Program.AssertEqInt(rzh2.RowCount(), 2, "CJK term count");
+
+            // Porter stemmer
+            conn.Execute("CREATE VIRTUAL TABLE en_porter USING fts5(body, tokenize='porter')");
+            conn.Execute("INSERT INTO en_porter VALUES ('The developer was running fast queries')");
+            conn.Execute("INSERT INTO en_porter VALUES ('She runs database benchmarks daily')");
+            conn.Execute("INSERT INTO en_porter VALUES ('Completely unrelated sentence')");
+
+            DbResult rpt = conn.Query("SELECT body FROM en_porter WHERE en_porter MATCH 'run' ORDER BY rowid");
+            Program.AssertEqInt(rpt.RowCount(), 2, "porter stemmer count");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestBm25HighlightSnippet(string dbPath) {
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            conn.Execute("CREATE VIRTUAL TABLE articles USING fts5(title, body)");
+            conn.Execute("INSERT INTO articles VALUES ('Intro', 'database basics and overview of storage systems')");
+            conn.Execute("INSERT INTO articles VALUES ('Deep Dive', 'database database database performance tuning for modern database workloads')");
+            conn.Execute("INSERT INTO articles VALUES ('Database Title', 'short summary about indexing and caching')");
+
+            // bm25 / rank ordering: more negative = better match
+            DbResult rbm = conn.Query("SELECT title, bm25(articles) AS score, rank FROM articles WHERE articles MATCH 'database' ORDER BY rank");
+            Program.AssertEqInt(rbm.RowCount(), 3, "bm25 row count");
+            double s0 = Convert.ToDouble(rbm.GetString(0, 1));
+            double s1 = Convert.ToDouble(rbm.GetString(1, 1));
+            double s2 = Convert.ToDouble(rbm.GetString(2, 1));
+            Program.AssertTrue(s0 < 0.0, "bm25 negative convention");
+            Program.AssertTrue(s0 <= s1 && s1 <= s2, "bm25 ascending rank order");
+            Program.AssertEqStr(rbm.GetString(0, 0), "Deep Dive", "highest tf doc ranks first by default");
+
+            // Weighted bm25(articles, 10.0, 1.0): title match should rank first
+            DbResult rbmw = conn.Query("SELECT title, bm25(articles, 10.0, 1.0) AS wscore FROM articles WHERE articles MATCH 'database' ORDER BY wscore");
+            Program.AssertEqInt(rbmw.RowCount(), 3, "weighted bm25 count");
+            Program.AssertEqStr(rbmw.GetString(0, 0), "Database Title", "weighted bm25 boosts title column");
+
+            // highlight()
+            DbResult rhl = conn.Query("SELECT highlight(articles, 1, '<b>', '</b>') FROM articles WHERE articles MATCH 'performance' ");
+            Program.AssertEqInt(rhl.RowCount(), 1, "highlight count");
+            Program.AssertTrue(rhl.GetString(0, 0).Contains("<b>performance</b>"), "highlight wraps matched token");
+
+            // snippet() with explicit col & colIdx = -1
+            DbResult rsn = conn.Query("SELECT snippet(articles, 1, '[', ']', '...', 4), snippet(articles, -1, '<', '>', '...', 4) FROM articles WHERE articles MATCH 'tuning'");
+            Program.AssertEqInt(rsn.RowCount(), 1, "snippet count");
+            string sn1 = rsn.GetString(0, 0);
+            string snAuto = rsn.GetString(0, 1);
+            Program.AssertTrue(sn1.Contains("[tuning]"), "snippet explicit col wraps token");
+            Program.AssertTrue(sn1.Contains("..."), "snippet adds ellipsis");
+            Program.AssertTrue(snAuto.Contains("<tuning>"), "snippet colIdx=-1 wraps token");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestDmlTxAndReopen(string dbPath) {
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            // UPDATE & DELETE sync with FTS5 index
+            conn.Execute("UPDATE docs SET body = 'Updated quantum computing notes' WHERE title = 'SQLite Guide'");
+            DbResult ru1 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'lightweight'");
+            Program.AssertEqInt(ru1.RowCount(), 0, "updated doc no longer matches old term");
+            DbResult ru2 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'quantum'");
+            Program.AssertEqInt(ru2.RowCount(), 1, "updated doc matches new term");
+
+            conn.Execute("DELETE FROM docs WHERE title = 'Search Ranking'");
+            DbResult rd1 = conn.Query("SELECT title FROM docs WHERE docs MATCH 'bm25'");
+            Program.AssertEqInt(rd1.RowCount(), 0, "deleted doc no longer matches");
+
+            // Transaction isolation & ROLLBACK
+            conn.BeginTransaction();
+            conn.Execute("INSERT INTO docs(title, body, tag) VALUES ('Tx Doc', 'ephemeral transaction phoenix token', 'tx_tag')");
+            DbResult rtxIn = conn.Query("SELECT title FROM docs WHERE docs MATCH 'phoenix'");
+            Program.AssertEqInt(rtxIn.RowCount(), 1, "uncommitted insert visible inside tx");
+            conn.Rollback();
+
+            DbResult rtxOut = conn.Query("SELECT title FROM docs WHERE docs MATCH 'phoenix'");
+            Program.AssertEqInt(rtxOut.RowCount(), 0, "rolled back insert invisible after rollback");
+
+            // Committed transaction
+            conn.BeginTransaction();
+            conn.Execute("INSERT INTO docs(title, body, tag) VALUES ('Persisted Doc', 'durable nebula archive token', 'ok_tag')");
+            conn.Commit();
+
+            // DROP TABLE cleans up FTS5 metadata
+            conn.Execute("DROP TABLE en_porter");
+            bool dropThrown = false;
+            try {
+                conn.Query("SELECT * FROM en_porter WHERE en_porter MATCH 'run'");
+            } catch (DbException ex) {
+                dropThrown = true;
+            }
+            Program.AssertTrue(dropThrown, "query after DROP TABLE fails");
+        } finally {
+            conn.Close();
+        }
+
+        // Cold reopen persistence & PRAGMA integrity_check
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(dbPath);
+        try {
+            DbResult rReopen = conn2.Query("SELECT title FROM docs WHERE docs MATCH 'nebula'");
+            Program.AssertEqInt(rReopen.RowCount(), 1, "cold reopen FTS5 match count");
+            Program.AssertEqStr(rReopen.GetString(0, 0), "Persisted Doc", "cold reopen FTS5 match title");
+
+            DbResult rZhReopen = conn2.Query("SELECT title FROM zh_docs WHERE zh_docs MATCH '\"全文检索\"'");
+            Program.AssertEqInt(rZhReopen.RowCount(), 1, "cold reopen CJK FTS5 match");
+
+            string ic = conn2.ExecuteScalar("PRAGMA integrity_check");
+            Program.AssertEqStr(ic, "ok", "PRAGMA integrity_check ok");
+        } finally {
+            conn2.Close();
+        }
+    }
+}
