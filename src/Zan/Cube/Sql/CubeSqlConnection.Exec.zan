@@ -383,6 +383,14 @@ public partial class CubeSqlConnection {
             this.ExecRollbackToSavepointLocked(plan.savepointName);
             return 0;
         }
+        if (sk == CubeSqlPlan.STMT_VACUUM) {
+            this.ExecVacuumLocked(plan.tableName);
+            return 0;
+        }
+        if (sk == CubeSqlPlan.STMT_ANALYZE) {
+            this.ExecAnalyzeLocked(plan.tableName);
+            return 0;
+        }
         if (sk == CubeSqlPlan.STMT_PRAGMA) {
             this.ExecPragmaLocked(plan);
             return 0;

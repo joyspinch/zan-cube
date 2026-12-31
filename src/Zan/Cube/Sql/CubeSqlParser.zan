@@ -423,7 +423,22 @@ public class CubeSqlParser {
             return rp;
         }
         if (this.MatchKw("VACUUM")) {
-            return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);
+            CubeSqlPlan vp = new CubeSqlPlan(CubeSqlPlan.STMT_VACUUM);
+            if (this.MatchKw("MAIN")) {
+                // VACUUM main 等价于全库 VACUUM
+            } else if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("INTO")) {
+                vp.tableName = this.ExpectIdent();
+            }
+            return vp;
+        }
+        if (this.MatchKw("ANALYZE")) {
+            CubeSqlPlan ap = new CubeSqlPlan(CubeSqlPlan.STMT_ANALYZE);
+            if (this.MatchKw("MAIN")) {
+                // ANALYZE main 等价于全库 ANALYZE
+            } else if (this.curKind == CubeSqlParser.TOK_IDENT) {
+                ap.tableName = this.ExpectIdent();
+            }
+            return ap;
         }
         this.SyntaxError("unsupported SQL statement starting with '" + this.curText + "'");
         return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);

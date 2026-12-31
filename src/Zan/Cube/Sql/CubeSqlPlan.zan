@@ -20,6 +20,8 @@ public class CubeSqlPlan {
     public static const int STMT_SAVEPOINT = 13;
     public static const int STMT_RELEASE = 14;
     public static const int STMT_ROLLBACK_TO = 15;
+    public static const int STMT_VACUUM = 16;
+    public static const int STMT_ANALYZE = 17;
 
     public static const int JOIN_NONE = 0;
     public static const int JOIN_INNER = 1;

@@ -36,6 +36,9 @@ public partial class CubeSqlConnection {
             if (plan.pragmaName == "cube_cache_stats") {
                 return this.QueryPragmaCacheStatsLocked();
             }
+            if (plan.pragmaName == "cube_stats") {
+                return this.QueryPragmaCubeStatsLocked(plan.pragmaVal);
+            }
             this.ExecPragmaLocked(plan);
             DbResult pr = new DbResult();
             pr.SetColumnCount(1);
@@ -58,8 +61,11 @@ public partial class CubeSqlConnection {
         List<CubeSqlSelectItem>? sel = plan.selectItems;
         if (sel == null || sel.Count == 0) { return DbResult.Empty(); }
 
-        // 无 FROM 常量查询（如 SELECT 1 / SELECT last_insert_rowid()）或 sqlite_master 探针查询
+        // 无 FROM 常量查询（如 SELECT 1 / SELECT last_insert_rowid()）、sqlite_master 或 sqlite_stat1 探针查询
         string tblLow = CubeSqlParser.AsciiLower(plan.tableName);
+        if (tblLow == "sqlite_stat1") {
+            return this.QuerySqliteStat1Locked(plan, sel, prms);
+        }
         if (plan.tableName.Length == 0 || tblLow == "sqlite_master" || tblLow == "sqlite_schema") {
             return this.QueryVirtualOrConstLocked(plan, sel, prms);
         }
@@ -67,10 +73,11 @@ public partial class CubeSqlConnection {
         RecordTable rt = this.RequireTableLocked(plan.tableName);
         RecordSchema schema = rt.Schema();
         bool denseId = this.IsTableIdDenseLocked(plan.tableName);
+        Dict<string, CubeColStats>? colStats = this.GetTableColStatsLocked(plan.tableName);
 
         // ===== EXPLAIN [QUERY PLAN] =====
         if (plan.isExplain) {
-            CubeExecPlan expPlan = CubeSqlOptimizer.Optimize(plan, rt, prms, this.activeTx != null, denseId, this.HasNullsLocked(plan.tableName));
+            CubeExecPlan expPlan = CubeSqlOptimizer.Optimize(plan, rt, prms, this.activeTx != null, denseId, this.HasNullsLocked(plan.tableName), colStats);
             RecordTable? joinRt = plan.joinType != CubeSqlPlan.JOIN_NONE && plan.joinTableName.Length > 0 ? this.RequireTableLocked(plan.joinTableName) : null;
             bool joinDense = plan.joinTableName.Length > 0 ? this.IsTableIdDenseLocked(plan.joinTableName) : false;
             return CubeSqlOptimizer.FormatExplain(expPlan, plan, joinRt, joinDense);
@@ -215,8 +222,8 @@ public partial class CubeSqlConnection {
             }
         }
 
-        // ===== 查询优化器：CNF 展平、复合 AND 索引评分下推、覆盖索引、序消除、Top-K 有界堆 =====
-        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, curTx != null, denseId, this.HasNullsLocked(plan.tableName));
+        // ===== 查询优化器：CNF 展平、复合 AND 索引评分下推、CBO 选择度、覆盖索引、序消除、Top-K 有界堆 =====
+        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, curTx != null, denseId, this.HasNullsLocked(plan.tableName), colStats);
 
         // 覆盖索引零回表快路径（COUNT(*) / SELECT id[, eqIdxCol]）
         if (ep.coveringCount || ep.coveringCols) {

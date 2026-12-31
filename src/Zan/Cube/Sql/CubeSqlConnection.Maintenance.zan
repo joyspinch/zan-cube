@@ -1,0 +1,391 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// SQL 维护与代价统计扩展：
+// 1. 在线 VACUUM [table] 空间回收与紧凑整理（.ztab / .zblob / .zwal 回收、索引与分页索引重建、idDense/idMax 一致性保障）
+// 2. ANALYZE [table] 统计信息采样与持久化（__sql_stat1:<table>）、sqlite_stat1 虚拟表与 PRAGMA cube_stats 查询
+public partial class CubeSqlConnection {
+    private static const int MAX_ANALYZE_NDV_TRACK = 65536;
+
+    private void ExecVacuumLocked(string tableName) {
+        if (this.inTxn) {
+            this.lastError = "cannot VACUUM from within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecVacuumCoreLocked(tableName, true);
+            }
+        } else {
+            this.ExecVacuumCoreLocked(tableName, false);
+        }
+    }
+
+    private void ExecVacuumCoreLocked(string tableName, bool holdingCommitLock) {
+        ZanDatabase d = this.db!;
+        d.CheckpointDbTxWalLocked();
+
+        List<string> targets = new List<string>();
+        if (tableName != null && tableName.Length > 0) {
+            if (!this.TableExistsInternalLocked(tableName, holdingCommitLock)) {
+                this.lastError = "no such table: " + tableName;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            targets.Add(tableName);
+        } else {
+            List<string> allTables = d.ListRecordTables();
+            CubeSharedDbEntry? se = this.sharedEntry;
+            for (int i = 0; i < allTables.Count; i = i + 1) {
+                string tn = allTables[i];
+                if (se != null && se.IsTableHiddenFromConnNoLock(tn, this.connId)) { continue; }
+                targets.Add(tn);
+            }
+        }
+
+        for (int i = 0; i < targets.Count; i = i + 1) {
+            string tn = targets[i];
+            RecordTable rt = this.RequireTableInternalLocked(tn, holdingCommitLock);
+            RecordSchema schema = rt.Schema();
+            long prevIdMax = this.GetTableIdMaxLocked(tn, rt);
+            bool wasDense = this.IsTableIdDenseLocked(tn);
+
+            // 物理整理：回收墓碑空洞与 .zblob 孤立数据，重建内存与分页索引
+            rt.Vacuum();
+
+            // 若原本为 dense id 主键表，检查压缩后的物理行号是否仍与 id 列 1:1 对齐
+            if (wasDense) {
+                RecordColumn? idc = schema.FindColumn("id");
+                if (idc != null && (idc.dataType == RecordDataType.Int64 || idc.dataType == RecordDataType.Int32)) {
+                    bool stillDense = true;
+                    rt.ScanZeroAlloc((int physId, RecordRow row) => {
+                        if (row.IsNullCol(idc.colIndex)) {
+                            stillDense = false;
+                            return false;
+                        }
+                        long act = idc.dataType == RecordDataType.Int64 ? row.GetInt64Fast(idc) : (long)row.GetInt32Fast(idc);
+                        if (act != (long)physId) {
+                            stillDense = false;
+                            return false;
+                        }
+                        return true;
+                    });
+                    if (!stillDense) {
+                        this.idDenseCache[tn] = false;
+                        d.kv!.Put("__sql_id_dense:" + tn, "0");
+                        rt.EnsurePagedIndex(idc.name, 8L * 1024L * 1024L);
+                    }
+                }
+            }
+
+            // 保留单调递增的 id_max，防止行号收缩后自增主键回退冲突
+            if (prevIdMax > 0L) {
+                this.idMaxCache[tn] = prevIdMax;
+                d.kv!.Put("__sql_id_max:" + tn, Convert.ToString(prevIdMax));
+            }
+        }
+
+        if (d.kv != null) {
+            d.kv!.Checkpoint();
+        }
+        this.BumpSharedWriteVersionLocked();
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private void ExecAnalyzeLocked(string tableName) {
+        ZanDatabase d = this.db!;
+        List<string> targets = new List<string>();
+        if (tableName != null && tableName.Length > 0) {
+            if (!this.TableExistsLocked(tableName)) {
+                this.lastError = "no such table: " + tableName;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            targets.Add(tableName);
+        } else {
+            List<string> allTables = d.ListRecordTables();
+            CubeSharedDbEntry? se = this.sharedEntry;
+            for (int i = 0; i < allTables.Count; i = i + 1) {
+                string tn = allTables[i];
+                if (this.IsTableDroppedInTxLocked(tn)) { continue; }
+                if (se != null && se.IsTableHiddenFromConn(tn, this.connId)) { continue; }
+                targets.Add(tn);
+            }
+        }
+
+        for (int ti = 0; ti < targets.Count; ti = ti + 1) {
+            this.AnalyzeSingleTableLocked(targets[ti]);
+        }
+        if (d.kv != null) {
+            d.kv!.Checkpoint();
+        }
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private void AnalyzeSingleTableLocked(string tableName) {
+        RecordTable rt = this.RequireTableLocked(tableName);
+        RecordSchema schema = rt.Schema();
+        int colCount = schema.columns.Count;
+        long totalRows = 0L;
+
+        long[] nullCnts = new long[colCount];
+        bool[] hasMinMax = new bool[colCount];
+        long[] minInts = new long[colCount];
+        long[] maxInts = new long[colCount];
+        bool[] isIntCol = new bool[colCount];
+        bool[] isIndexedCol = new bool[colCount];
+        Dict<string, bool>[] distinctSets = new Dict<string, bool>[colCount];
+        bool[] ndvCapped = new bool[colCount];
+
+        for (int c = 0; c < colCount; c = c + 1) {
+            RecordColumn col = schema.columns[c];
+            isIntCol[c] = col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Int32;
+            isIndexedCol[c] = rt.GetPagedIndex(col.name) != null || rt.HasIndex(col.name);
+            distinctSets[c] = new Dict<string, bool>();
+            ndvCapped[c] = false;
+        }
+
+        rt.ScanZeroAlloc((int _id, RecordRow row) => {
+            totalRows = totalRows + 1L;
+            for (int c = 0; c < colCount; c = c + 1) {
+                RecordColumn col = schema.columns[c];
+                if (row.IsNullCol(col.colIndex)) {
+                    nullCnts[c] = nullCnts[c] + 1L;
+                    continue;
+                }
+                if (isIntCol[c]) {
+                    long iv = col.dataType == RecordDataType.Int64 ? row.GetInt64Fast(col) : (long)row.GetInt32Fast(col);
+                    if (!hasMinMax[c]) {
+                        minInts[c] = iv;
+                        maxInts[c] = iv;
+                        hasMinMax[c] = true;
+                    } else {
+                        if (iv < minInts[c]) { minInts[c] = iv; }
+                        if (iv > maxInts[c]) { maxInts[c] = iv; }
+                    }
+                    if (!ndvCapped[c]) {
+                        string k = Convert.ToString(iv);
+                        if (!distinctSets[c].ContainsKey(k)) {
+                            if (distinctSets[c].Count < CubeSqlConnection.MAX_ANALYZE_NDV_TRACK) {
+                                distinctSets[c][k] = true;
+                            } else {
+                                ndvCapped[c] = true;
+                            }
+                        }
+                    }
+                } else if (!ndvCapped[c]) {
+                    string k = CubeSqlConnection.ColValueKey(row, col);
+                    if (!distinctSets[c].ContainsKey(k)) {
+                        if (distinctSets[c].Count < CubeSqlConnection.MAX_ANALYZE_NDV_TRACK) {
+                            distinctSets[c][k] = true;
+                        } else {
+                            ndvCapped[c] = true;
+                        }
+                    }
+                }
+            }
+            return true;
+        });
+
+        Dict<string, CubeColStats> tblStats = new Dict<string, CubeColStats>();
+        string enc = Convert.ToString(totalRows);
+        for (int c = 0; c < colCount; c = c + 1) {
+            RecordColumn col = schema.columns[c];
+            long ndv = (long)distinctSets[c].Count;
+            if (ndvCapped[c] && totalRows > ndv) {
+                ndv = totalRows;
+            }
+            CubeColStats st = new CubeColStats();
+            st.rowCount = totalRows;
+            st.ndv = ndv;
+            st.nullCount = nullCnts[c];
+            st.hasIntRange = hasMinMax[c];
+            st.minInt = minInts[c];
+            st.maxInt = maxInts[c];
+            st.isIndexed = isIndexedCol[c];
+            tblStats[CubeSqlParser.AsciiLower(col.name)] = st;
+
+            enc = enc + "\x1e" + col.name
+                + "\x1f" + Convert.ToString(ndv)
+                + "\x1f" + Convert.ToString(nullCnts[c])
+                + "\x1f" + (hasMinMax[c] ? "1" : "0")
+                + "\x1f" + Convert.ToString(minInts[c])
+                + "\x1f" + Convert.ToString(maxInts[c])
+                + "\x1f" + (isIndexedCol[c] ? "1" : "0");
+        }
+        this.colStatsCache[tableName] = tblStats;
+        this.db!.kv!.Put("__sql_stat1:" + tableName, enc);
+    }
+
+    private Dict<string, CubeColStats>? GetTableColStatsLocked(string tableName) {
+        if (tableName == null || tableName.Length == 0) { return null; }
+        Dict<string, CubeColStats> cached;
+        if (this.colStatsCache.TryGetValue(tableName, out cached)) {
+            return cached.Count > 0 ? cached : null;
+        }
+        string raw = this.db!.kv!.Get("__sql_stat1:" + tableName);
+        Dict<string, CubeColStats> parsed = new Dict<string, CubeColStats>();
+        if (raw != null && raw.Length > 0) {
+            List<string> lines = raw.Split("\x1e");
+            if (lines.Count >= 1 && lines[0].Length > 0) {
+                long rc = Convert.ToInt64(lines[0]);
+                for (int i = 1; i < lines.Count; i = i + 1) {
+                    if (lines[i].Length == 0) { continue; }
+                    List<string> f = lines[i].Split("\x1f");
+                    if (f.Count < 6) { continue; }
+                    CubeColStats st = new CubeColStats();
+                    st.rowCount = rc;
+                    st.ndv = Convert.ToInt64(f[1]);
+                    st.nullCount = Convert.ToInt64(f[2]);
+                    st.hasIntRange = f[3] == "1";
+                    st.minInt = Convert.ToInt64(f[4]);
+                    st.maxInt = Convert.ToInt64(f[5]);
+                    st.isIndexed = f.Count > 6 ? (f[6] == "1") : false;
+                    parsed[CubeSqlParser.AsciiLower(f[0])] = st;
+                }
+            }
+        }
+        this.colStatsCache[tableName] = parsed;
+        return parsed.Count > 0 ? parsed : null;
+    }
+
+    private static void ExtractStat1TblFilter(CubeSqlPred? pred, DbParams prms, ref string filterTbl) {
+        if (pred == null) { return; }
+        if (pred.kind == CubeSqlPred.PRED_AND) {
+            CubeSqlConnection.ExtractStat1TblFilter(pred.left, prms, ref filterTbl);
+            CubeSqlConnection.ExtractStat1TblFilter(pred.right, prms, ref filterTbl);
+            return;
+        }
+        if (pred.kind == CubeSqlPred.PRED_CMP && pred.op == CubeSqlPred.OP_EQ && pred.val != null) {
+            string cl = CubeSqlParser.AsciiLower(pred.col);
+            if (cl == "tbl") { filterTbl = CubeSqlConnection.EvalText(pred.val!, prms); }
+        }
+    }
+
+    private DbResult QuerySqliteStat1Locked(CubeSqlPlan plan, List<CubeSqlSelectItem> sel, DbParams prms) {
+        string filterTbl = "";
+        CubeSqlConnection.ExtractStat1TblFilter(plan.wherePred, prms, ref filterTbl);
+
+        List<string> rowTbl = new List<string>();
+        List<string> rowIdx = new List<string>();
+        List<string> rowStat = new List<string>();
+
+        List<KvEntry> entries = new List<KvEntry>();
+        string prefix = "__sql_stat1:";
+        this.db!.kv!.ScanPrefix(prefix, 0, entries);
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            string k = entries[i].key;
+            if (k.Length <= prefix.Length) { continue; }
+            string tn = k.Substring(prefix.Length);
+            if (filterTbl.Length > 0 && CubeSqlParser.AsciiLower(tn) != CubeSqlParser.AsciiLower(filterTbl)) { continue; }
+            if (this.IsTableDroppedInTxLocked(tn)) { continue; }
+            string raw = entries[i].val;
+            if (raw == null || raw.Length == 0) { continue; }
+            List<string> lines = raw.Split("\x1e");
+            if (lines.Count < 1 || lines[0].Length == 0) { continue; }
+            long rc = Convert.ToInt64(lines[0]);
+            bool addedAny = false;
+            for (int li = 1; li < lines.Count; li = li + 1) {
+                List<string> f = lines[li].Split("\x1f");
+                if (f.Count < 7) { continue; }
+                if (f[6] != "1") { continue; }
+                long ndv = Convert.ToInt64(f[1]);
+                long avg = ndv > 0L ? (rc / ndv) : rc;
+                if (avg < 1L && rc > 0L) { avg = 1L; }
+                rowTbl.Add(tn);
+                rowIdx.Add("idx_" + tn + "_" + f[0]);
+                rowStat.Add(Convert.ToString(rc) + " " + Convert.ToString(avg));
+                addedAny = true;
+            }
+            if (!addedAny) {
+                rowTbl.Add(tn);
+                rowIdx.Add("");
+                rowStat.Add(Convert.ToString(rc));
+            }
+        }
+
+        DbResult res = new DbResult();
+        if (sel.Count == 1 && (sel[0].kind == CubeSqlSelectItem.SEL_COUNT_STAR || sel[0].kind == CubeSqlSelectItem.SEL_COUNT_COL)) {
+            res.SetColumnCount(1);
+            res.AddColumnName(sel[0].alias);
+            List<DbCell> cells = new List<DbCell>(1);
+            List<string> texts = new List<string>(1);
+            DbCell c = new DbCell(); c.kind = 1; c.ival = (long)rowTbl.Count;
+            cells.Add(c); texts.Add("");
+            res.AddRowCells(cells, texts);
+            return res;
+        }
+        bool isStar = sel.Count == 1 && sel[0].kind == CubeSqlSelectItem.SEL_STAR;
+        if (isStar) {
+            res.SetColumnCount(3);
+            res.AddColumnName("tbl");
+            res.AddColumnName("idx");
+            res.AddColumnName("stat");
+            for (int r = 0; r < rowTbl.Count; r = r + 1) {
+                List<string> vals = new List<string>(3);
+                vals.Add(rowTbl[r]);
+                vals.Add(rowIdx[r]);
+                vals.Add(rowStat[r]);
+                res.AddRow(vals);
+            }
+            return res;
+        }
+        res.SetColumnCount(sel.Count);
+        for (int i = 0; i < sel.Count; i = i + 1) { res.AddColumnName(sel[i].alias); }
+        for (int r = 0; r < rowTbl.Count; r = r + 1) {
+            List<string> vals = new List<string>(sel.Count);
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                string cl = CubeSqlParser.AsciiLower(sel[i].colName);
+                if (cl == "tbl") { vals.Add(rowTbl[r]); }
+                else if (cl == "idx") { vals.Add(rowIdx[r]); }
+                else if (cl == "stat") { vals.Add(rowStat[r]); }
+                else { vals.Add(""); }
+            }
+            res.AddRow(vals);
+        }
+        return res;
+    }
+
+    private DbResult QueryPragmaCubeStatsLocked(string filterTbl) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(7);
+        res.AddColumnName("tbl");
+        res.AddColumnName("col");
+        res.AddColumnName("rows");
+        res.AddColumnName("ndv");
+        res.AddColumnName("nulls");
+        res.AddColumnName("min_int");
+        res.AddColumnName("max_int");
+
+        List<KvEntry> entries = new List<KvEntry>();
+        string prefix = "__sql_stat1:";
+        this.db!.kv!.ScanPrefix(prefix, 0, entries);
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            string k = entries[i].key;
+            if (k.Length <= prefix.Length) { continue; }
+            string tn = k.Substring(prefix.Length);
+            if (filterTbl != null && filterTbl.Length > 0 && CubeSqlParser.AsciiLower(tn) != CubeSqlParser.AsciiLower(filterTbl)) { continue; }
+            string raw = entries[i].val;
+            if (raw == null || raw.Length == 0) { continue; }
+            List<string> lines = raw.Split("\x1e");
+            if (lines.Count < 1 || lines[0].Length == 0) { continue; }
+            string rcStr = lines[0];
+            for (int li = 1; li < lines.Count; li = li + 1) {
+                List<string> f = lines[li].Split("\x1f");
+                if (f.Count < 6) { continue; }
+                List<string> r = new List<string>(7);
+                r.Add(tn);
+                r.Add(f[0]);
+                r.Add(rcStr);
+                r.Add(f[1]);
+                r.Add(f[2]);
+                r.Add(f[3] == "1" ? f[4] : "");
+                r.Add(f[3] == "1" ? f[5] : "");
+                res.AddRow(r);
+            }
+        }
+        return res;
+    }
+}

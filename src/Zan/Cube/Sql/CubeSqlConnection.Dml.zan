@@ -800,7 +800,7 @@ public partial class CubeSqlConnection {
             }
         }
 
-        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, tx != null, denseId, this.HasNullsLocked(plan.tableName));
+        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, tx != null, denseId, this.HasNullsLocked(plan.tableName), this.GetTableColStatsLocked(plan.tableName));
         if (ep.emptyResult) { this.lastChanges = 0; return 0; }
         List<int>? targetIds = this.MaterializeCandidateIdsLocked(rt, ep);
 
@@ -1064,7 +1064,7 @@ public partial class CubeSqlConnection {
             }
         }
 
-        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, tx != null, denseId, this.HasNullsLocked(plan.tableName));
+        CubeExecPlan ep = CubeSqlOptimizer.Optimize(plan, rt, prms, tx != null, denseId, this.HasNullsLocked(plan.tableName), this.GetTableColStatsLocked(plan.tableName));
         if (ep.emptyResult) { this.lastChanges = 0; return 0; }
         List<int> matched = new List<int>();
         List<int>? cand = this.MaterializeCandidateIdsLocked(rt, ep);

@@ -1,0 +1,320 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeVacuumAnalyzeBusyTimeout;
+
+// Tier 3 深度加固回归测试：
+// 1. 在线 VACUUM [table] 空间回收与紧凑整理（.ztab / .zblob 显著瘦身、事务内拒绝、idDense/idMax 一致、索引与冷重启 integrity_check）
+// 2. ANALYZE [table] 统计信息采样持久化（sqlite_stat1 / PRAGMA cube_stats）与 CBO 选择度驱动索引选择
+// 3. PRAGMA busy_timeout 指数退避重试（瞬时锁/并发写冲突自动重试成功，确定性 UNIQUE 违规立即拒绝不空等）
+public class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void CleanupDir(string dir) {
+        if (Directory.Exists(dir)) {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    private static string TempSubDir(string name) {
+        string baseTmp = Path.GetTempPath();
+        if (baseTmp == null || baseTmp.Length == 0) { baseTmp = "."; }
+        return Path.Combine(baseTmp, name);
+    }
+
+    private static long FileLenOrZero(string path) {
+        if (!File.Exists(path)) { return 0L; }
+        PageFile pf = PageFile.OpenReadOnly(path);
+        if (!pf.IsOpen()) { return 0L; }
+        long sz = pf.Size();
+        pf.Close();
+        return sz;
+    }
+
+    private static string MakePayload(int id) {
+        string unit = "payload_" + Convert.ToString(id) + "_0123456789abcdef_";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 16; i = i + 1) {
+            sb.Append(unit);
+        }
+        return sb.ToString();
+    }
+
+    private static void TestOnlineVacuumReclamation() {
+        string dir = TempSubDir("cube_t3_vacuum");
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER, tag TEXT, payload TEXT)", new DbParams());
+        conn.Execute("CREATE INDEX idx_items_cat ON items (cat)", new DbParams());
+        conn.Execute("CREATE INDEX idx_items_tag ON items (tag)", new DbParams());
+
+        // 插入 400 行含大段 VarStr 载荷的数据
+        conn.BeginTransaction();
+        for (int i = 1; i <= 400; i = i + 1) {
+            string tag = "tag_" + Convert.ToString(i % 20);
+            string payload = MakePayload(i);
+            conn.Execute("INSERT INTO items (id, cat, tag, payload) VALUES (?, ?, ?, ?)", DbParams.Of(i, i % 10, tag, payload));
+        }
+        conn.Commit();
+
+        // 事务内执行 VACUUM 必须被拒绝
+        conn.BeginTransaction();
+        bool rejectedInTx = false;
+        try {
+            conn.Execute("VACUUM", new DbParams());
+        } catch (DbException) {
+            rejectedInTx = true;
+        }
+        Assert(rejectedInTx, "VACUUM inside active transaction must be rejected");
+        conn.Rollback();
+
+        // 删除前 320 行（80%），制造大量墓碑空洞与孤立 blob，且强制剩余行物理槽位相对 id 前移
+        conn.Execute("DELETE FROM items WHERE id <= 320", new DbParams());
+        conn.Execute("PRAGMA wal_checkpoint", new DbParams());
+
+        string tabPath = dbPath + ".items.ztab";
+        string blobPath = dbPath + ".items.zblob";
+        long tabBefore = FileLenOrZero(tabPath);
+        long blobBefore = FileLenOrZero(blobPath);
+        long totalBefore = tabBefore + blobBefore;
+        Assert(totalBefore > 100000L, "Expected pre-vacuum disk size > 100KB, got " + Convert.ToString(totalBefore));
+
+        // 执行在线 VACUUM
+        conn.Execute("VACUUM items", new DbParams());
+
+        long tabAfter = FileLenOrZero(tabPath);
+        long blobAfter = FileLenOrZero(blobPath);
+        long totalAfter = tabAfter + blobAfter;
+        Assert(totalAfter * 2L < totalBefore,
+            "VACUUM did not reclaim expected space: before=" + Convert.ToString(totalBefore) + " after=" + Convert.ToString(totalAfter));
+
+        // 验证剩余 80 行主键点查、二级索引查、VarStr 完整性
+        DbResult cntRes = conn.Query("SELECT COUNT(*) FROM items", new DbParams());
+        Assert(cntRes.GetInt(0, 0) == 80L, "Expected 80 rows after VACUUM, got " + cntRes.GetString(0, 0));
+
+        DbResult p321 = conn.Query("SELECT id, cat, tag, payload FROM items WHERE id = 321", new DbParams());
+        Assert(p321.RowCount() == 1 && p321.GetInt(0, 0) == 321L && p321.GetInt(0, 1) == 1L && p321.GetString(0, 3) == MakePayload(321),
+            "PK lookup after VACUUM mismatch for id=321");
+
+        DbResult p400 = conn.Query("SELECT id, payload FROM items WHERE id = 400", new DbParams());
+        Assert(p400.RowCount() == 1 && p400.GetInt(0, 0) == 400L && p400.GetString(0, 1) == MakePayload(400),
+            "PK lookup after VACUUM mismatch for id=400");
+
+        DbResult catRes = conn.Query("SELECT COUNT(*) FROM items WHERE cat = 5", new DbParams());
+        Assert(catRes.GetInt(0, 0) == 8L, "Secondary int index after VACUUM mismatch, got " + catRes.GetString(0, 0));
+
+        DbResult tagRes = conn.Query("SELECT COUNT(*) FROM items WHERE tag = 'tag_5'", new DbParams());
+        Assert(tagRes.GetInt(0, 0) == 4L, "Secondary text index after VACUUM mismatch, got " + tagRes.GetString(0, 0));
+
+        // 验证自增主键 id_max 未回退（新插入行 id 必须 > 400）
+        conn.Execute("INSERT INTO items (cat, tag, payload) VALUES (9, 'tag_new', 'fresh')", new DbParams());
+        long newId = conn.LastInsertId();
+        Assert(newId > 400L, "Auto-increment id regressed after VACUUM: " + Convert.ToString(newId));
+
+        // 全库 VACUUM 语法再次验证
+        conn.Execute("VACUUM", new DbParams());
+        conn.Close();
+
+        // 冷重启核验 + integrity_check
+        CubeSqlConnection reopen = CubeSqlConnection.Open(dbPath);
+        DbResult rCnt = reopen.Query("SELECT COUNT(*) FROM items", new DbParams());
+        Assert(rCnt.GetInt(0, 0) == 81L, "Reopen count mismatch after VACUUM: " + rCnt.GetString(0, 0));
+        DbResult rNew = reopen.Query("SELECT payload FROM items WHERE id = ?", DbParams.Of(newId));
+        Assert(rNew.RowCount() == 1 && rNew.GetString(0, 0) == "fresh", "Reopen new row mismatch after VACUUM");
+        DbResult ic = reopen.Query("PRAGMA integrity_check", new DbParams());
+        Assert(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok", "integrity_check failed after VACUUM: " + (ic.RowCount() > 0 ? ic.GetString(0, 0) : "empty"));
+        reopen.Close();
+
+        Console.WriteLine("VACUUM_OK before_bytes=" + Convert.ToString(totalBefore) + " after_bytes=" + Convert.ToString(totalAfter));
+        CleanupDir(dir);
+    }
+
+    private static void TestAnalyzeCboSelectivity() {
+        string dir = TempSubDir("cube_t3_analyze");
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE events (id INTEGER PRIMARY KEY, status INTEGER, user_id INTEGER, score INTEGER, region TEXT)", new DbParams());
+        conn.Execute("CREATE INDEX idx_ev_status ON events (status)", new DbParams());
+        conn.Execute("CREATE INDEX idx_ev_user ON events (user_id)", new DbParams());
+        conn.Execute("CREATE INDEX idx_ev_score ON events (score)", new DbParams());
+
+        conn.BeginTransaction();
+        for (int i = 0; i < 2000; i = i + 1) {
+            int status = i % 2;            // 低基数 NDV = 2
+            int userId = (i % 1000) + 1;   // 高基数 NDV = 1000
+            int score = i % 1000;          // 范围 [0, 999]
+            string reg = "r" + Convert.ToString(i % 5);
+            conn.Execute("INSERT INTO events (id, status, user_id, score, region) VALUES (?, ?, ?, ?, ?)",
+                DbParams.Of(i + 1, status, userId, score, reg));
+        }
+        conn.Commit();
+
+        // ANALYZE 前：两列均为等值索引，静态打分平局时选第一个谓词列 status
+        DbResult prePlan = conn.Query("EXPLAIN QUERY PLAN SELECT id, region FROM events WHERE status = 1 AND user_id = 42", new DbParams());
+        string preDetail = prePlan.GetString(0, 3);
+        Assert(preDetail.IndexOf("(status=?)") >= 0, "Expected static tie-break to pick status before ANALYZE, got: " + preDetail);
+
+        // 运行 ANALYZE
+        conn.Execute("ANALYZE events", new DbParams());
+
+        // 验证 sqlite_stat1 虚拟表与 PRAGMA cube_stats
+        DbResult stat1 = conn.Query("SELECT * FROM sqlite_stat1 WHERE tbl = 'events'", new DbParams());
+        Assert(stat1.RowCount() >= 3, "Expected >= 3 index rows in sqlite_stat1, got " + Convert.ToString(stat1.RowCount()));
+        bool sawStatusStat = false;
+        bool sawUserStat = false;
+        for (int i = 0; i < stat1.RowCount(); i = i + 1) {
+            string idxName = stat1.GetString(i, 1);
+            string statStr = stat1.GetString(i, 2);
+            if (idxName == "idx_events_status" && statStr == "2000 1000") { sawStatusStat = true; }
+            if (idxName == "idx_events_user_id" && statStr == "2000 2") { sawUserStat = true; }
+        }
+        Assert(sawStatusStat && sawUserStat, "sqlite_stat1 missing expected status/user_id stats");
+
+        DbResult cstats = conn.Query("PRAGMA cube_stats(events)", new DbParams());
+        Assert(cstats.RowCount() == 5, "Expected 5 column stat rows in PRAGMA cube_stats");
+
+        // ANALYZE 后：无论谓词书写顺序如何，CBO 均必须优先选择高基数 user_id 索引
+        DbResult postPlan = conn.Query("EXPLAIN QUERY PLAN SELECT id, region FROM events WHERE status = 1 AND user_id = 42", new DbParams());
+        string postDetail = postPlan.GetString(0, 3);
+        Assert(postDetail.IndexOf("(user_id=?)") >= 0, "Expected CBO to pick high-NDV user_id after ANALYZE, got: " + postDetail);
+
+        // 窄范围 vs 低基数等值：score BETWEEN 500 AND 501 (估算 4 行) 必须优于 status = 1 (估算 1000 行)
+        DbResult rangePlan = conn.Query("EXPLAIN QUERY PLAN SELECT id FROM events WHERE status = 1 AND score BETWEEN 500 AND 501", new DbParams());
+        string rangeDetail = rangePlan.GetString(0, 3);
+        Assert(rangeDetail.IndexOf("(score RANGE)") >= 0, "Expected CBO to pick narrow range score over low-NDV status, got: " + rangeDetail);
+
+        // 核验实际查询结果准确无误
+        DbResult q1 = conn.Query("SELECT id FROM events WHERE status = 1 AND user_id = 42", new DbParams());
+        Assert(q1.RowCount() == 2, "Expected 2 rows for status=1 AND user_id=42, got " + Convert.ToString(q1.RowCount()));
+        DbResult q2 = conn.Query("SELECT id FROM events WHERE status = 1 AND score BETWEEN 500 AND 501", new DbParams());
+        Assert(q2.RowCount() == 2, "Expected 2 rows for status=1 AND score BETWEEN 500 AND 501, got " + Convert.ToString(q2.RowCount()));
+        conn.Close();
+
+        // 冷重启后无需重新 ANALYZE，统计信息已持久化并直接驱动 CBO
+        CubeSqlConnection reopen = CubeSqlConnection.Open(dbPath);
+        DbResult reopenPlan = reopen.Query("EXPLAIN QUERY PLAN SELECT id, region FROM events WHERE status = 1 AND user_id = 42", new DbParams());
+        string reopenDetail = reopenPlan.GetString(0, 3);
+        Assert(reopenDetail.IndexOf("(user_id=?)") >= 0, "Expected persisted CBO stats after reopen, got: " + reopenDetail);
+        reopen.Close();
+
+        Console.WriteLine("ANALYZE_CBO_OK pre=" + preDetail + " post=" + postDetail);
+        CleanupDir(dir);
+    }
+
+    private static void TestBusyTimeoutRetry() {
+        string dir = TempSubDir("cube_t3_busy_timeout");
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/db";
+
+        // 3a. 瞬时表锁竞争：busy_timeout=0 立即抛 Code=5，busy_timeout=1500 自动退避等待解锁后成功
+        CubeSqlConnection c1 = CubeSqlConnection.Open(dbPath);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        c1.Execute("BEGIN", new DbParams());
+        c1.Execute("CREATE TABLE contested (id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+
+        c2.Execute("PRAGMA busy_timeout = 0", new DbParams());
+        bool fastFailedBusy = false;
+        try {
+            c2.Execute("CREATE TABLE contested (id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+        } catch (DbException ex) {
+            if (ex.Code == 5) { fastFailedBusy = true; }
+        }
+        Assert(fastFailedBusy, "Expected immediate SQLITE_BUSY (Code=5) with busy_timeout=0");
+
+        using (AtomicInt holderDone = new AtomicInt(0)) {
+            Thread.Start(delegate() {
+                Thread.Sleep(60);
+                c1.Rollback();
+                holderDone.Store(1);
+            });
+            c2.Execute("PRAGMA busy_timeout = 1500", new DbParams());
+            long t0 = Stopwatch.GetMilliseconds();
+            c2.Execute("CREATE TABLE contested (id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+            long elapsed = Stopwatch.GetMilliseconds() - t0;
+            while (holderDone.Load() == 0) { Thread.Sleep(5); }
+            Assert(elapsed >= 30L && elapsed < 1500L, "Expected busy_timeout backoff to succeed after holder rollback, elapsed=" + Convert.ToString(elapsed));
+        }
+
+        // 3b. 确定性约束冲突（Code=19）绝不重试空等
+        c2.Execute("INSERT INTO contested (id, v) VALUES (1, 10)", new DbParams());
+        long uniqStart = Stopwatch.GetMilliseconds();
+        bool uniqRejected = false;
+        try {
+            c2.Execute("INSERT INTO contested (id, v) VALUES (1, 20)", new DbParams());
+        } catch (DbException ex) {
+            if (ex.Code == 19) { uniqRejected = true; }
+        }
+        long uniqMs = Stopwatch.GetMilliseconds() - uniqStart;
+        Assert(uniqRejected && uniqMs < 200L, "Expected immediate UNIQUE rejection without waiting for busy_timeout, ms=" + Convert.ToString(uniqMs));
+
+        c1.Close();
+        c2.Close();
+
+        // 3c. 多线程并发写同一热点行：单语句事务脚本在 busy_timeout=2000 下 100% 自动退避重试成功
+        CubeSqlConnection init = CubeSqlConnection.Open(dbPath);
+        init.Execute("CREATE TABLE counters (id INTEGER PRIMARY KEY, v INTEGER)", new DbParams());
+        init.Execute("INSERT INTO counters (id, v) VALUES (1, 0)", new DbParams());
+        init.Close();
+
+        int workers = 4;
+        int iters = 25;
+        using (AtomicInt doneWorkers = new AtomicInt(0))
+        using (AtomicInt errCount = new AtomicInt(0)) {
+            for (int w = 0; w < workers; w = w + 1) {
+                Thread.Start(delegate() {
+                    CubeSqlConnection wc = CubeSqlConnection.Open(dbPath);
+                    wc.Execute("PRAGMA busy_timeout = 2000", new DbParams());
+                    for (int k = 0; k < iters; k = k + 1) {
+                        try {
+                            wc.Execute("BEGIN; UPDATE counters SET v = v + 1 WHERE id = 1; COMMIT;", new DbParams());
+                        } catch (Exception) {
+                            errCount.Increment();
+                        }
+                    }
+                    wc.Close();
+                    doneWorkers.Increment();
+                });
+            }
+            while (doneWorkers.Load() < workers) { Thread.Sleep(5); }
+            Assert(errCount.Load() == 0L, "Expected 0 errors with busy_timeout=2000 under contention, got " + Convert.ToString(errCount.Load()));
+        }
+
+        CubeSqlConnection check = CubeSqlConnection.Open(dbPath);
+        DbResult cr = check.Query("SELECT v FROM counters WHERE id = 1", new DbParams());
+        Assert(cr.RowCount() == 1 && cr.GetInt(0, 0) == (long)(workers * iters),
+            "Expected counter=" + Convert.ToString(workers * iters) + ", got " + cr.GetString(0, 0));
+        check.Close();
+
+        Console.WriteLine("BUSY_TIMEOUT_OK workers=4 total_updates=" + Convert.ToString(workers * iters));
+        CleanupDir(dir);
+    }
+
+    public static void Main(string[] args) {
+        try {
+            TestOnlineVacuumReclamation();
+            TestAnalyzeCboSelectivity();
+            TestBusyTimeoutRetry();
+            Console.WriteLine("ALL_VACUUM_ANALYZE_BUSY_TIMEOUT_PASSED");
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL_UNHANDLED: " + ex.Message);
+            Environment.Exit(1);
+        }
+    }
+}

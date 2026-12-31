@@ -1117,7 +1117,7 @@ public partial class CubeSqlConnection {
                 combined = andNode;
             }
             tmp.wherePred = combined;
-            leftEp = CubeSqlOptimizer.Optimize(tmp, lRt, prms, this.activeTx != null, this.IsTableIdDenseLocked(plan.tableName), this.HasNullsLocked(plan.tableName));
+            leftEp = CubeSqlOptimizer.Optimize(tmp, lRt, prms, this.activeTx != null, this.IsTableIdDenseLocked(plan.tableName), this.HasNullsLocked(plan.tableName), this.GetTableColStatsLocked(plan.tableName));
             leftCandIds = this.MaterializeCandidateIdsLocked(lRt, leftEp);
         }
 

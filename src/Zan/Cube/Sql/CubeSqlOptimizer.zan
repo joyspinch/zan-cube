@@ -5,12 +5,33 @@ using Zan.Data;
 namespace Zan.Cube;
 
 
+public class CubeColStats {
+    public long rowCount;
+    public long ndv;
+    public long nullCount;
+    public bool hasIntRange;
+    public long minInt;
+    public long maxInt;
+    public bool isIndexed;
+
+    public CubeColStats() {
+        this.rowCount = 0L;
+        this.ndv = 0L;
+        this.nullCount = 0L;
+        this.hasIntRange = false;
+        this.minInt = 0L;
+        this.maxInt = 0L;
+        this.isIndexed = false;
+    }
+}
+
 // 规则 + 代价混合查询优化器：
 // 1. CNF 合取展平 + 复合 AND 索引评分下推（自动合并 col >= lo AND col <= hi、半开放区间、IN 列表、PK 点查/范围）
-// 2. 索引已满足条件自动裁剪（residualPreds 瘦身，消除冗余回表谓词求值）
-// 3. 覆盖索引零回表检测（COUNT(*) / SELECT id / SELECT id, eqIdxCol 零 rt.Get()）
-// 4. ORDER BY 序消除（PK 序 / PagedBTree 叶序提前截断）与 Top-K 有界堆规划
-// 5. EXPLAIN QUERY PLAN 四列标准格式生成
+// 2. ANALYZE 统计信息驱动的 CBO 选择度评分（高基数 NDV / 窄区间优先）
+// 3. 索引已满足条件自动裁剪（residualPreds 瘦身，消除冗余回表谓词求值）
+// 4. 覆盖索引零回表检测（COUNT(*) / SELECT id / SELECT id, eqIdxCol 零 rt.Get()）
+// 5. ORDER BY 序消除（PK 序 / PagedBTree 叶序提前截断）与 Top-K 有界堆规划
+// 6. EXPLAIN QUERY PLAN 四列标准格式生成
 public class CubeSqlOptimizer {
     private static const long MIN_SAFE_INT64 = -9000000000000000000L;
     private static const long MAX_SAFE_INT64 = 9000000000000000000L;
@@ -66,8 +87,19 @@ public class CubeSqlOptimizer {
         return "";
     }
 
+    private static int EstRowsToBonus(long estRows, int maxBonus, int step) {
+        long x = estRows > 1L ? estRows : 1L;
+        int bits = 0;
+        while (x > 1L) {
+            x = x >> 1;
+            bits = bits + 1;
+        }
+        int b = maxBonus - bits * step;
+        return b > 0 ? b : 0;
+    }
+
     // 为单表 SELECT / UPDATE / DELETE 生成最优物理执行计划
-    public static CubeExecPlan Optimize(CubeSqlPlan sql, RecordTable rt, DbParams prms, bool hasActiveTx, bool denseIdPk = false, bool hasNulls = false) {
+    public static CubeExecPlan Optimize(CubeSqlPlan sql, RecordTable rt, DbParams prms, bool hasActiveTx, bool denseIdPk = false, bool hasNulls = false, Dict<string, CubeColStats>? colStats = null) {
         CubeExecPlan ep = new CubeExecPlan(sql.tableName);
         RecordSchema schema = rt.Schema();
 
@@ -80,7 +112,7 @@ public class CubeSqlOptimizer {
 
         // 活跃事务内写集未刷盘，除主键等值外保守走全表扫描以保障读己之写一致性
         if (!hasActiveTx && conjuncts.Count > 0) {
-            CubeSqlOptimizer.ChooseBestAccessPath(ep, conjuncts, rt, schema, prms, denseIdPk, hasNulls);
+            CubeSqlOptimizer.ChooseBestAccessPath(ep, conjuncts, rt, schema, prms, denseIdPk, hasNulls, colStats);
         } else {
             // 活跃事务内仍允许主键等值点查（tx.Get 读己之写）
             bool pickedTxPk = false;
@@ -154,7 +186,7 @@ public class CubeSqlOptimizer {
         return false;
     }
 
-    private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms, bool denseIdPk, bool hasNulls) {
+    private static void ChooseBestAccessPath(CubeExecPlan ep, List<CubeSqlPred> conjuncts, RecordTable rt, RecordSchema schema, DbParams prms, bool denseIdPk, bool hasNulls, Dict<string, CubeColStats>? colStats) {
         int bestScore = 0;
         int bestKind = CubeExecPlan.ACCESS_SCAN;
         string bestCol = "";
@@ -312,7 +344,7 @@ public class CubeSqlOptimizer {
                 return;
             }
 
-            // 对当前列候选路径打分（越高越优）
+            // 对当前列候选路径打分（越高越优；存在 ANALYZE 统计信息时采用选择度 CBO 评分）
             int score = 0;
             int candKind = CubeExecPlan.ACCESS_SCAN;
             if (isPk) {
@@ -321,10 +353,47 @@ public class CubeSqlOptimizer {
                 else if (hasLo && hasHi) { score = 850; candKind = CubeExecPlan.ACCESS_PK_RANGE; }
                 else if (hasLo || hasHi) { score = 500; candKind = CubeExecPlan.ACCESS_PK_RANGE; }
             } else {
-                if (hasEq) { score = isPaged ? 800 : 750; candKind = CubeExecPlan.ACCESS_IDX_EQ; }
-                else if (hasIn) { score = isPaged ? 700 : 680; candKind = CubeExecPlan.ACCESS_IDX_IN; }
-                else if (hasLo && hasHi) { score = isPaged ? 650 : 600; candKind = CubeExecPlan.ACCESS_IDX_RANGE; }
-                else if (hasLo || hasHi) { score = isPaged ? 420 : 350; candKind = CubeExecPlan.ACCESS_IDX_RANGE; }
+                CubeColStats? cst = null;
+                if (colStats != null) {
+                    CubeColStats foundSt;
+                    if (colStats!.TryGetValue(CubeSqlParser.AsciiLower(canonicalCol), out foundSt) && foundSt.rowCount > 0L) {
+                        cst = foundSt;
+                    }
+                }
+                if (cst != null) {
+                    long rcCnt = cst!.rowCount;
+                    long ndv = cst!.ndv > 0L ? cst!.ndv : 1L;
+                    if (hasEq) {
+                        long est = rcCnt / ndv;
+                        score = (isPaged ? 760 : 730) + CubeSqlOptimizer.EstRowsToBonus(est, 200, 10);
+                        candKind = CubeExecPlan.ACCESS_IDX_EQ;
+                    } else if (hasIn) {
+                        int inCnt = inI != null ? inI!.Count : (inS != null ? inS!.Count : 1);
+                        long est = (rcCnt * (long)inCnt) / ndv;
+                        score = (isPaged ? 700 : 680) + CubeSqlOptimizer.EstRowsToBonus(est, 160, 8);
+                        candKind = CubeExecPlan.ACCESS_IDX_IN;
+                    } else if (hasLo && hasHi) {
+                        long est = rcCnt / 4L;
+                        if (cst!.hasIntRange && cst!.maxInt > cst!.minInt) {
+                            long cLo = lo < cst!.minInt ? cst!.minInt : lo;
+                            long cHi = hi > cst!.maxInt ? cst!.maxInt : hi;
+                            long span = cst!.maxInt - cst!.minInt + 1L;
+                            long qSpan = cHi >= cLo ? (cHi - cLo + 1L) : 0L;
+                            if (qSpan > span) { qSpan = span; }
+                            est = (rcCnt * qSpan) / span;
+                        }
+                        score = (isPaged ? 720 : 690) + CubeSqlOptimizer.EstRowsToBonus(est, 200, 10);
+                        candKind = CubeExecPlan.ACCESS_IDX_RANGE;
+                    } else if (hasLo || hasHi) {
+                        score = isPaged ? 420 : 350;
+                        candKind = CubeExecPlan.ACCESS_IDX_RANGE;
+                    }
+                } else {
+                    if (hasEq) { score = isPaged ? 800 : 750; candKind = CubeExecPlan.ACCESS_IDX_EQ; }
+                    else if (hasIn) { score = isPaged ? 700 : 680; candKind = CubeExecPlan.ACCESS_IDX_IN; }
+                    else if (hasLo && hasHi) { score = isPaged ? 650 : 600; candKind = CubeExecPlan.ACCESS_IDX_RANGE; }
+                    else if (hasLo || hasHi) { score = isPaged ? 420 : 350; candKind = CubeExecPlan.ACCESS_IDX_RANGE; }
+                }
             }
 
             if (score > bestScore) {

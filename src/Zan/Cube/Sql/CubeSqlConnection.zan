@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using Zan.Data;
@@ -132,6 +133,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private Dict<string, string> intPkColCache;
     private Dict<string, List<CubeSqlColMeta>> colMetaCache;
     private Dict<string, bool> hasNullsCache;
+    private Dict<string, Dict<string, CubeColStats>> colStatsCache;
     private CubeDbTx? activeTx;
     private bool activeTxHasOps;
     private List<string>? txnCreatedTables;
@@ -169,6 +171,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.intPkColCache = new Dict<string, string>();
         this.colMetaCache = new Dict<string, List<CubeSqlColMeta>>();
         this.hasNullsCache = new Dict<string, bool>();
+        this.colStatsCache = new Dict<string, Dict<string, CubeColStats>>();
         this.activeTx = null;
         this.activeTxHasOps = false;
         this.txnCreatedTables = null;
@@ -301,6 +304,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             d.kv!.Delete("__sql_id_max:" + tname);
             d.kv!.Delete("__sql_meta:" + tname);
             d.kv!.Delete("__sql_has_nulls:" + tname);
+            d.kv!.Delete("__sql_stat1:" + tname);
             d.kv!.Delete(k);
             d.DropRecordTable(tname);
         }
@@ -399,30 +403,56 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         return this.Execute(sql, new DbParams());
     }
 
+    private int ExecuteCoreLocked(string sql, DbParams prms) {
+        // 热路径快查：单语句直接命中计划缓存，免 SplitStatements 扫描
+        CubeSqlPlan cached;
+        if (this.planCache.TryGetValue(sql, out cached)) {
+            return this.ExecutePlanLocked(cached, prms);
+        }
+        List<string> stmts = CubeSqlParser.SplitStatements(sql);
+        if (stmts.Count == 0) { return 0; }
+        if (stmts.Count == 1) {
+            if (this.TryExecuteAdvancedDdlLocked(stmts[0])) { return 0; }
+            CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, stmts[0]);
+            return this.ExecutePlanLocked(plan, prms);
+        }
+        int affected = 0;
+        for (int i = 0; i < stmts.Count; i = i + 1) {
+            if (this.TryExecuteAdvancedDdlLocked(stmts[i])) { continue; }
+            CubeSqlPlan p = CubeSqlParser.ParseSingle(stmts[i]);
+            DbParams usePrms = i == 0 ? prms : new DbParams();
+            affected = this.ExecutePlanLocked(p, usePrms);
+        }
+        return affected;
+    }
+
     public int Execute(string sql, DbParams prms) {
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
             if (sql == null) { throw new DbException("sql is null", 1, DbProvider.SQLite); }
-            // 热路径快查：单语句直接命中计划缓存，免 SplitStatements 扫描
-            CubeSqlPlan cached;
-            if (this.planCache.TryGetValue(sql, out cached)) {
-                return this.ExecutePlanLocked(cached, prms);
+            if (this.inTxn || this.busyTimeoutMs <= 0) {
+                return this.ExecuteCoreLocked(sql, prms);
             }
-            List<string> stmts = CubeSqlParser.SplitStatements(sql);
-            if (stmts.Count == 0) { return 0; }
-            if (stmts.Count == 1) {
-                if (this.TryExecuteAdvancedDdlLocked(stmts[0])) { return 0; }
-                CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, stmts[0]);
-                return this.ExecutePlanLocked(plan, prms);
+            long deadlineMs = Stopwatch.GetMilliseconds() + (long)this.busyTimeoutMs;
+            int sleepMs = 1;
+            while (true) {
+                try {
+                    return this.ExecuteCoreLocked(sql, prms);
+                } catch (DbException ex) {
+                    if (ex.Code != 5 || this.inTxn || this.busyTimeoutMs <= 0) {
+                        throw ex;
+                    }
+                    long nowMs = Stopwatch.GetMilliseconds();
+                    if (nowMs >= deadlineMs) {
+                        throw ex;
+                    }
+                    int waitMs = sleepMs;
+                    long rem = deadlineMs - nowMs;
+                    if ((long)waitMs > rem) { waitMs = (int)rem; }
+                    if (waitMs > 0) { Thread.Sleep(waitMs); }
+                    if (sleepMs < 16) { sleepMs = sleepMs * 2; }
+                }
             }
-            int affected = 0;
-            for (int i = 0; i < stmts.Count; i = i + 1) {
-                if (this.TryExecuteAdvancedDdlLocked(stmts[i])) { continue; }
-                CubeSqlPlan p = CubeSqlParser.ParseSingle(stmts[i]);
-                DbParams usePrms = i == 0 ? prms : new DbParams();
-                affected = this.ExecutePlanLocked(p, usePrms);
-            }
-            return affected;
         }
     }
 
@@ -528,6 +558,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.intPkColCache.Clear();
             this.colMetaCache.Clear();
             this.hasNullsCache.Clear();
+            this.colStatsCache.Clear();
             Dict<string, string>? tvm = this.tempViews;
             if (tvm != null) { tvm.Clear(); this.tempViews = null; }
             keyToRelease = this.dbKey;
@@ -626,6 +657,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.intPkColCache.Clear();
         this.colMetaCache.Clear();
         this.hasNullsCache.Clear();
+        this.colStatsCache.Clear();
         this.seenMetaVersion = ver;
     }
 
@@ -682,6 +714,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.db!.kv!.Delete("__sql_id_max:" + name);
             this.db!.kv!.Delete("__sql_meta:" + name);
             this.db!.kv!.Delete("__sql_has_nulls:" + name);
+            this.db!.kv!.Delete("__sql_stat1:" + name);
             this.db!.kv!.Delete("__sql_uncommitted_tbl:" + name);
             this.db!.DropRecordTable(name);
         }
@@ -1100,6 +1133,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.intPkColCache.Remove(name);
         this.colMetaCache.Remove(name);
         this.hasNullsCache.Remove(name);
+        this.colStatsCache.Remove(name);
     }
 
     private int GetEffectiveSharedDurModeLocked() {
