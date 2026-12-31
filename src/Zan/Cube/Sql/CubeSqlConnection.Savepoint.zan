@@ -1,0 +1,269 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+internal class CubeSqlSavepoint {
+    public string nameLower;
+    public CubeDbTxSnapshot txSnap;
+    public bool startedImplicitTx;
+    public int createdCount;
+    public List<string>? droppedSnap;
+    public Dict<string, long>? idMaxSnap;
+    public List<string>? disableDenseSnap;
+    public List<string>? pendingUniqSnap;
+    public long lastInsertIdSnap;
+
+    public CubeSqlSavepoint(string nameLower, CubeDbTxSnapshot txSnap, bool startedImplicitTx, int createdCount, long lastInsertIdSnap) {
+        this.nameLower = nameLower;
+        this.txSnap = txSnap;
+        this.startedImplicitTx = startedImplicitTx;
+        this.createdCount = createdCount;
+        this.droppedSnap = null;
+        this.idMaxSnap = null;
+        this.disableDenseSnap = null;
+        this.pendingUniqSnap = null;
+        this.lastInsertIdSnap = lastInsertIdSnap;
+    }
+}
+
+// 嵌套 SAVEPOINT / RELEASE / ROLLBACK TO + CLOCK 缓冲池 PRAGMA（cache_size / cube_cache_stats / busy_timeout）
+public partial class CubeSqlConnection {
+
+    private static List<string>? CloneStringList(List<string>? src) {
+        if (src == null) { return null; }
+        List<string> dst = new List<string>(src.Count);
+        for (int i = 0; i < src.Count; i = i + 1) { dst.Add(src[i]); }
+        return dst;
+    }
+
+    private static Dict<string, long>? CloneLongDict(Dict<string, long>? src) {
+        if (src == null) { return null; }
+        Dict<string, long> dst = new Dict<string, long>();
+        foreach (string k in src) { dst[k] = src[k]; }
+        return dst;
+    }
+
+    private void ExecSavepointLocked(string name) {
+        if (name == null || name.Length == 0) {
+            this.lastError = "invalid savepoint name";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        bool startedImplicit = false;
+        if (!this.inTxn) {
+            this.inTxn = true;
+            this.activeTxHasOps = false;
+            this.EnsureAllCommittedTablesOpenedLocked();
+            this.activeTx = this.db!.BeginDbTransaction();
+            this.bulkTable = null;
+            this.bulkTableName = "";
+            this.bulkRows = null;
+            this.bulkBaseTotalRows = 0;
+            this.bulkBaseWriteVersion = 0;
+            this.txnCreatedTables = null;
+            this.txnDroppedTables = null;
+            this.txnIdMax = null;
+            this.txnDisableDenseTables = null;
+            this.txnPendingUniqueKeys = null;
+            startedImplicit = true;
+        } else {
+            this.EnsureActiveTxLocked();
+        }
+        CubeDbTxSnapshot txSnap = this.activeTx!.CaptureSavepoint();
+        int cCnt = this.txnCreatedTables != null ? this.txnCreatedTables!.Count : 0;
+        CubeSqlSavepoint sp = new CubeSqlSavepoint(CubeSqlParser.AsciiLower(name), txSnap, startedImplicit, cCnt, this.lastInsertId);
+        sp.droppedSnap = CubeSqlConnection.CloneStringList(this.txnDroppedTables);
+        sp.idMaxSnap = CubeSqlConnection.CloneLongDict(this.txnIdMax);
+        sp.disableDenseSnap = CubeSqlConnection.CloneStringList(this.txnDisableDenseTables);
+        sp.pendingUniqSnap = CubeSqlConnection.CloneStringList(this.txnPendingUniqueKeys);
+        if (this.savepoints == null) {
+            this.savepoints = new List<CubeSqlSavepoint>();
+        }
+        this.savepoints!.Add(sp);
+    }
+
+    private int FindSavepointIndexLocked(string name) {
+        List<CubeSqlSavepoint>? sps = this.savepoints;
+        if (sps == null || sps.Count == 0) { return -1; }
+        string low = CubeSqlParser.AsciiLower(name);
+        for (int i = sps.Count - 1; i >= 0; i = i - 1) {
+            if (sps[i].nameLower == low) { return i; }
+        }
+        return -1;
+    }
+
+    private void ExecRollbackToSavepointLocked(string name) {
+        int idx = this.FindSavepointIndexLocked(name);
+        if (!this.inTxn || idx < 0) {
+            this.lastError = "no such savepoint: " + name;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSqlSavepoint sp = this.savepoints![idx];
+        // 丢弃保存点之后产生的未刷入 bulk 缓存
+        this.bulkRows = null;
+        this.bulkTable = null;
+        this.bulkTableName = "";
+        this.bulkBaseTotalRows = 0;
+        this.bulkBaseWriteVersion = 0;
+
+        if (this.activeTx != null) {
+            this.activeTx!.RestoreSavepoint(sp.txSnap);
+        }
+
+        // 回滚保存点之后新建的未提交表
+        List<string>? created = this.txnCreatedTables;
+        if (created != null && created.Count > sp.createdCount) {
+            for (int i = created.Count - 1; i >= sp.createdCount; i = i - 1) {
+                this.PhysicalDropTableCoreLocked(created[i], false);
+                created.RemoveAt(i);
+            }
+            if (this.db != null && this.db!.kv != null) {
+                this.db!.kv!.Checkpoint();
+            }
+        }
+
+        this.txnDroppedTables = CubeSqlConnection.CloneStringList(sp.droppedSnap);
+        this.txnIdMax = CubeSqlConnection.CloneLongDict(sp.idMaxSnap);
+        this.txnDisableDenseTables = CubeSqlConnection.CloneStringList(sp.disableDenseSnap);
+        this.txnPendingUniqueKeys = CubeSqlConnection.CloneStringList(sp.pendingUniqSnap);
+        this.lastInsertId = sp.lastInsertIdSnap;
+        this.idMaxCache.Clear();
+        this.idDenseCache.Clear();
+        this.colMetaCache.Clear();
+        this.tableCache.Clear();
+
+        // 按 SQL 标准：ROLLBACK TO sp 清除 sp 之上的内层保存点，但保留 sp 自身以便再次回滚
+        while (this.savepoints!.Count > idx + 1) {
+            this.savepoints!.RemoveAt(this.savepoints!.Count - 1);
+        }
+    }
+
+    private void ExecReleaseSavepointLocked(string name) {
+        int idx = this.FindSavepointIndexLocked(name);
+        if (!this.inTxn || idx < 0) {
+            this.lastError = "no such savepoint: " + name;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSqlSavepoint sp = this.savepoints![idx];
+        bool commitImplicit = sp.startedImplicitTx && idx == 0;
+        while (this.savepoints!.Count > idx) {
+            this.savepoints!.RemoveAt(this.savepoints!.Count - 1);
+        }
+        if (commitImplicit) {
+            this.CommitTxLocked();
+        }
+    }
+
+    // 应用 SQLite 兼容 PRAGMA cache_size：
+    // N < 0 表示 -N KiB；N > 0 表示 N * 4096 字节（页数）；N == 0 表示最小预算。
+    private void ApplyPragmaCacheSizeLocked(string rawVal) {
+        if (rawVal == null || rawVal.Length == 0 || this.db == null) { return; }
+        long v = Convert.ToInt64(rawVal);
+        long capBytes = 0L;
+        if (v < 0L) {
+            capBytes = (-v) * 1024L;
+        } else if (v > 0L) {
+            capBytes = v * 4096L;
+        }
+        this.cacheSizeSetting = (int)v;
+        ZanDatabase d = this.db!;
+        if (d.kv != null && d.kv!.cache != null) {
+            d.kv!.cache!.SetCap(capBytes);
+        }
+        for (int i = 0; i < d.recordTables.Count; i = i + 1) {
+            RecordTable rt = d.recordTables[i].table;
+            if (rt != null && rt.IsOpen()) {
+                rt.SetRowCacheCap(capBytes);
+            }
+        }
+    }
+
+    private DbResult QueryPragmaCacheSizeLocked() {
+        DbResult res = new DbResult();
+        res.SetColumnCount(1);
+        res.AddColumnName("cache_size");
+        List<string> r = new List<string>(1);
+        r.Add(Convert.ToString(this.cacheSizeSetting));
+        res.AddRow(r);
+        return res;
+    }
+
+    private DbResult QueryPragmaBusyTimeoutLocked() {
+        DbResult res = new DbResult();
+        res.SetColumnCount(1);
+        res.AddColumnName("busy_timeout");
+        List<string> r = new List<string>(1);
+        r.Add(Convert.ToString(this.busyTimeoutMs));
+        res.AddRow(r);
+        return res;
+    }
+
+    // 聚合全库 CLOCK 缓冲池实时统计（kv.cache + 全部已打开 RecordTable 的 rowCache / blobCache / pagedIdxCache）
+    private DbResult QueryPragmaCacheStatsLocked() {
+        long hits = 0L;
+        long misses = 0L;
+        long bytes = 0L;
+        long cap = 0L;
+        long evictions = 0L;
+        ZanDatabase? d = this.db;
+        if (d != null) {
+            if (d.kv != null && d.kv!.cache != null) {
+                BlockCache kc = d.kv!.cache!;
+                hits = hits + kc.TotalHits();
+                misses = misses + kc.TotalMisses();
+                bytes = bytes + kc.TotalBytes();
+                cap = cap + kc.cap;
+                evictions = evictions + kc.TotalEvictions();
+            }
+            for (int i = 0; i < d.recordTables.Count; i = i + 1) {
+                RecordTable rt = d.recordTables[i].table;
+                if (rt == null || !rt.IsOpen()) { continue; }
+                if (rt.rowCache != null) {
+                    BlockCache rc = rt.rowCache!;
+                    hits = hits + rc.TotalHits();
+                    misses = misses + rc.TotalMisses();
+                    bytes = bytes + rc.TotalBytes();
+                    cap = cap + rc.cap;
+                    evictions = evictions + rc.TotalEvictions();
+                }
+                if (rt.blobCache != null) {
+                    BlockCache bc = rt.blobCache!;
+                    hits = hits + bc.TotalHits();
+                    misses = misses + bc.TotalMisses();
+                    bytes = bytes + bc.TotalBytes();
+                    cap = cap + bc.cap;
+                    evictions = evictions + bc.TotalEvictions();
+                }
+                if (rt.pagedIdxCache != null) {
+                    BlockCache pc = rt.pagedIdxCache!;
+                    hits = hits + pc.TotalHits();
+                    misses = misses + pc.TotalMisses();
+                    bytes = bytes + pc.TotalBytes();
+                    cap = cap + pc.cap;
+                    evictions = evictions + pc.TotalEvictions();
+                }
+            }
+        }
+        long total = hits + misses;
+        long hitPct = total > 0L ? (hits * 100L) / total : 0L;
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(6);
+        res.AddColumnName("hits");
+        res.AddColumnName("misses");
+        res.AddColumnName("hit_rate_pct");
+        res.AddColumnName("bytes");
+        res.AddColumnName("cap_bytes");
+        res.AddColumnName("evictions");
+        List<string> row = new List<string>(6);
+        row.Add(Convert.ToString(hits));
+        row.Add(Convert.ToString(misses));
+        row.Add(Convert.ToString(hitPct));
+        row.Add(Convert.ToString(bytes));
+        row.Add(Convert.ToString(cap));
+        row.Add(Convert.ToString(evictions));
+        res.AddRow(row);
+        return res;
+    }
+}

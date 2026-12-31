@@ -11,6 +11,7 @@ internal class BlockCacheShard {
     public long cap;
     public long hits;
     public long misses;
+    public long evictions;
     public object gate;
     public bool closed;
 
@@ -21,13 +22,41 @@ internal class BlockCacheShard {
         this.cap = capBytes;
         this.hits = 0L;
         this.misses = 0L;
+        this.evictions = 0L;
         this.gate = new object();
         this.closed = false;
+    }
+
+    // CLOCK 二次机会淘汰：referenced=true 的热页清零后重排给第二次机会；首次扫描页优先淘汰，抗顺序扫描污染。
+    private void EvictToCapLocked() {
+        int budget = this.order.Count() * 2 + 1;
+        while (this.bytes > this.cap && budget > 0 && this.order.Count() > 0) {
+            budget = budget - 1;
+            long vk = this.order.Dequeue();
+            CachePin vp;
+            if (!this.map.TryGetValue(vk, out vp) || vp == null) { continue; }
+            if (vp.pins > 0) {
+                this.order.Enqueue(vk);
+                continue;
+            }
+            if (vp.referenced) {
+                vp.referenced = false;
+                this.order.Enqueue(vk);
+                continue;
+            }
+            this.map.Remove(vk);
+            this.bytes = this.bytes - (long)vp.size;
+            this.evictions = this.evictions + 1L;
+            if (vp.buf != null) { vp.buf!.Free(); vp.buf = null; }
+        }
     }
 
     public void SetCap(long capBytes) {
         lock (this.gate) {
             this.cap = capBytes;
+            if (!this.closed && this.bytes > this.cap) {
+                this.EvictToCapLocked();
+            }
         }
     }
 
@@ -37,6 +66,7 @@ internal class BlockCacheShard {
             CachePin pin;
             if (this.map.TryGetValue(key, out pin)) {
                 pin.pins = pin.pins + 1;
+                pin.referenced = true;
                 this.hits = this.hits + 1L;
             } else {
                 this.misses = this.misses + 1L;
@@ -54,29 +84,19 @@ internal class BlockCacheShard {
             CachePin old;
             if (this.map.TryGetValue(key, out old)) {
                 old.pins = old.pins + 1;
+                old.referenced = true;
                 buf.Free();
                 return old;
             }
             CachePin pin = new CachePin(buf, buf.Length());
             pin.pins = 1;
             pin.shardIdx = shardIdx;
+            pin.referenced = false;
             this.map.Add(key, pin);
             this.order.Enqueue(key);
             this.bytes = this.bytes + (long)pin.size;
-            int budget = this.order.Count();
-            while (this.bytes > this.cap && budget > 0) {
-                budget = budget - 1;
-                long vk = this.order.Dequeue();
-                CachePin vp;
-                this.map.TryGetValue(vk, out vp);
-                if (vp == null) { continue; }
-                if (vp.pins == 0) {
-                    this.map.Remove(vk);
-                    this.bytes = this.bytes - (long)vp.size;
-                    if (vp.buf != null) { vp.buf!.Free(); vp.buf = null; }
-                } else {
-                    this.order.Enqueue(vk);
-                }
+            if (this.bytes > this.cap) {
+                this.EvictToCapLocked();
             }
             return pin;
         }
@@ -101,6 +121,7 @@ internal class BlockCacheShard {
             if (this.map.TryGetValue(key, out pin)) {
                 if (offset >= 0 && offset + len <= pin.size && pin.buf != null) {
                     NativeMemory.Copy(dst, pin.buf!.Raw() + (nint)offset, len);
+                    pin.referenced = true;
                     this.hits = this.hits + 1L;
                     return true;
                 }
@@ -118,6 +139,7 @@ internal class BlockCacheShard {
             if (this.map.TryGetValue(key, out pin)) {
                 if (offset >= 0 && offset + len <= pin.size && pin.buf != null) {
                     val = pin.buf!.Str(offset, len);
+                    pin.referenced = true;
                     this.hits = this.hits + 1L;
                     return true;
                 }
@@ -134,6 +156,7 @@ internal class BlockCacheShard {
             CachePin pin;
             if (this.map.TryGetValue(key, out pin) && pin.buf != null && rowOff + rowBytes <= pin.size) {
                 Span<byte> sp = new Span<byte>(pin.buf!.Raw() + (nint)rowOff, rowBytes);
+                pin.referenced = true;
                 this.hits = this.hits + 1L;
                 if (sp[0] == 0) { return false; }
                 val = ((int)sp[colOff] & 255)
@@ -154,6 +177,7 @@ internal class BlockCacheShard {
             CachePin pin;
             if (this.map.TryGetValue(key, out pin) && pin.buf != null && rowOff + rowBytes <= pin.size) {
                 Span<byte> sp = new Span<byte>(pin.buf!.Raw() + (nint)rowOff, rowBytes);
+                pin.referenced = true;
                 this.hits = this.hits + 1L;
                 if (sp[0] == 0) { return false; }
                 val = ((long)sp[colOff] & 255L)
@@ -178,6 +202,7 @@ internal class BlockCacheShard {
             if (this.map.TryGetValue(key, out pin)) {
                 if (offset >= 0 && offset + len <= pin.size && pin.buf != null) {
                     NativeMemory.Copy(pin.buf!.Raw() + (nint)offset, src, len);
+                    pin.referenced = true;
                     return true;
                 }
                 this.map.Remove(key);
@@ -340,6 +365,12 @@ public class BlockCache {
         long sum = 0L;
         for (int i = 0; i < SHARD_COUNT; i = i + 1) { sum = sum + this.shards[i].bytes; }
         this.bytes = sum;
+        return sum;
+    }
+
+    public long TotalEvictions() {
+        long sum = 0L;
+        for (int i = 0; i < SHARD_COUNT; i = i + 1) { sum = sum + this.shards[i].evictions; }
         return sum;
     }
 

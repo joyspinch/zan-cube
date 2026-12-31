@@ -200,4 +200,95 @@ public class CubeDbTx {
         this.aborted = true;
         if (this.stages != null) { this.stages.Clear(); }
     }
+
+    private static RecordRow CloneStagedRow(RecordRow src) {
+        byte[] copy = new byte[src.data.Length];
+        Buffer.BlockCopy(src.data, 0, copy, 0, copy.Length);
+        RecordRow snap = new RecordRow(src.schema, copy, src.id, src.isActive, src.table!);
+        src.CopyPendingVarStrsTo(snap);
+        if (src.blobs != null && src.blobs!.Count > 0) {
+            snap.blobs = new Dictionary<string, byte[]>();
+            foreach (string k in src.blobs!) { snap.blobs[k] = src.blobs![k]; }
+        }
+        return snap;
+    }
+
+    internal CubeDbTxSnapshot CaptureSavepoint() {
+        CubeDbTxSnapshot snap = new CubeDbTxSnapshot();
+        if (this.stages == null) { return snap; }
+        foreach (string tn in this.stages) {
+            CubeDbTableStage st = this.stages[tn];
+            CubeDbTableStageSnapshot ss = new CubeDbTableStageSnapshot(st.tableName, st.table, st.readSeq, st.nextStagedId);
+            if (st.updates != null) {
+                foreach (int uid in st.updates) {
+                    ss.updates[uid] = CubeDbTx.CloneStagedRow(st.updates[uid]);
+                }
+            }
+            if (st.deletes != null) {
+                foreach (int did in st.deletes) {
+                    ss.deletes.Add(did);
+                }
+            }
+            if (st.inserts != null) {
+                for (int i = 0; i < st.inserts.Count; i = i + 1) {
+                    ss.inserts.Add(CubeDbTx.CloneStagedRow(st.inserts[i]));
+                }
+            }
+            snap.stages[tn] = ss;
+        }
+        return snap;
+    }
+
+    internal void RestoreSavepoint(CubeDbTxSnapshot snap) {
+        if (this.aborted || this.committed) { return; }
+        Dictionary<string, CubeDbTableStage> restored = new Dictionary<string, CubeDbTableStage>();
+        foreach (string tn in snap.stages) {
+            CubeDbTableStageSnapshot ss = snap.stages[tn];
+            CubeDbTableStage st = new CubeDbTableStage(ss.tableName, ss.table, ss.readSeq, this.readOnly);
+            st.nextStagedId = ss.nextStagedId;
+            if (!this.readOnly) {
+                foreach (int uid in ss.updates) {
+                    st.updates[uid] = CubeDbTx.CloneStagedRow(ss.updates[uid]);
+                }
+                foreach (int did in ss.deletes) {
+                    st.deletes.Add(did);
+                }
+                for (int i = 0; i < ss.inserts.Count; i = i + 1) {
+                    RecordRow cloned = CubeDbTx.CloneStagedRow(ss.inserts[i]);
+                    st.inserts.Add(cloned);
+                    st.insertedById[cloned.id] = cloned;
+                }
+            }
+            restored[tn] = st;
+        }
+        this.stages = restored;
+    }
+}
+
+internal class CubeDbTableStageSnapshot {
+    public string tableName;
+    public RecordTable table;
+    public long readSeq;
+    public int nextStagedId;
+    public Dictionary<int, RecordRow> updates;
+    public HashSet<int> deletes;
+    public List<RecordRow> inserts;
+
+    public CubeDbTableStageSnapshot(string tableName, RecordTable table, long readSeq, int nextStagedId) {
+        this.tableName = tableName;
+        this.table = table;
+        this.readSeq = readSeq;
+        this.nextStagedId = nextStagedId;
+        this.updates = new Dictionary<int, RecordRow>();
+        this.deletes = new HashSet<int>();
+        this.inserts = new List<RecordRow>();
+    }
+}
+
+internal class CubeDbTxSnapshot {
+    public Dictionary<string, CubeDbTableStageSnapshot> stages;
+
+    public CubeDbTxSnapshot() {
+        this.stages = new Dictionary<string, CubeDbTableStageSnapshot>();
+    }
 }

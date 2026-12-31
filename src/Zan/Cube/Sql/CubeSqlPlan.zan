@@ -17,6 +17,9 @@ public class CubeSqlPlan {
     public static const int STMT_COMMIT = 10;
     public static const int STMT_ROLLBACK = 11;
     public static const int STMT_PRAGMA = 12;
+    public static const int STMT_SAVEPOINT = 13;
+    public static const int STMT_RELEASE = 14;
+    public static const int STMT_ROLLBACK_TO = 15;
 
     public static const int JOIN_NONE = 0;
     public static const int JOIN_INNER = 1;
@@ -56,6 +59,7 @@ public class CubeSqlPlan {
     public CubeSqlVal? offsetVal;
     public string pragmaName;
     public string pragmaVal;
+    public string savepointName;
 
     // 预分析快路径标记（编译期判定，执行期零分支解析）
     public bool hasAggregate;
@@ -107,6 +111,7 @@ public class CubeSqlPlan {
         this.offsetVal = null;
         this.pragmaName = "";
         this.pragmaVal = "";
+        this.savepointName = "";
         this.hasAggregate = false;
         this.fastPkEq = false;
         this.fastPkCol = "";

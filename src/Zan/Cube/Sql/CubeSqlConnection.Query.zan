@@ -22,6 +22,20 @@ public partial class CubeSqlConnection {
             if (plan.pragmaName == "cube_group_commit_stats") {
                 return this.QueryPragmaGroupCommitStatsLocked();
             }
+            if (plan.pragmaName == "cache_size") {
+                if (plan.pragmaVal.Length > 0) { this.ApplyPragmaCacheSizeLocked(plan.pragmaVal); }
+                return this.QueryPragmaCacheSizeLocked();
+            }
+            if (plan.pragmaName == "busy_timeout") {
+                if (plan.pragmaVal.Length > 0) {
+                    int ms = (int)Convert.ToInt64(plan.pragmaVal);
+                    this.busyTimeoutMs = ms > 0 ? ms : 0;
+                }
+                return this.QueryPragmaBusyTimeoutLocked();
+            }
+            if (plan.pragmaName == "cube_cache_stats") {
+                return this.QueryPragmaCacheStatsLocked();
+            }
             this.ExecPragmaLocked(plan);
             DbResult pr = new DbResult();
             pr.SetColumnCount(1);

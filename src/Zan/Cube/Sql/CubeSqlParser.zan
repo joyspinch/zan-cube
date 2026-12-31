@@ -403,13 +403,24 @@ public class CubeSqlParser {
         if (this.MatchKw("ROLLBACK")) {
             this.MatchKw("TRANSACTION");
             if (this.MatchKw("TO")) {
-                throw new DbException("unsupported SQL statement: ROLLBACK TO SAVEPOINT", 1, DbProvider.SQLite);
+                this.MatchKw("SAVEPOINT");
+                CubeSqlPlan rtp = new CubeSqlPlan(CubeSqlPlan.STMT_ROLLBACK_TO);
+                rtp.savepointName = this.ExpectIdent();
+                return rtp;
             }
             return new CubeSqlPlan(CubeSqlPlan.STMT_ROLLBACK);
         }
         if (this.MatchKw("PRAGMA")) { return this.ParsePragma(); }
-        if (this.MatchKw("SAVEPOINT") || this.MatchKw("RELEASE")) {
-            throw new DbException("unsupported SQL statement: SAVEPOINT / RELEASE", 1, DbProvider.SQLite);
+        if (this.MatchKw("SAVEPOINT")) {
+            CubeSqlPlan sp = new CubeSqlPlan(CubeSqlPlan.STMT_SAVEPOINT);
+            sp.savepointName = this.ExpectIdent();
+            return sp;
+        }
+        if (this.MatchKw("RELEASE")) {
+            this.MatchKw("SAVEPOINT");
+            CubeSqlPlan rp = new CubeSqlPlan(CubeSqlPlan.STMT_RELEASE);
+            rp.savepointName = this.ExpectIdent();
+            return rp;
         }
         if (this.MatchKw("VACUUM")) {
             return new CubeSqlPlan(CubeSqlPlan.STMT_NOOP);

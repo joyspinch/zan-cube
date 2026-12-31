@@ -10,12 +10,14 @@ public class CachePin {
     public int pins;
     public int size;
     internal int shardIdx;
+    internal bool referenced;
 
     public CachePin(ByteBuffer buf, int size) {
         this.buf = buf;
         this.pins = 0;
         this.size = size;
         this.shardIdx = 0;
+        this.referenced = false;
     }
 }
 

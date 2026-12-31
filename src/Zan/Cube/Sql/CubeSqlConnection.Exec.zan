@@ -359,6 +359,7 @@ public partial class CubeSqlConnection {
                 this.txnIdMax = null;
                 this.txnDisableDenseTables = null;
                 this.txnPendingUniqueKeys = null;
+                this.savepoints = null;
             }
             return 0;
         }
@@ -368,6 +369,18 @@ public partial class CubeSqlConnection {
         }
         if (sk == CubeSqlPlan.STMT_ROLLBACK) {
             this.RollbackTxLocked();
+            return 0;
+        }
+        if (sk == CubeSqlPlan.STMT_SAVEPOINT) {
+            this.ExecSavepointLocked(plan.savepointName);
+            return 0;
+        }
+        if (sk == CubeSqlPlan.STMT_RELEASE) {
+            this.ExecReleaseSavepointLocked(plan.savepointName);
+            return 0;
+        }
+        if (sk == CubeSqlPlan.STMT_ROLLBACK_TO) {
+            this.ExecRollbackToSavepointLocked(plan.savepointName);
             return 0;
         }
         if (sk == CubeSqlPlan.STMT_PRAGMA) {
@@ -439,6 +452,11 @@ public partial class CubeSqlConnection {
             for (int i = 0; i < d.recordTables.Count; i = i + 1) {
                 d.recordTables[i].table.Flush();
             }
+        } else if (pn == "cache_size" && plan.pragmaVal.Length > 0) {
+            this.ApplyPragmaCacheSizeLocked(plan.pragmaVal);
+        } else if (pn == "busy_timeout" && plan.pragmaVal.Length > 0) {
+            int ms = (int)Convert.ToInt64(plan.pragmaVal);
+            this.busyTimeoutMs = ms > 0 ? ms : 0;
         }
     }
 

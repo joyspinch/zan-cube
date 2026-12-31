@@ -1776,29 +1776,32 @@ public class Program {
         c.Execute("BEGIN", new DbParams());
         c.Execute("INSERT INTO t(id, v) VALUES(1, 100)", new DbParams());
 
-        bool threwSp = false;
-        try { c.Execute("SAVEPOINT sp1", new DbParams()); } catch (Exception) { threwSp = true; }
-        Assert(threwSp, "R8-1: SAVEPOINT must throw unsupported error");
-
+        // 不存在的保存点必须清晰报错且绝不能破坏外层事务
         bool threwRel = false;
-        try { c.Execute("RELEASE sp1", new DbParams()); } catch (Exception) { threwRel = true; }
-        Assert(threwRel, "R8-1: RELEASE must throw unsupported error");
+        try { c.Execute("RELEASE sp_missing", new DbParams()); } catch (Exception) { threwRel = true; }
+        Assert(threwRel, "R8-1: RELEASE nonexistent savepoint must throw");
 
         bool threwRelSp = false;
-        try { c.Execute("RELEASE SAVEPOINT sp1", new DbParams()); } catch (Exception) { threwRelSp = true; }
-        Assert(threwRelSp, "R8-1: RELEASE SAVEPOINT must throw unsupported error");
+        try { c.Execute("RELEASE SAVEPOINT sp_missing", new DbParams()); } catch (Exception) { threwRelSp = true; }
+        Assert(threwRelSp, "R8-1: RELEASE SAVEPOINT nonexistent savepoint must throw");
 
         bool threwRbTo = false;
-        try { c.Execute("ROLLBACK TO sp1", new DbParams()); } catch (Exception) { threwRbTo = true; }
-        Assert(threwRbTo, "R8-1: ROLLBACK TO must throw unsupported error");
+        try { c.Execute("ROLLBACK TO sp_missing", new DbParams()); } catch (Exception) { threwRbTo = true; }
+        Assert(threwRbTo, "R8-1: ROLLBACK TO nonexistent savepoint must throw");
 
         bool threwRbTxTo = false;
-        try { c.Execute("ROLLBACK TRANSACTION TO SAVEPOINT sp1", new DbParams()); } catch (Exception) { threwRbTxTo = true; }
-        Assert(threwRbTxTo, "R8-1: ROLLBACK TRANSACTION TO SAVEPOINT must throw unsupported error");
+        try { c.Execute("ROLLBACK TRANSACTION TO SAVEPOINT sp_missing", new DbParams()); } catch (Exception) { threwRbTxTo = true; }
+        Assert(threwRbTxTo, "R8-1: ROLLBACK TRANSACTION TO SAVEPOINT nonexistent savepoint must throw");
 
-        // 外层事务必须保持完整未回滚
-        DbResult rInTx = c.Query("SELECT v FROM t WHERE id = 1", new DbParams());
-        Assert(rInTx.RowCount() == 1 && rInTx.GetInt(0, 0) == 100L, "R8-1: outer tx row must remain intact after rejected ROLLBACK TO");
+        // 真实 SAVEPOINT / ROLLBACK TO / RELEASE 正常工作且保持外层事务完好
+        c.Execute("SAVEPOINT sp1", new DbParams());
+        c.Execute("INSERT INTO t(id, v) VALUES(2, 200)", new DbParams());
+        c.Execute("ROLLBACK TRANSACTION TO SAVEPOINT sp1", new DbParams());
+        c.Execute("RELEASE SAVEPOINT sp1", new DbParams());
+
+        // 外层事务必须保持完整未回滚，且 id=2 已回滚
+        DbResult rInTx = c.Query("SELECT COUNT(*), SUM(v) FROM t", new DbParams());
+        Assert(rInTx.RowCount() == 1 && rInTx.GetInt(0, 0) == 1L && rInTx.GetInt(0, 1) == 100L, "R8-1: outer tx row must remain intact after ROLLBACK TO sp1");
         c.Execute("COMMIT", new DbParams());
 
         // 事务外与正常 ROLLBACK 仍正常工作
