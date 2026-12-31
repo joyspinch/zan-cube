@@ -388,6 +388,7 @@ public class CubeSqlParser {
         if (this.MatchKw("UPDATE")) { return this.ParseUpdate(); }
         if (this.MatchKw("DELETE")) { return this.ParseDelete(); }
         if (this.MatchKw("CREATE")) { return this.ParseCreate(); }
+        if (this.MatchKw("ALTER")) { return this.ParseAlter(); }
         if (this.MatchKw("DROP")) { return this.ParseDrop(); }
         if (this.MatchKw("BEGIN")) {
             this.MatchKw("DEFERRED");
@@ -489,10 +490,17 @@ public class CubeSqlParser {
             if (!this.MatchKw("ON")) { this.SyntaxError("expected ON in CREATE INDEX"); }
             plan.tableName = this.ExpectIdent();
             this.ExpectPunct("(");
-            plan.indexCol = this.ExpectIdent();
-            this.MatchKw("ASC");
-            this.MatchKw("DESC");
+            List<string> icols = new List<string>();
+            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                icols.Add(this.ExpectIdent());
+                this.MatchKw("ASC");
+                this.MatchKw("DESC");
+                if (!this.MatchPunct(",")) { break; }
+            }
             this.ExpectPunct(")");
+            if (icols.Count == 0) { this.SyntaxError("expected column name in CREATE INDEX"); }
+            plan.indexCol = icols[0];
+            if (icols.Count >= 2) { plan.indexCols = icols; }
             return plan;
         }
         if (uniqueIdx) { this.SyntaxError("expected INDEX after UNIQUE"); }
@@ -586,84 +594,103 @@ public class CubeSqlParser {
                 this.MatchPunct(",");
                 continue;
             }
-            string colName = this.ExpectIdent();
-            int dt = RecordDataType.VarStr;
-            int flen = 0;
-            if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("PRIMARY") && !this.IsKw("NOT") && !this.IsKw("NULL") && !this.IsKw("DEFAULT") && !this.IsKw("UNIQUE")) {
-                string tname = this.curUpper;
-                this.Advance();
-                int typeLen = 0;
-                if (this.MatchPunct("(")) {
-                    if (this.curKind == CubeSqlParser.TOK_INT) {
-                        typeLen = (int)this.curInt;
-                        this.Advance();
-                    }
-                    while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) { this.Advance(); }
-                    this.MatchPunct(")");
-                }
-                if (tname == "INT" || tname == "INTEGER" || tname == "BIGINT" || tname == "SMALLINT" || tname == "TINYINT" || tname == "INT64" || tname == "INT32") {
-                    dt = RecordDataType.Int64;
-                } else if (tname == "REAL" || tname == "DOUBLE" || tname == "FLOAT" || tname == "NUMERIC" || tname == "DECIMAL") {
-                    dt = RecordDataType.Float64;
-                } else if (tname == "BOOL" || tname == "BOOLEAN") {
-                    dt = RecordDataType.Bool;
-                } else if (tname == "BLOB") {
-                    dt = RecordDataType.Blob;
-                } else if ((tname == "CHAR" || tname == "VARCHAR" || tname == "TEXT") && typeLen > 0 && typeLen <= 8) {
-                    dt = RecordDataType.FixedStr;
-                    flen = typeLen;
-                } else {
-                    dt = RecordDataType.VarStr;
-                }
-            }
-            bool isPk = false;
-            bool autoInc = false;
-            bool notNull = false;
-            bool isUnique = false;
-            bool hasDefault = false;
-            CubeSqlVal? defaultVal = null;
-            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(",") && !this.IsPunct(")")) {
-                if (this.MatchKw("PRIMARY")) {
-                    this.MatchKw("KEY");
-                    isPk = true;
-                } else if (this.MatchKw("AUTOINCREMENT")) {
-                    autoInc = true;
-                } else if (this.MatchKw("NOT")) {
-                    if (this.MatchKw("NULL")) { notNull = true; }
-                } else if (this.MatchKw("UNIQUE")) {
-                    isUnique = true;
-                } else if (this.MatchKw("CHECK")) {
-                    throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
-                } else if (this.MatchKw("DEFAULT")) {
-                    hasDefault = true;
-                    if (this.MatchPunct("(")) {
-                        if (!this.IsPunct(")")) {
-                            defaultVal = this.ParseVal();
-                        }
-                        int d = 1;
-                        while (this.curKind != CubeSqlParser.TOK_EOF && d > 0) {
-                            if (this.IsPunct("(")) { d = d + 1; }
-                            else if (this.IsPunct(")")) { d = d - 1; }
-                            this.Advance();
-                        }
-                    } else {
-                        defaultVal = this.ParseVal();
-                    }
-                } else {
-                    this.Advance();
-                }
-            }
-            CubeSqlColDef cd = new CubeSqlColDef(colName, dt, flen, isPk, autoInc);
-            cd.notNull = notNull;
-            cd.isUnique = isUnique;
-            cd.hasDefault = hasDefault;
-            cd.defaultVal = defaultVal;
+            CubeSqlColDef cd = this.ParseColDef();
             cols.Add(cd);
             this.MatchPunct(",");
         }
         this.ExpectPunct(")");
         tplan.colDefs = cols;
         return tplan;
+    }
+
+    private CubeSqlColDef ParseColDef() {
+        string colName = this.ExpectIdent();
+        int dt = RecordDataType.VarStr;
+        int flen = 0;
+        if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("PRIMARY") && !this.IsKw("NOT") && !this.IsKw("NULL") && !this.IsKw("DEFAULT") && !this.IsKw("UNIQUE") && !this.IsKw("CHECK")) {
+            string tname = this.curUpper;
+            this.Advance();
+            int typeLen = 0;
+            if (this.MatchPunct("(")) {
+                if (this.curKind == CubeSqlParser.TOK_INT) {
+                    typeLen = (int)this.curInt;
+                    this.Advance();
+                }
+                while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) { this.Advance(); }
+                this.MatchPunct(")");
+            }
+            if (tname == "INT" || tname == "INTEGER" || tname == "BIGINT" || tname == "SMALLINT" || tname == "TINYINT" || tname == "INT64" || tname == "INT32") {
+                dt = RecordDataType.Int64;
+            } else if (tname == "REAL" || tname == "DOUBLE" || tname == "FLOAT" || tname == "NUMERIC" || tname == "DECIMAL") {
+                dt = RecordDataType.Float64;
+            } else if (tname == "BOOL" || tname == "BOOLEAN") {
+                dt = RecordDataType.Bool;
+            } else if (tname == "BLOB") {
+                dt = RecordDataType.Blob;
+            } else if ((tname == "CHAR" || tname == "VARCHAR" || tname == "TEXT") && typeLen > 0 && typeLen <= 8) {
+                dt = RecordDataType.FixedStr;
+                flen = typeLen;
+            } else {
+                dt = RecordDataType.VarStr;
+            }
+        }
+        bool isPk = false;
+        bool autoInc = false;
+        bool notNull = false;
+        bool isUnique = false;
+        bool hasDefault = false;
+        CubeSqlVal? defaultVal = null;
+        while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(",") && !this.IsPunct(")") && !this.IsPunct(";")) {
+            if (this.MatchKw("PRIMARY")) {
+                this.MatchKw("KEY");
+                isPk = true;
+            } else if (this.MatchKw("AUTOINCREMENT")) {
+                autoInc = true;
+            } else if (this.MatchKw("NOT")) {
+                if (this.MatchKw("NULL")) { notNull = true; }
+            } else if (this.MatchKw("UNIQUE")) {
+                isUnique = true;
+            } else if (this.MatchKw("CHECK")) {
+                throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
+            } else if (this.MatchKw("DEFAULT")) {
+                hasDefault = true;
+                if (this.MatchPunct("(")) {
+                    if (!this.IsPunct(")")) {
+                        defaultVal = this.ParseVal();
+                    }
+                    int d = 1;
+                    while (this.curKind != CubeSqlParser.TOK_EOF && d > 0) {
+                        if (this.IsPunct("(")) { d = d + 1; }
+                        else if (this.IsPunct(")")) { d = d - 1; }
+                        this.Advance();
+                    }
+                } else {
+                    defaultVal = this.ParseVal();
+                }
+            } else {
+                this.Advance();
+            }
+        }
+        CubeSqlColDef cd = new CubeSqlColDef(colName, dt, flen, isPk, autoInc);
+        cd.notNull = notNull;
+        cd.isUnique = isUnique;
+        cd.hasDefault = hasDefault;
+        cd.defaultVal = defaultVal;
+        return cd;
+    }
+
+    private CubeSqlPlan ParseAlter() {
+        if (!this.MatchKw("TABLE")) { this.SyntaxError("expected TABLE after ALTER"); }
+        CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_ALTER_ADD_COL);
+        plan.tableName = this.ExpectIdent();
+        if (!this.MatchKw("ADD")) { this.SyntaxError("only ALTER TABLE ... ADD [COLUMN] is supported"); }
+        this.MatchKw("COLUMN");
+        CubeSqlColDef cd = this.ParseColDef();
+        if (cd.isPrimaryKey) {
+            throw new DbException("cannot add a PRIMARY KEY column", 1, DbProvider.SQLite);
+        }
+        plan.alterColDef = cd;
+        return plan;
     }
 
     private CubeSqlPlan ParseDrop() {

@@ -41,15 +41,21 @@ public partial class CubeSqlConnection {
         for (int i = 0; i < metas.Count; i = i + 1) {
             if (metas[i].isUnique) { hasAnyUnique = true; break; }
         }
+        bool hasCompUnique = false;
+        if (rt.compositeIndexes != null && rt.compositeIndexes.Count > 0) {
+            foreach (string cn in rt.compositeIndexes) {
+                if (rt.IsUniqueIndex(cn)) { hasCompUnique = true; break; }
+            }
+        }
         bool hasNonDensePk = pkCols.Count > 0 && !idDense;
 
-        // 纯单表批量插入事务快路径：无 UNIQUE、无非稠密 PK、无 OR REPLACE/IGNORE
+        // 纯单表批量插入事务快路径：无 UNIQUE、无复合 UNIQUE、无非稠密 PK、无 OR REPLACE/IGNORE
         bool canBufferBulk = this.inTxn && !this.activeTxHasOps && !plan.orReplace && !plan.orIgnore
-            && !hasAnyUnique && !hasNonDensePk
+            && !hasAnyUnique && !hasCompUnique && !hasNonDensePk
             && (this.bulkTable == null || this.bulkTableName == plan.tableName);
 
         bool canAutoBatch = !this.inTxn && vrows.Count > 1 && !plan.orReplace && !plan.orIgnore
-            && !hasAnyUnique && !hasNonDensePk;
+            && !hasAnyUnique && !hasCompUnique && !hasNonDensePk;
 
         int numSchemaCols = schema.columns.Count;
         bool[] provided = new bool[numSchemaCols];
@@ -71,6 +77,7 @@ public partial class CubeSqlConnection {
         int simNewCount = 0;
         Dict<string, int>? stmtPkSeen = (pkCols.Count > 0 && vrows.Count > 1) ? new Dict<string, int>() : null;
         Dict<string, int>? stmtUniqSeen = (hasAnyUnique && vrows.Count > 1) ? new Dict<string, int>() : null;
+        Dict<string, int>? stmtCompUniqSeen = (hasCompUnique && vrows.Count > 1) ? new Dict<string, int>() : null;
 
         List<RecordRow>? curBr0 = this.bulkRows;
         int curBufCnt = curBr0 != null ? curBr0.Count : 0;
@@ -350,6 +357,37 @@ public partial class CubeSqlConnection {
                 if (skipRow) { continue; }
             }
 
+            // 校验复合 UNIQUE 索引（含多行批内重复、同事务 staged 行、已提交行）
+            if (hasCompUnique) {
+                if (stmtCompUniqSeen != null && rt.compositeIndexes != null) {
+                    foreach (string compName in rt.compositeIndexes) {
+                        if (!rt.IsUniqueIndex(compName)) { continue; }
+                        List<string> partCols = rt.compositeIndexes[compName];
+                        if (partCols == null || partCols.Count < 2) { continue; }
+                        bool anyNullC = false;
+                        for (int pi = 0; pi < partCols.Count; pi = pi + 1) {
+                            RecordColumn? pc = schema.FindColumn(partCols[pi]);
+                            if (pc == null || row.IsNullCol(pc.colIndex)) { anyNullC = true; break; }
+                        }
+                        if (anyNullC) { continue; }
+                        string ck = compName + "\x1e" + CubeSqlConnection.PkValueKey(row, schema, partCols);
+                        int prevC = -1;
+                        if (stmtCompUniqSeen.TryGetValue(ck, out prevC) && !prepDeleted[prevC]) {
+                            if (plan.orIgnore) { skipRow = true; break; }
+                            this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + compName;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+                if (skipRow) { continue; }
+                try {
+                    this.ValidateCompositeUniqueForRowLocked(rt, plan.tableName, schema, row, replaceHitId > 0 ? replaceHitId : 0, this.inTxn ? this.activeTx : null, extraDelPhysSet);
+                } catch (DbException ex) {
+                    if (plan.orIgnore && ex.Code == 19) { continue; }
+                    throw ex;
+                }
+            }
+
             if (replaceHitId > 0 && simIdDense && intPkCol != null && hasAssignedIntPk && assignedIntPk != (long)replaceHitId) {
                 disableDenseId = true;
                 simIdDense = false;
@@ -392,6 +430,21 @@ public partial class CubeSqlConnection {
                     RecordColumn? ucol = schema.FindColumn(metas[i].name);
                     if (ucol == null || row.IsNullCol(ucol.colIndex)) { continue; }
                     stmtUniqSeen[Convert.ToString(i) + "\x1e" + CubeSqlConnection.ColValueKey(row, ucol)] = pIdx;
+                }
+            }
+            if (stmtCompUniqSeen != null && rt.compositeIndexes != null) {
+                foreach (string compName in rt.compositeIndexes) {
+                    if (!rt.IsUniqueIndex(compName)) { continue; }
+                    List<string> partCols = rt.compositeIndexes[compName];
+                    if (partCols == null || partCols.Count < 2) { continue; }
+                    bool anyNullC = false;
+                    for (int pi = 0; pi < partCols.Count; pi = pi + 1) {
+                        RecordColumn? pc = schema.FindColumn(partCols[pi]);
+                        if (pc == null || row.IsNullCol(pc.colIndex)) { anyNullC = true; break; }
+                    }
+                    if (!anyNullC) {
+                        stmtCompUniqSeen[compName + "\x1e" + CubeSqlConnection.PkValueKey(row, schema, partCols)] = pIdx;
+                    }
                 }
             }
         }
@@ -717,7 +770,13 @@ public partial class CubeSqlConnection {
         bool denseId = this.IsTableIdDenseLocked(plan.tableName);
         List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(plan.tableName);
         List<string> pkCols = this.GetTablePkColsLocked(plan.tableName);
-        bool hasConstraints = metas.Count > 0 || ((updatesIdCol || updatesIntPk) && pkCols.Count > 0);
+        bool hasCompUnique = false;
+        if (rt.compositeIndexes != null && rt.compositeIndexes.Count > 0) {
+            foreach (string cn in rt.compositeIndexes) {
+                if (rt.IsUniqueIndex(cn)) { hasCompUnique = true; break; }
+            }
+        }
+        bool hasConstraints = metas.Count > 0 || hasCompUnique || ((updatesIdCol || updatesIntPk) && pkCols.Count > 0);
 
         // O(1) 主键更新快路径：仅限真正的稠密 id 主键，且纵深核验行内实际 id 列值
         if (plan.fastPkEq && plan.fastPkVal != null && this.IsDenseIdFastPathLocked(plan.tableName, schema, plan.fastPkCol)) {
@@ -892,6 +951,7 @@ public partial class CubeSqlConnection {
 
             Dict<string, bool> batchUniqSeen = new Dict<string, bool>();
             Dict<string, bool> batchPkSeen = new Dict<string, bool>();
+            Dict<string, bool> batchCompUniqSeen = new Dict<string, bool>();
             List<RecordRow>? stgAll = tx != null ? tx.GetStagedInserts(plan.tableName) : null;
 
             for (int k = 0; k < totalCand; k = k + 1) {
@@ -949,6 +1009,35 @@ public partial class CubeSqlConnection {
                         this.lastError = "UNIQUE constraint failed: " + plan.tableName;
                         throw new DbException(this.lastError!, 19, DbProvider.SQLite);
                     }
+                }
+                if (hasCompUnique && rt.compositeIndexes != null) {
+                    foreach (string compName in rt.compositeIndexes) {
+                        if (!rt.IsUniqueIndex(compName)) { continue; }
+                        List<string> partCols = rt.compositeIndexes[compName];
+                        if (partCols == null || partCols.Count < 2) { continue; }
+                        bool anyNullC = false;
+                        for (int pi = 0; pi < partCols.Count; pi = pi + 1) {
+                            RecordColumn? pc = schema.FindColumn(partCols[pi]);
+                            if (pc == null || cand.IsNullCol(pc.colIndex)) { anyNullC = true; break; }
+                        }
+                        if (anyNullC) { continue; }
+                        string ck = compName + "\x1e" + CubeSqlConnection.PkValueKey(cand, schema, partCols);
+                        if (batchCompUniqSeen.ContainsKey(ck)) {
+                            this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + compName;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                        batchCompUniqSeen[ck] = true;
+                        if (stgAll != null) {
+                            for (int si = 0; si < stgAll.Count; si = si + 1) {
+                                if (updatingStgSet.ContainsKey(si)) { continue; }
+                                if (CubeSqlConnection.RowMatchesPkCols(stgAll[si], cand, schema, partCols)) {
+                                    this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + compName;
+                                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                                }
+                            }
+                        }
+                    }
+                    this.ValidateCompositeUniqueForRowLocked(rt, plan.tableName, schema, cand, 0, tx, updatingIdSet);
                 }
             }
         }

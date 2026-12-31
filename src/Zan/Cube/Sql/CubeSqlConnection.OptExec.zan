@@ -169,10 +169,28 @@ public partial class CubeSqlConnection {
         return null;
     }
 
-    // 根据优化器生成的 CubeExecPlan 提取候选行 ID 列表（支持双索引交集，全表扫描返回 null）
+    // 根据优化器生成的 CubeExecPlan 提取候选行 ID 列表（支持复合索引与双索引交集，全表扫描返回 null）
     private List<int>? MaterializeCandidateIdsLocked(RecordTable rt, CubeExecPlan? ep) {
         if (ep!.accessKind == CubeExecPlan.ACCESS_SCAN) { return null; }
         if (ep!.emptyResult) { return new List<int>(0); }
+        if (ep!.accessKind == CubeExecPlan.ACCESS_COMP_EQ && ep!.compCols != null && ep!.compVals != null) {
+            List<string> cc = ep!.compCols!;
+            List<string> cv = ep!.compVals!;
+            string[] cArr = new string[cc.Count];
+            string[] vArr = new string[cv.Count];
+            for (int i = 0; i < cc.Count; i = i + 1) { cArr[i] = cc[i]; }
+            for (int i = 0; i < cv.Count; i = i + 1) { vArr[i] = cv[i]; }
+            return rt.FindIdsByCompositeIndex(cArr, vArr);
+        }
+        if (ep!.accessKind == CubeExecPlan.ACCESS_COMP_RANGE && ep!.compCols != null && ep!.compVals != null) {
+            List<string> cc = ep!.compCols!;
+            List<string> pv = ep!.compVals!;
+            string[] cArr = new string[cc.Count];
+            string[] pArr = new string[pv.Count];
+            for (int i = 0; i < cc.Count; i = i + 1) { cArr[i] = cc[i]; }
+            for (int i = 0; i < pv.Count; i = i + 1) { pArr[i] = pv[i]; }
+            return rt.FindIdsByCompositeRange(cArr, pArr, ep!.compRangeLo, ep!.compRangeHi);
+        }
         int earlyLimit = (!ep!.hasSecondIndex && ep!.residualPreds.Count == 0 && ep!.limit > 0 && !(ep!.orderEliminated && ep!.orderDesc) && !ep!.useTopKHeap && !ep!.coveringCount) ? (ep!.offset + ep!.limit) : 0;
         List<int>? primary = this.MaterializeSingleIndexIdsLocked(
             rt, ep!.accessKind, ep!.indexCol, ep!.isPagedIndex, ep!.isIntIndex, ep!.isPkIn,

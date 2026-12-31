@@ -516,6 +516,126 @@ public class CubeSqlOptimizer {
             }
         }
 
+        // 复合索引最左前缀匹配评分（全列等值 ACCESS_COMP_EQ 或 前缀等值+尾列范围 ACCESS_COMP_RANGE）
+        List<string>? bestCompCols = null;
+        List<string>? bestCompVals = null;
+        string bestCompLo = "";
+        string bestCompHi = "";
+        bool bestCompStrictStr = false;
+        if (bestKind != CubeExecPlan.ACCESS_PK_EQ && rt.compositeIndexes != null && rt.compositeIndexes.Count > 0) {
+            foreach (string compName in rt.compositeIndexes) {
+                List<string> partCols = rt.compositeIndexes[compName];
+                if (partCols == null || partCols.Count < 2) { continue; }
+                int k = partCols.Count;
+                List<string> cCols = new List<string>(k);
+                List<string> cEqVals = new List<string>(k);
+                bool prefixOk = true;
+                for (int pi = 0; pi < k - 1; pi = pi + 1) {
+                    RecordColumn? pc = schema.FindColumn(partCols[pi]);
+                    if (pc == null) { prefixOk = false; break; }
+                    cCols.Add(pc.name);
+                    bool foundEq = false;
+                    bool pInt = pc.dataType == RecordDataType.Int64 || pc.dataType == RecordDataType.Int32 || pc.dataType == RecordDataType.Bool;
+                    for (int ci = 0; ci < conjuncts.Count; ci = ci + 1) {
+                        CubeSqlPred p = conjuncts[ci];
+                        if (p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ && p.val != null && CubeSqlOptimizer.SameCol(p.col, pc.name)) {
+                            cEqVals.Add(pInt ? Convert.ToString(CubeSqlOptimizer.EvalIntVal(p.val!, prms)) : CubeSqlOptimizer.EvalTextVal(p.val!, prms));
+                            foundEq = true;
+                            break;
+                        }
+                    }
+                    if (!foundEq) { prefixOk = false; break; }
+                }
+                if (!prefixOk) { continue; }
+                RecordColumn? tailCol = schema.FindColumn(partCols[k - 1]);
+                if (tailCol == null) { continue; }
+                cCols.Add(tailCol.name);
+                bool tailIsInt = tailCol.dataType == RecordDataType.Int64 || tailCol.dataType == RecordDataType.Int32 || tailCol.dataType == RecordDataType.Bool;
+                bool tailHasEq = false;
+                string tailEqVal = "";
+                bool tailHasLo = false;
+                bool tailHasHi = false;
+                long tailLoI = CubeSqlOptimizer.MIN_SAFE_INT64;
+                long tailHiI = CubeSqlOptimizer.MAX_SAFE_INT64;
+                string tailLoS = "";
+                string tailHiS = "";
+                bool tailStrictStr = false;
+                for (int ci = 0; ci < conjuncts.Count; ci = ci + 1) {
+                    CubeSqlPred p = conjuncts[ci];
+                    if (!CubeSqlOptimizer.SameCol(p.col, tailCol.name)) { continue; }
+                    if (p.kind == CubeSqlPred.PRED_CMP && p.val != null) {
+                        if (p.op == CubeSqlPred.OP_EQ) {
+                            tailEqVal = tailIsInt ? Convert.ToString(CubeSqlOptimizer.EvalIntVal(p.val!, prms)) : CubeSqlOptimizer.EvalTextVal(p.val!, prms);
+                            tailHasEq = true;
+                        } else if (tailIsInt) {
+                            long v = CubeSqlOptimizer.EvalIntVal(p.val!, prms);
+                            if (p.op == CubeSqlPred.OP_GE) { if (!tailHasLo || v > tailLoI) { tailLoI = v; tailHasLo = true; } }
+                            else if (p.op == CubeSqlPred.OP_GT) { long v1 = v + 1L; if (!tailHasLo || v1 > tailLoI) { tailLoI = v1; tailHasLo = true; } }
+                            else if (p.op == CubeSqlPred.OP_LE) { if (!tailHasHi || v < tailHiI) { tailHiI = v; tailHasHi = true; } }
+                            else if (p.op == CubeSqlPred.OP_LT) { long v1 = v - 1L; if (!tailHasHi || v1 < tailHiI) { tailHiI = v1; tailHasHi = true; } }
+                        } else {
+                            string sv = CubeSqlOptimizer.EvalTextVal(p.val!, prms);
+                            if (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT) {
+                                if (!tailHasLo || string.CompareOrdinal(sv, tailLoS) > 0) { tailLoS = sv; tailHasLo = true; }
+                                if (p.op == CubeSqlPred.OP_GT) { tailStrictStr = true; }
+                            } else if (p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT) {
+                                if (!tailHasHi || string.CompareOrdinal(sv, tailHiS) < 0) { tailHiS = sv; tailHasHi = true; }
+                                if (p.op == CubeSqlPred.OP_LT) { tailStrictStr = true; }
+                            }
+                        }
+                    } else if (p.kind == CubeSqlPred.PRED_BETWEEN && p.val != null && p.val2 != null) {
+                        if (tailIsInt) {
+                            long bLo = CubeSqlOptimizer.EvalIntVal(p.val!, prms);
+                            long bHi = CubeSqlOptimizer.EvalIntVal(p.val2!, prms);
+                            if (!tailHasLo || bLo > tailLoI) { tailLoI = bLo; tailHasLo = true; }
+                            if (!tailHasHi || bHi < tailHiI) { tailHiI = bHi; tailHasHi = true; }
+                        } else {
+                            string bLo = CubeSqlOptimizer.EvalTextVal(p.val!, prms);
+                            string bHi = CubeSqlOptimizer.EvalTextVal(p.val2!, prms);
+                            if (!tailHasLo || string.CompareOrdinal(bLo, tailLoS) > 0) { tailLoS = bLo; tailHasLo = true; }
+                            if (!tailHasHi || string.CompareOrdinal(bHi, tailHiS) < 0) { tailHiS = bHi; tailHasHi = true; }
+                        }
+                    }
+                }
+                if (tailHasEq) {
+                    int cScore = 960 + k * 5;
+                    if (cScore > bestScore) {
+                        cEqVals.Add(tailEqVal);
+                        bestScore = cScore;
+                        bestKind = CubeExecPlan.ACCESS_COMP_EQ;
+                        bestCol = compName;
+                        bestPaged = false;
+                        bestInt = false;
+                        bestPkIn = false;
+                        bestCompCols = cCols;
+                        bestCompVals = cEqVals;
+                        bestCompLo = "";
+                        bestCompHi = "";
+                        bestCompStrictStr = false;
+                        secScore = 0;
+                        secKind = CubeExecPlan.ACCESS_SCAN;
+                    }
+                } else if (tailHasLo || tailHasHi) {
+                    int cScore = 910 + k * 5;
+                    if (cScore > bestScore) {
+                        bestScore = cScore;
+                        bestKind = CubeExecPlan.ACCESS_COMP_RANGE;
+                        bestCol = compName;
+                        bestPaged = false;
+                        bestInt = false;
+                        bestPkIn = false;
+                        bestCompCols = cCols;
+                        bestCompVals = cEqVals;
+                        bestCompLo = tailHasLo ? (tailIsInt ? Convert.ToString(tailLoI) : tailLoS) : "";
+                        bestCompHi = tailHasHi ? (tailIsInt ? Convert.ToString(tailHiI) : tailHiS) : "";
+                        bestCompStrictStr = tailStrictStr;
+                        secScore = 0;
+                        secKind = CubeExecPlan.ACCESS_SCAN;
+                    }
+                }
+            }
+        }
+
         ep.accessKind = bestKind;
         ep.indexCol = bestCol;
         ep.isPagedIndex = bestPaged;
@@ -529,8 +649,12 @@ public class CubeSqlOptimizer {
         ep.hasHi = bestHasHi;
         ep.inInts = bestInInts;
         ep.inStrs = bestInStrs;
+        ep.compCols = bestCompCols;
+        ep.compVals = bestCompVals;
+        ep.compRangeLo = bestCompLo;
+        ep.compRangeHi = bestCompHi;
 
-        if (bestKind != CubeExecPlan.ACCESS_SCAN && bestKind != CubeExecPlan.ACCESS_PK_EQ && secScore >= 600 && secKind != CubeExecPlan.ACCESS_SCAN) {
+        if (bestKind != CubeExecPlan.ACCESS_SCAN && bestKind != CubeExecPlan.ACCESS_PK_EQ && bestKind != CubeExecPlan.ACCESS_COMP_EQ && bestKind != CubeExecPlan.ACCESS_COMP_RANGE && secScore >= 600 && secKind != CubeExecPlan.ACCESS_SCAN) {
             ep.hasSecondIndex = true;
             ep.secondAccessKind = secKind;
             ep.secondIndexCol = secCol;
@@ -552,9 +676,28 @@ public class CubeSqlOptimizer {
         bool secIsPk = ep.secondAccessKind == CubeExecPlan.ACCESS_PK_EQ || ep.secondAccessKind == CubeExecPlan.ACCESS_PK_RANGE || ep.secondIsPkIn;
         for (int i = 0; i < conjuncts.Count; i = i + 1) {
             CubeSqlPred p = conjuncts[i];
-            bool absorbed = (!hasNulls || bestIsPk) && CubeSqlOptimizer.IsPredAbsorbed(p, bestKind, bestCol, bestInt);
-            if (!absorbed && ep.hasSecondIndex) {
-                absorbed = (!hasNulls || secIsPk) && CubeSqlOptimizer.IsPredAbsorbed(p, ep.secondAccessKind, ep.secondIndexCol, ep.secondIsIntIndex);
+            bool absorbed = false;
+            if ((bestKind == CubeExecPlan.ACCESS_COMP_EQ || bestKind == CubeExecPlan.ACCESS_COMP_RANGE) && ep.compCols != null) {
+                if (!hasNulls) {
+                    List<string> cc = ep.compCols!;
+                    int prefLen = bestKind == CubeExecPlan.ACCESS_COMP_EQ ? cc.Count : (cc.Count - 1);
+                    for (int ci = 0; ci < prefLen; ci = ci + 1) {
+                        if (p.kind == CubeSqlPred.PRED_CMP && p.op == CubeSqlPred.OP_EQ && CubeSqlOptimizer.SameCol(p.col, cc[ci])) {
+                            absorbed = true;
+                            break;
+                        }
+                    }
+                    if (!absorbed && bestKind == CubeExecPlan.ACCESS_COMP_RANGE && !bestCompStrictStr && CubeSqlOptimizer.SameCol(p.col, cc[cc.Count - 1])) {
+                        if (p.kind == CubeSqlPred.PRED_BETWEEN || (p.kind == CubeSqlPred.PRED_CMP && (p.op == CubeSqlPred.OP_GE || p.op == CubeSqlPred.OP_GT || p.op == CubeSqlPred.OP_LE || p.op == CubeSqlPred.OP_LT))) {
+                            absorbed = true;
+                        }
+                    }
+                }
+            } else {
+                absorbed = (!hasNulls || bestIsPk) && CubeSqlOptimizer.IsPredAbsorbed(p, bestKind, bestCol, bestInt);
+                if (!absorbed && ep.hasSecondIndex) {
+                    absorbed = (!hasNulls || secIsPk) && CubeSqlOptimizer.IsPredAbsorbed(p, ep.secondAccessKind, ep.secondIndexCol, ep.secondIsIntIndex);
+                }
             }
             if (!absorbed) {
                 ep.residualPreds.Add(p);
@@ -656,6 +799,12 @@ public class CubeSqlOptimizer {
         } else if (ep.accessKind == CubeExecPlan.ACCESS_IDX_IN) {
             string kind = ep.isPkIn ? "INTEGER PRIMARY KEY" : (ep.isPagedIndex ? "PAGED BTREE INDEX" : "INDEX");
             s = "SEARCH " + ep.tableName + " USING " + kind + " (" + ep.indexCol + " IN (...))";
+        } else if (ep.accessKind == CubeExecPlan.ACCESS_COMP_EQ) {
+            string cov = (ep.coveringCount || ep.coveringCols) ? "COVERING " : "";
+            s = "SEARCH " + ep.tableName + " USING " + cov + "COMPOSITE INDEX (" + ep.indexCol + "=?)";
+        } else if (ep.accessKind == CubeExecPlan.ACCESS_COMP_RANGE) {
+            string cov = (ep.coveringCount || ep.coveringCols) ? "COVERING " : "";
+            s = "SEARCH " + ep.tableName + " USING " + cov + "COMPOSITE INDEX (" + ep.indexCol + " RANGE)";
         } else {
             s = "SCAN " + ep.tableName;
         }

@@ -1,0 +1,198 @@
+using System;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeAlterAndCompositeIndexTest;
+
+public class Program {
+    private static int passed = 0;
+    private static int failed = 0;
+
+    private static void Check(bool cond, string msg) {
+        if (cond) {
+            Program.passed = Program.passed + 1;
+        } else {
+            Program.failed = Program.failed + 1;
+            Console.WriteLine("FAIL: " + msg);
+        }
+    }
+
+    private static bool Contains(string haystack, string needle) {
+        if (haystack == null || needle == null) { return false; }
+        return haystack.IndexOf(needle) >= 0;
+    }
+
+    private static int ExpectDbError(CubeSqlConnection conn, string sql) {
+        try {
+            conn.Execute(sql);
+            return 0;
+        } catch (DbException ex) {
+            return ex.Code > 0 ? ex.Code : 1;
+        }
+    }
+
+    private static void TestAlterTableAddColumn(string dir) {
+        string path = dir + "/alter_col_db";
+        CubeSqlConnection c = CubeSqlConnection.Open(path);
+        try {
+            c.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+            c.Execute("INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')");
+
+            // 1. ADD COLUMN with TEXT DEFAULT -> 回填存量行
+            c.Execute("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'active'");
+            Program.Check(c.ExecuteScalar("SELECT status FROM users WHERE id = 1") == "active", "alter default text backfill row 1");
+            Program.Check(c.ExecuteScalar("SELECT status FROM users WHERE id = 3") == "active", "alter default text backfill row 3");
+
+            // 2. ADD COLUMN with NOT NULL DEFAULT INT -> 回填存量行并强制后续 NOT NULL
+            c.Execute("ALTER TABLE users ADD score INT NOT NULL DEFAULT 100");
+            Program.Check(c.ExecuteScalar("SELECT score FROM users WHERE id = 2") == "100", "alter not null default int backfill");
+            int nullErr = Program.ExpectDbError(c, "INSERT INTO users (id, name, status, score) VALUES (4, 'dave', 'ok', NULL)");
+            Program.Check(nullErr == 19, "alter not null column rejects NULL insert");
+
+            // 3. ADD COLUMN without DEFAULT -> 回填 NULL 且支持 IS NULL / IS NOT NULL
+            c.Execute("ALTER TABLE users ADD COLUMN note TEXT");
+            Program.Check(c.ExecuteScalar("SELECT COUNT(*) FROM users WHERE note IS NULL") == "3", "alter nullable column backfills NULL for 3 old rows");
+
+            // 4. 插入新行验证默认值与显式值
+            c.Execute("INSERT INTO users (id, name, note) VALUES (4, 'dave', 'vip')");
+            Program.Check(c.ExecuteScalar("SELECT status FROM users WHERE id = 4") == "active", "new row inherits alter default text");
+            Program.Check(c.ExecuteScalar("SELECT score FROM users WHERE id = 4") == "100", "new row inherits alter default int");
+            Program.Check(c.ExecuteScalar("SELECT note FROM users WHERE id = 4") == "vip", "new row stores explicit note");
+            Program.Check(c.ExecuteScalar("SELECT COUNT(*) FROM users WHERE note IS NOT NULL") == "1", "IS NOT NULL matches only new row");
+
+            // 5. 拒绝非空表新增无默认值 NOT NULL 列、重复列、PRIMARY KEY 列与事务内 ALTER
+            Program.Check(Program.ExpectDbError(c, "ALTER TABLE users ADD COLUMN bad INT NOT NULL") != 0, "reject NOT NULL without default on non-empty table");
+            Program.Check(Program.ExpectDbError(c, "ALTER TABLE users ADD COLUMN status TEXT") != 0, "reject duplicate column name");
+            Program.Check(Program.ExpectDbError(c, "ALTER TABLE users ADD COLUMN pk2 INT PRIMARY KEY") != 0, "reject PRIMARY KEY on ALTER TABLE");
+
+            c.BeginTransaction();
+            Program.Check(Program.ExpectDbError(c, "ALTER TABLE users ADD COLUMN in_tx TEXT") != 0, "reject ALTER TABLE inside transaction");
+            c.Rollback();
+        } finally {
+            c.Close();
+        }
+
+        // 6. 冷重开持久化与 integrity_check 验证
+        CubeSqlConnection c2 = CubeSqlConnection.Open(path);
+        try {
+            Program.Check(c2.ExecuteScalar("PRAGMA integrity_check") == "ok", "alter table reopen integrity_check ok");
+            Program.Check(c2.ExecuteScalar("SELECT COUNT(*) FROM users") == "4", "alter table reopen row count = 4");
+            Program.Check(c2.ExecuteScalar("SELECT status FROM users WHERE id = 1") == "active", "reopen row 1 status");
+            Program.Check(c2.ExecuteScalar("SELECT score FROM users WHERE id = 2") == "100", "reopen row 2 score");
+            Program.Check(c2.ExecuteScalar("SELECT COUNT(*) FROM users WHERE note IS NULL") == "3", "reopen NULL backfill preserved");
+            Program.Check(c2.ExecuteScalar("SELECT note FROM users WHERE id = 4") == "vip", "reopen row 4 note");
+            c2.Execute("INSERT INTO users (id, name) VALUES (5, 'eve')");
+            Program.Check(c2.ExecuteScalar("SELECT status FROM users WHERE id = 5") == "active", "reopen new insert inherits default");
+            Program.Check(c2.ExecuteScalar("SELECT score FROM users WHERE id = 5") == "100", "reopen new insert inherits int default");
+        } finally {
+            c2.Close();
+        }
+    }
+
+    private static void TestCompositeIndexAndUnique(string dir) {
+        string path = dir + "/comp_idx_db";
+        CubeSqlConnection c = CubeSqlConnection.Open(path);
+        try {
+            c.Execute("CREATE TABLE events (id INTEGER PRIMARY KEY, tenant_id INT NOT NULL, user_id INT NOT NULL, ts INT NOT NULL, payload TEXT)");
+            c.BeginTransaction();
+            int seq = 0;
+            for (int t = 1; t <= 5; t = t + 1) {
+                for (int u = 1; u <= 6; u = u + 1) {
+                    for (int k = 0; k < 20; k = k + 1) {
+                        seq = seq + 1;
+                        long ts = 1000L + (long)k;
+                        c.Execute(
+                            "INSERT INTO events (id, tenant_id, user_id, ts, payload) VALUES (?, ?, ?, ?, ?)",
+                            DbParams.Of((long)seq, (long)t, (long)u, ts, "ev_" + Convert.ToString(t) + "_" + Convert.ToString(u) + "_" + Convert.ToString(k))
+                        );
+                    }
+                }
+            }
+            c.Commit();
+
+            c.Execute("CREATE INDEX idx_ev_tut ON events (tenant_id, user_id, ts)");
+
+            // 1. 全列等值匹配 (ACCESS_COMP_EQ)
+            DbResult eqPlan = c.Query("EXPLAIN QUERY PLAN SELECT payload FROM events WHERE tenant_id = 2 AND user_id = 3 AND ts = 1015");
+            string eqDetail = eqPlan.RowCount() > 0 ? eqPlan.GetString(0, 3) : "";
+            Program.Check(Program.Contains(eqDetail, "COMPOSITE INDEX"), "EXPLAIN uses COMPOSITE INDEX for 3-col EQ: " + eqDetail);
+            Program.Check(c.ExecuteScalar("SELECT payload FROM events WHERE tenant_id = 2 AND user_id = 3 AND ts = 1015") == "ev_2_3_15", "3-col EQ returns exact row");
+
+            // 2. 前缀等值 + 尾列 BETWEEN 范围匹配 (ACCESS_COMP_RANGE) + 覆盖计数
+            DbResult rngPlan = c.Query("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM events WHERE tenant_id = 2 AND user_id = 3 AND ts BETWEEN 1005 AND 1012");
+            string rngDetail = rngPlan.RowCount() > 0 ? rngPlan.GetString(0, 3) : "";
+            Program.Check(Program.Contains(rngDetail, "COMPOSITE INDEX") && Program.Contains(rngDetail, "RANGE"), "EXPLAIN uses COMPOSITE INDEX RANGE for BETWEEN: " + rngDetail);
+            Program.Check(c.ExecuteScalar("SELECT COUNT(*) FROM events WHERE tenant_id = 2 AND user_id = 3 AND ts BETWEEN 1005 AND 1012") == "8", "prefix EQ + tail BETWEEN count = 8");
+
+            // 3. 前缀等值 + 尾列半开区间 (>= AND <)
+            DbResult semiPlan = c.Query("EXPLAIN QUERY PLAN SELECT id FROM events WHERE tenant_id = 4 AND user_id = 5 AND ts >= 1010 AND ts < 1015");
+            string semiDetail = semiPlan.RowCount() > 0 ? semiPlan.GetString(0, 3) : "";
+            Program.Check(Program.Contains(semiDetail, "COMPOSITE INDEX"), "EXPLAIN uses COMPOSITE INDEX for >= AND <: " + semiDetail);
+            DbResult semiRes = c.Query("SELECT id FROM events WHERE tenant_id = 4 AND user_id = 5 AND ts >= 1010 AND ts < 1015");
+            Program.Check(semiRes.RowCount() == 5, "prefix EQ + tail >= 1010 AND < 1015 count = 5");
+
+            // 4. 复合 UNIQUE 索引强制约束
+            c.Execute("CREATE TABLE kv_pairs (id INTEGER PRIMARY KEY, ns TEXT NOT NULL, k TEXT NOT NULL, v TEXT)");
+            c.Execute("CREATE UNIQUE INDEX idx_kv_nk ON kv_pairs (ns, k)");
+            c.Execute("INSERT INTO kv_pairs (id, ns, k, v) VALUES (1, 'app', 'k1', 'v1')");
+            c.Execute("INSERT INTO kv_pairs (id, ns, k, v) VALUES (2, 'app', 'k2', 'v2')");
+            c.Execute("INSERT INTO kv_pairs (id, ns, k, v) VALUES (3, 'sys', 'k1', 'v3')");
+            Program.Check(c.ExecuteScalar("SELECT COUNT(*) FROM kv_pairs") == "3", "composite unique allows distinct pairs");
+
+            // 4a. 单行重复 INSERT 拒绝 (Code=19)
+            Program.Check(Program.ExpectDbError(c, "INSERT INTO kv_pairs (id, ns, k, v) VALUES (4, 'app', 'k1', 'dup')") == 19, "composite unique rejects single dup insert");
+
+            // 4b. 多行 INSERT 含重复整句回滚
+            Program.Check(Program.ExpectDbError(c, "INSERT INTO kv_pairs (id, ns, k, v) VALUES (4, 'app', 'k3', 'v4'), (5, 'app', 'k1', 'dup')") == 19, "composite unique rejects multi-row dup insert");
+            Program.Check(c.ExecuteScalar("SELECT COUNT(*) FROM kv_pairs") == "3", "multi-row dup insert rolled back completely");
+
+            // 4c. UPDATE 制造重复拒绝
+            Program.Check(Program.ExpectDbError(c, "UPDATE kv_pairs SET k = 'k1' WHERE id = 2") == 19, "composite unique rejects dup update");
+            Program.Check(c.ExecuteScalar("SELECT k FROM kv_pairs WHERE id = 2") == "k2", "rejected dup update left row unchanged");
+
+            // 4d. 显式事务内重复插入拒绝
+            c.BeginTransaction();
+            int txDupCode = Program.ExpectDbError(c, "INSERT INTO kv_pairs (id, ns, k, v) VALUES (6, 'sys', 'k1', 'txdup')");
+            c.Rollback();
+            Program.Check(txDupCode == 19, "composite unique rejects dup inside explicit txn");
+
+            // 4e. 已有重复数据的表创建 CREATE UNIQUE INDEX 拒绝
+            c.Execute("CREATE TABLE dup_tbl (id INTEGER PRIMARY KEY, a INT, b INT)");
+            c.Execute("INSERT INTO dup_tbl (id, a, b) VALUES (1, 10, 20), (2, 10, 20)");
+            Program.Check(Program.ExpectDbError(c, "CREATE UNIQUE INDEX idx_dup_ab ON dup_tbl (a, b)") == 19, "CREATE UNIQUE INDEX rejects existing duplicates");
+        } finally {
+            c.Close();
+        }
+
+        // 5. 冷重开：验证复合索引持久化、查询计划与 UNIQUE 约束保留
+        CubeSqlConnection c2 = CubeSqlConnection.Open(path);
+        try {
+            Program.Check(c2.ExecuteScalar("PRAGMA integrity_check") == "ok", "composite index reopen integrity_check ok");
+            DbResult eqPlan2 = c2.Query("EXPLAIN QUERY PLAN SELECT payload FROM events WHERE tenant_id = 2 AND user_id = 3 AND ts = 1015");
+            string eqDetail2 = eqPlan2.RowCount() > 0 ? eqPlan2.GetString(0, 3) : "";
+            Program.Check(Program.Contains(eqDetail2, "COMPOSITE INDEX"), "reopen preserves COMPOSITE INDEX plan: " + eqDetail2);
+            Program.Check(c2.ExecuteScalar("SELECT payload FROM events WHERE tenant_id = 2 AND user_id = 3 AND ts = 1015") == "ev_2_3_15", "reopen 3-col EQ result intact");
+            Program.Check(c2.ExecuteScalar("SELECT COUNT(*) FROM events WHERE tenant_id = 2 AND user_id = 3 AND ts BETWEEN 1005 AND 1012") == "8", "reopen composite range count = 8");
+            Program.Check(Program.ExpectDbError(c2, "INSERT INTO kv_pairs (id, ns, k, v) VALUES (99, 'app', 'k1', 'dup_after_reopen')") == 19, "reopen preserves composite UNIQUE enforcement");
+            c2.Execute("INSERT INTO kv_pairs (id, ns, k, v) VALUES (99, 'app', 'k99', 'ok')");
+            Program.Check(c2.ExecuteScalar("SELECT v FROM kv_pairs WHERE ns = 'app' AND k = 'k99'") == "ok", "reopen composite unique allows new pair");
+        } finally {
+            c2.Close();
+        }
+    }
+
+    public static int Main(string[] args) {
+        string dir = "/tmp/cube_r14_tier5_test";
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        try {
+            Program.TestAlterTableAddColumn(dir);
+            Program.TestCompositeIndexAndUnique(dir);
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+        Console.WriteLine("cube_alter_and_composite_index: passed=" + Convert.ToString(Program.passed) + " failed=" + Convert.ToString(Program.failed));
+        return Program.failed == 0 ? 0 : 1;
+    }
+}

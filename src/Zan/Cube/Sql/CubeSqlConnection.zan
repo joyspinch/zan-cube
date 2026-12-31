@@ -756,7 +756,13 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         for (int i = 0; i < metas.Count; i = i + 1) {
             if (metas[i].isUnique) { hasAnyUnique = true; break; }
         }
-        if (pkCols.Count == 0 && !hasAnyUnique) { return; }
+        bool hasCompUnique = false;
+        if (rt.compositeIndexes != null && rt.compositeIndexes.Count > 0) {
+            foreach (string cn in rt.compositeIndexes) {
+                if (rt.IsUniqueIndex(cn)) { hasCompUnique = true; break; }
+            }
+        }
+        if (pkCols.Count == 0 && !hasAnyUnique && !hasCompUnique) { return; }
 
         for (int r = 0; r < candRows.Count; r = r + 1) {
             RecordRow row = candRows[r];
@@ -779,6 +785,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                         throw new DbException(this.lastError!, 19, DbProvider.SQLite);
                     }
                 }
+            }
+            if (hasCompUnique) {
+                this.ValidateCompositeUniqueForRowLocked(rt, tableName, schema, row, 0, null, excludeSet);
             }
         }
     }

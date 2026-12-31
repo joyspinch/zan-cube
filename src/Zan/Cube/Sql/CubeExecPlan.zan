@@ -10,6 +10,8 @@ public class CubeExecPlan {
     public static const int ACCESS_IDX_EQ = 3;
     public static const int ACCESS_IDX_RANGE = 4;
     public static const int ACCESS_IDX_IN = 5;
+    public static const int ACCESS_COMP_EQ = 6;
+    public static const int ACCESS_COMP_RANGE = 7;
 
     public int accessKind;
     public string tableName;
@@ -27,6 +29,10 @@ public class CubeExecPlan {
     public bool hasHi;
     public List<long>? inInts;
     public List<string>? inStrs;
+    public List<string>? compCols;
+    public List<string>? compVals;
+    public string compRangeLo;
+    public string compRangeHi;
 
     // 第二最优索引交集（Multi-Index Intersection）
     public bool hasSecondIndex;
@@ -78,6 +84,10 @@ public class CubeExecPlan {
         this.hasHi = false;
         this.inInts = null;
         this.inStrs = null;
+        this.compCols = null;
+        this.compVals = null;
+        this.compRangeLo = "";
+        this.compRangeHi = "";
         this.hasSecondIndex = false;
         this.secondAccessKind = CubeExecPlan.ACCESS_SCAN;
         this.secondIndexCol = "";

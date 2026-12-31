@@ -22,6 +22,7 @@ public class CubeSqlPlan {
     public static const int STMT_ROLLBACK_TO = 15;
     public static const int STMT_VACUUM = 16;
     public static const int STMT_ANALYZE = 17;
+    public static const int STMT_ALTER_ADD_COL = 18;
 
     public static const int JOIN_NONE = 0;
     public static const int JOIN_INNER = 1;
@@ -40,7 +41,9 @@ public class CubeSqlPlan {
     public string joinRightCol;
     public string indexName;
     public string indexCol;
+    public List<string>? indexCols;
     public bool isUniqueIndex;
+    public CubeSqlColDef? alterColDef;
     public bool ifNotExists;
     public bool ifExists;
     public bool orReplace;
@@ -93,7 +96,9 @@ public class CubeSqlPlan {
         this.joinRightCol = "";
         this.indexName = "";
         this.indexCol = "";
+        this.indexCols = null;
         this.isUniqueIndex = false;
+        this.alterColDef = null;
         this.ifNotExists = false;
         this.ifExists = false;
         this.orReplace = false;

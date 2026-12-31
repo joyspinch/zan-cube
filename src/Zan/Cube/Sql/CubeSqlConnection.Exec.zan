@@ -403,6 +403,10 @@ public partial class CubeSqlConnection {
             this.ExecCreateTableLocked(plan);
             return 0;
         }
+        if (sk == CubeSqlPlan.STMT_ALTER_ADD_COL) {
+            this.ExecAlterAddColumnLocked(plan);
+            return 0;
+        }
         if (sk == CubeSqlPlan.STMT_DROP_TABLE) {
             this.ExecDropTableLocked(plan);
             return 0;
@@ -1039,6 +1043,46 @@ public partial class CubeSqlConnection {
     private void ExecCreateIndexLocked(CubeSqlPlan plan) {
         RecordTable rt = this.RequireTableLocked(plan.tableName);
         RecordSchema schema = rt.Schema();
+        if (plan.indexCols != null && plan.indexCols!.Count >= 2) {
+            List<string> rawCols = plan.indexCols!;
+            string[] colArr = new string[rawCols.Count];
+            for (int ci = 0; ci < rawCols.Count; ci = ci + 1) {
+                RecordColumn? rc = schema.FindColumn(rawCols[ci]);
+                if (rc == null) {
+                    this.lastError = "no such column: " + rawCols[ci];
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+                colArr[ci] = rc.name;
+            }
+            if (plan.isUniqueIndex) {
+                if (this.inTxn) {
+                    this.lastError = "cannot CREATE UNIQUE composite index within a transaction";
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+                CubeSharedDbEntry? se = this.sharedEntry;
+                if (se != null) {
+                    lock (se.sqlCommitLock) {
+                        try {
+                            rt.EnsureUniqueCompositeIndex(colArr);
+                        } catch (Exception ex) {
+                            this.lastError = "UNIQUE constraint failed: " + plan.tableName;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                } else {
+                    try {
+                        rt.EnsureUniqueCompositeIndex(colArr);
+                    } catch (Exception ex) {
+                        this.lastError = "UNIQUE constraint failed: " + plan.tableName;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+            } else {
+                rt.EnsureCompositeIndex(colArr);
+            }
+            this.BumpSharedMetaVersionLocked();
+            return;
+        }
         RecordColumn? col = schema.FindColumn(plan.indexCol);
         if (col == null) {
             if (CubeSqlConnection.IsRowIdCol(plan.indexCol)) { return; }
@@ -1183,6 +1227,63 @@ public partial class CubeSqlConnection {
             if (pkHit > 0) {
                 this.lastError = "UNIQUE constraint failed: " + tableName;
                 throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+        this.ValidateCompositeUniqueForRowLocked(rt, tableName, schema, row, excludeId, tx);
+    }
+
+    private void ValidateCompositeUniqueForRowLocked(
+        RecordTable rt, string tableName, RecordSchema schema, RecordRow row,
+        int excludeId, CubeDbTx? tx, Dict<int, bool>? excludeSet = null) {
+        if (rt.compositeIndexes == null || rt.compositeIndexes.Count == 0) { return; }
+        foreach (string compIdxName in rt.compositeIndexes) {
+            if (!rt.IsUniqueIndex(compIdxName)) { continue; }
+            List<string> partCols = rt.compositeIndexes[compIdxName];
+            if (partCols == null || partCols.Count < 2) { continue; }
+            bool anyNull = false;
+            string[] colArr = new string[partCols.Count];
+            string[] valArr = new string[partCols.Count];
+            for (int pi = 0; pi < partCols.Count; pi = pi + 1) {
+                RecordColumn? pc = schema.FindColumn(partCols[pi]);
+                if (pc == null || row.IsNullCol(pc.colIndex)) { anyNull = true; break; }
+                colArr[pi] = pc.name;
+                valArr[pi] = CubeSqlConnection.ColValueKey(row, pc);
+            }
+            if (anyNull) { continue; }
+            if (tx != null) {
+                List<RecordRow>? staged = tx.GetStagedInserts(tableName);
+                if (staged != null) {
+                    for (int si = 0; si < staged.Count; si = si + 1) {
+                        if (staged[si] != row && CubeSqlConnection.RowMatchesPkCols(staged[si], row, schema, partCols)) {
+                            this.lastError = "UNIQUE constraint failed: " + tableName + "." + compIdxName;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+                int txHit = 0;
+                tx.ScanCommittedSnapshot(tableName, (int id, RecordRow cur) => {
+                    if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { return true; }
+                    if (CubeSqlConnection.RowMatchesPkCols(cur, row, schema, partCols)) {
+                        txHit = id;
+                        return false;
+                    }
+                    return true;
+                });
+                if (txHit > 0) {
+                    this.lastError = "UNIQUE constraint failed: " + tableName + "." + compIdxName;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            } else {
+                List<int> cands = rt.FindIdsByCompositeIndex(colArr, valArr);
+                for (int ci = 0; ci < cands.Count; ci = ci + 1) {
+                    int id = cands[ci];
+                    if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { continue; }
+                    RecordRow? cur = rt.Get(id);
+                    if (cur != null && CubeSqlConnection.RowMatchesPkCols(cur, row, schema, partCols)) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + compIdxName;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
             }
         }
     }

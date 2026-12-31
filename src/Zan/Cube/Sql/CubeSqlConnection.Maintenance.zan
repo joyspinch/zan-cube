@@ -14,6 +14,110 @@ public partial class CubeSqlConnection {
     private static const int MAX_HIST_SAMPLES = 4096;
     private static const int MAX_MCV_COUNT = 4;
 
+    private void ExecAlterAddColumnLocked(CubeSqlPlan plan) {
+        if (this.inTxn) {
+            this.lastError = "cannot ALTER TABLE from within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecAlterAddColumnCoreLocked(plan, true);
+            }
+        } else {
+            this.ExecAlterAddColumnCoreLocked(plan, false);
+        }
+    }
+
+    private void ExecAlterAddColumnCoreLocked(CubeSqlPlan plan, bool holdingCommitLock) {
+        CubeSqlColDef? cd = plan.alterColDef;
+        if (cd == null) {
+            this.lastError = "missing column definition in ALTER TABLE";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        ZanDatabase d = this.db!;
+        d.CheckpointDbTxWalLocked();
+
+        RecordTable rt = this.RequireTableInternalLocked(plan.tableName, holdingCommitLock);
+        RecordSchema oldSchema = rt.Schema();
+        if (oldSchema.FindColumn(cd!.name) != null) {
+            this.lastError = "duplicate column name: " + cd!.name;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        int existingRows = rt.Count();
+        bool hasNonNullDefault = cd!.hasDefault && cd!.defaultVal != null && cd!.defaultVal!.kind != CubeSqlVal.KIND_NULL;
+        if (cd!.notNull && !hasNonNullDefault && existingRows > 0) {
+            this.lastError = "Cannot add a NOT NULL column with default value NULL";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (cd!.isUnique && existingRows > 1) {
+            this.lastError = "Cannot add a UNIQUE column to a table with multiple rows";
+            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+        }
+
+        // 底层就地演进 Schema（保留行号、墓碑、现有 NULL 位图与 .zblob 零迁移）
+        rt.AddColumn(cd!.name, cd!.dataType, cd!.fixedLen);
+
+        CubeSqlColMeta cm = new CubeSqlColMeta(cd!.name);
+        cm.notNull = cd!.notNull;
+        cm.isUnique = cd!.isUnique;
+        cm.hasDefault = cd!.hasDefault;
+        if (cd!.hasDefault && cd!.defaultVal != null) {
+            cm.defaultKind = cd!.defaultVal!.kind;
+            cm.defaultInt = cd!.defaultVal!.ival;
+            cm.defaultDouble = cd!.defaultVal!.dval;
+            cm.defaultText = cd!.defaultVal!.sval;
+        }
+
+        RecordSchema newSchema = rt.Schema();
+        RecordColumn? newCol = newSchema.FindColumn(cd!.name);
+        if (newCol != null && existingRows > 0) {
+            List<int> activeIds = new List<int>(existingRows);
+            rt.ScanZeroAlloc((int id, RecordRow _r) => {
+                activeIds.Add(id);
+                return true;
+            });
+            for (int i = 0; i < activeIds.Count; i = i + 1) {
+                int id = activeIds[i];
+                RecordRow? r = rt.Get(id);
+                if (r == null) { continue; }
+                if (hasNonNullDefault) {
+                    CubeSqlConnection.ApplyDefaultToRow(r, newCol!, cm);
+                } else {
+                    r.SetNullCol(newCol!.colIndex, true);
+                }
+                rt.Update(id, r);
+            }
+            if (!hasNonNullDefault && activeIds.Count > 0) {
+                this.MarkTableHasNullsLocked(plan.tableName);
+            }
+        }
+
+        if (cm.isUnique && newCol != null) {
+            if (newCol!.dataType == RecordDataType.Int64 || newCol!.dataType == RecordDataType.Int32) {
+                rt.EnsurePagedIndex(newCol!.name, 8L * 1024L * 1024L);
+            } else if (newCol!.dataType == RecordDataType.VarStr || newCol!.dataType == RecordDataType.FixedStr) {
+                rt.EnsureIndex(newCol!.name);
+            }
+        }
+
+        List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(plan.tableName);
+        if (CubeSqlConnection.FindColMeta(metas, cm.name) == null) {
+            metas.Add(cm);
+        }
+        this.SaveTableColMetaLocked(plan.tableName, metas);
+
+        this.planCache.Clear();
+        this.colStatsCache.Remove(plan.tableName);
+        if (d.kv != null) {
+            d.kv!.Delete("__sql_stat1:" + plan.tableName);
+            d.kv!.Checkpoint();
+        }
+        this.BumpSharedWriteVersionLocked();
+        this.BumpSharedMetaVersionLocked();
+    }
+
     public void BackupTo(string targetPath) {
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
