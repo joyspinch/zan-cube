@@ -121,6 +121,19 @@ public partial class PageFile {
             lock (this.syncLock) { this.lastError = "file is closed"; }
             return -1;
         }
+        if (PageFileFaultInjector.active) {
+            int fmode = PageFileFaultInjector.CheckOp("write", this.path, count);
+            if (fmode == 1) {
+                lock (this.syncLock) { this.lastError = "injected I/O write fault"; }
+                return -1;
+            }
+            if (fmode == 2) {
+                int half = count / 2;
+                if (half > 0) { rf.WriteRaw(offset, raw, half); }
+                lock (this.syncLock) { this.lastError = "injected partial I/O write fault"; }
+                return half;
+            }
+        }
         int n = rf.WriteRaw(offset, raw, count);
         if (n != count) { lock (this.syncLock) { this.lastError = rf.GetError(); } }
         return n;
@@ -139,6 +152,19 @@ public partial class PageFile {
         if (rf == null || !rf.IsOpen()) {
             lock (this.syncLock) { this.lastError = "file is closed"; }
             return -1;
+        }
+        if (PageFileFaultInjector.active) {
+            int fmode = PageFileFaultInjector.CheckOp("append", this.path, count);
+            if (fmode == 1) {
+                lock (this.syncLock) { this.lastError = "injected I/O append fault"; }
+                return -1;
+            }
+            if (fmode == 2) {
+                int half = count / 2;
+                if (half > 0) { rf.AppendRaw(raw, half); }
+                lock (this.syncLock) { this.lastError = "injected partial I/O append fault"; }
+                return -1;
+            }
         }
         long pos = rf.AppendRaw(raw, count);
         if (pos < 0) { lock (this.syncLock) { this.lastError = rf.GetError(); } }
@@ -172,6 +198,12 @@ public partial class PageFile {
             lock (this.syncLock) { this.lastError = "file is closed"; }
             return false;
         }
+        if (PageFileFaultInjector.active) {
+            if (PageFileFaultInjector.CheckOp("sync", this.path, 0) != 0) {
+                lock (this.syncLock) { this.lastError = "injected I/O sync fault"; }
+                return false;
+            }
+        }
         if (!rf.Sync()) {
             lock (this.syncLock) { this.lastError = rf.GetError(); }
             return false;
@@ -190,6 +222,12 @@ public partial class PageFile {
         if (rf == null || !rf.IsOpen()) {
             lock (this.syncLock) { this.lastError = "file is closed"; }
             return false;
+        }
+        if (PageFileFaultInjector.active) {
+            if (PageFileFaultInjector.CheckOp("truncate", this.path, 0) != 0) {
+                lock (this.syncLock) { this.lastError = "injected I/O truncate fault"; }
+                return false;
+            }
         }
         if (!rf.Truncate(size)) {
             lock (this.syncLock) { this.lastError = rf.GetError(); }

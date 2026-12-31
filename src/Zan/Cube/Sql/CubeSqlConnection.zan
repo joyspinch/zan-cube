@@ -16,6 +16,12 @@ internal class CubeSharedDbEntry {
     public AtomicInt metaVersion;
     public AtomicInt writeVersion;
     public object sqlCommitLock;
+    public object commitQueueLock;
+    public List<SqlGroupCommitTicket> commitQueue;
+    public bool commitLeaderActive;
+    public long groupCommitBatches;
+    public long groupCommitTxns;
+    public long groupCommitSyncsSaved;
     public int nextConnSeq;
     public Dict<string, int> uncommittedTables;
 
@@ -29,6 +35,12 @@ internal class CubeSharedDbEntry {
         this.metaVersion = new AtomicInt(1);
         this.writeVersion = new AtomicInt(1);
         this.sqlCommitLock = new object();
+        this.commitQueueLock = new object();
+        this.commitQueue = new List<SqlGroupCommitTicket>();
+        this.commitLeaderActive = false;
+        this.groupCommitBatches = 0L;
+        this.groupCommitTxns = 0L;
+        this.groupCommitSyncsSaved = 0L;
         this.nextConnSeq = 0;
         this.uncommittedTables = new Dict<string, int>();
     }
@@ -315,6 +327,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
             if (this.inTxn) { return; }
+            this.SyncSharedMetaCacheLocked();
             this.inTxn = true;
             this.activeTxHasOps = false;
             this.EnsureAllCommittedTablesOpenedLocked();
@@ -873,6 +886,44 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private void CommitTxLocked() {
         if (!this.inTxn) { return; }
         CubeSharedDbEntry? se = this.sharedEntry;
+        // 常规 DML 事务（无 DDL、无纯 bulkRows 旁路）走领导者-跟随者成组提交：多线程合并单次 WriteAt + 单次 fsync
+        bool canGroupCommit = se != null
+            && this.activeTx != null
+            && this.activeTxHasOps
+            && (this.bulkRows == null || this.bulkRows!.Count == 0)
+            && (this.txnCreatedTables == null || this.txnCreatedTables!.Count == 0)
+            && (this.txnDroppedTables == null || this.txnDroppedTables!.Count == 0)
+            && (this.txnPendingUniqueKeys == null || this.txnPendingUniqueKeys!.Count == 0);
+        if (canGroupCommit) {
+            this.inTxn = false;
+            CubeDbTx tx = this.activeTx!;
+            this.activeTx = null;
+            this.activeTxHasOps = false;
+            this.bulkTable = null;
+            this.bulkTableName = "";
+            this.bulkRows = null;
+            this.bulkBaseTotalRows = 0;
+            this.bulkBaseWriteVersion = 0;
+            Dict<string, long>? idMaxMap = this.txnIdMax;
+            this.txnIdMax = null;
+            List<string>? disableDense = this.txnDisableDenseTables;
+            this.txnDisableDenseTables = null;
+            this.txnCreatedTables = null;
+            this.txnDroppedTables = null;
+            this.txnPendingUniqueKeys = null;
+
+            SqlGroupCommitTicket ticket = new SqlGroupCommitTicket(tx, idMaxMap, disableDense);
+            CubeSqlConnection.SubmitGroupCommit(se!, ticket);
+            if (!ticket.ok) {
+                this.idMaxCache.Clear();
+                this.idDenseCache.Clear();
+                this.colMetaCache.Clear();
+                this.lastError = ticket.errorMsg.Length > 0 ? ticket.errorMsg : "database transaction conflict";
+                int code = ticket.errorCode > 0 ? ticket.errorCode : 5;
+                throw new DbException(this.lastError!, code, DbProvider.SQLite);
+            }
+            return;
+        }
         if (se != null) {
             lock (se.sqlCommitLock) {
                 this.CommitTxCoreLocked(true);
@@ -963,6 +1014,22 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                     }
                 }
                 this.ValidatePendingUniqueIndexesForCommitLocked(tx, pendingUniq);
+                // 在写 WAL 之前先持久化 disableDense=0，防止 WAL 落盘后崩溃恢复误走 dense 快路径
+                if (disableDense != null && disableDense.Count > 0) {
+                    bool anyPreDisable = false;
+                    for (int di = 0; di < disableDense.Count; di = di + 1) {
+                        string dtn = disableDense[di];
+                        this.idDenseCache[dtn] = false;
+                        if (this.db!.kv!.Get("__sql_id_dense:" + dtn) != "0") {
+                            this.db!.kv!.Put("__sql_id_dense:" + dtn, "0");
+                            anyPreDisable = true;
+                        }
+                    }
+                    if (anyPreDisable) {
+                        this.db!.kv!.Checkpoint();
+                        this.BumpSharedMetaVersionLocked();
+                    }
+                }
             } catch (Exception ex) {
                 this.AbortCommitCleanupLocked(tx, created, holdingCommitLock);
                 throw ex;

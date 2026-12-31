@@ -1,0 +1,296 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// CubeSqlConnection 领导者-跟随者组提交（Group Commit）协调器与无状态约束校验器：
+// - 多个并发连接提交常规 DML 事务时，全部入队到 CubeSharedDbEntry.commitQueue；
+// - 首个到达者成为领导者，单次批处理最多 64 笔并发事务（单次合并 WriteAt + 单次 fsync），
+//   并将批内统计（batches / txns / syncs_saved）记入共享入口供 PRAGMA cube_group_commit_stats 查询。
+public partial class CubeSqlConnection {
+
+    internal static string ColValueKeyStatic(RecordRow row, RecordColumn col) {
+        return CubeSqlConnection.ColValueKey(row, col);
+    }
+
+    internal static string PkValueKeyStatic(RecordRow row, RecordSchema schema, List<string> pkCols) {
+        return CubeSqlConnection.PkValueKey(row, schema, pkCols);
+    }
+
+    // 在调用方已持有 rt.EnterTableWrite() 时直接扫描/索引校验已提交行是否存在 PK 冲突（无重入加锁）。
+    internal static bool HasCommittedPkMatchLocked(RecordTable rt, RecordSchema schema, RecordRow candidate, List<string> pkCols, HashSet<int> excludeIds) {
+        if (pkCols.Count == 0) { return false; }
+        RecordColumn? col0 = schema.FindColumn(pkCols[0]);
+        if (col0 == null) { return false; }
+        // 优先走内存二级索引（仅读 indexes 字典，避免重入 tlock）
+        if (rt.indexes != null) {
+            Dictionary<string, List<int>> idxMap;
+            if (rt.indexes.TryGetValue(col0.name, out idxMap)) {
+                string? key = rt.ExtractColKey(candidate, col0.name);
+                if (key == null) { return false; }
+                List<int> ids;
+                if (!idxMap.TryGetValue(key, out ids)) { return false; }
+                for (int i = 0; i < ids.Count; i = i + 1) {
+                    int id = ids[i];
+                    if (excludeIds.Contains(id) || rt.tombstones.ContainsKey(id)) { continue; }
+                    RecordRow? cur = rt.GetLocked(id);
+                    if (cur != null && CubeSqlConnection.RowMatchesPkCols(cur, candidate, schema, pkCols)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        int total = rt.totalRows;
+        for (int id = 1; id <= total; id = id + 1) {
+            if (excludeIds.Contains(id) || rt.tombstones.ContainsKey(id)) { continue; }
+            RecordRow? cur = rt.GetLocked(id);
+            if (cur != null && CubeSqlConnection.RowMatchesPkCols(cur, candidate, schema, pkCols)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 在调用方已持有 rt.EnterTableWrite() 时直接校验已提交行是否存在 UNIQUE 列冲突（无重入加锁）。
+    internal static bool HasCommittedColMatchLocked(RecordTable rt, RecordColumn col, RecordRow candidate, HashSet<int> excludeIds) {
+        if (candidate.IsNullCol(col.colIndex)) { return false; }
+        if (rt.indexes != null) {
+            Dictionary<string, List<int>> idxMap;
+            if (rt.indexes.TryGetValue(col.name, out idxMap)) {
+                string? key = rt.ExtractColKey(candidate, col.name);
+                if (key == null) { return false; }
+                List<int> ids;
+                if (!idxMap.TryGetValue(key, out ids)) { return false; }
+                for (int i = 0; i < ids.Count; i = i + 1) {
+                    int id = ids[i];
+                    if (excludeIds.Contains(id) || rt.tombstones.ContainsKey(id)) { continue; }
+                    RecordRow? cur = rt.GetLocked(id);
+                    if (cur != null && !cur.IsNullCol(col.colIndex) && CubeSqlConnection.RowColEquals(cur, candidate, col)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        int total = rt.totalRows;
+        for (int id = 1; id <= total; id = id + 1) {
+            if (excludeIds.Contains(id) || rt.tombstones.ContainsKey(id)) { continue; }
+            RecordRow? cur = rt.GetLocked(id);
+            if (cur != null && !cur.IsNullCol(col.colIndex) && CubeSqlConnection.RowColEquals(cur, candidate, col)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<string> LoadPkColsFromDb(ZanDatabase d, string tableName) {
+        List<string> pks = new List<string>();
+        string raw = d.kv!.Get("__sql_pk:" + tableName);
+        if (raw != null && raw.Length > 0) {
+            List<string> parts = raw.Split(",");
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string p = parts[i].Trim();
+                if (p.Length > 0) { pks.Add(p); }
+            }
+        }
+        return pks;
+    }
+
+    private static List<CubeSqlColMeta> LoadColMetaFromDb(ZanDatabase d, string tableName) {
+        List<CubeSqlColMeta> metas = new List<CubeSqlColMeta>();
+        string raw = d.kv!.Get("__sql_meta:" + tableName);
+        if (raw != null && raw.Length > 0) {
+            List<string> lines = raw.Split("\x1e");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string ln = lines[i];
+                if (ln.Length == 0) { continue; }
+                List<string> f = ln.Split("\x1f");
+                if (f.Count < 5) { continue; }
+                CubeSqlColMeta m = new CubeSqlColMeta(f[0]);
+                m.notNull = f[1] == "1";
+                m.isUnique = f[2] == "1";
+                m.hasDefault = f[3] == "1";
+                m.defaultKind = (int)Convert.ToInt64(f[4]);
+                string dv = f.Count > 5 ? f[5] : "";
+                if (m.hasDefault) {
+                    if (m.defaultKind == CubeSqlVal.KIND_INT) { m.defaultInt = dv.Length > 0 ? Convert.ToInt64(dv) : 0L; }
+                    else if (m.defaultKind == CubeSqlVal.KIND_DOUBLE) { m.defaultDouble = dv.Length > 0 ? dv.ToDouble() : 0.0; }
+                    else if (m.defaultKind == CubeSqlVal.KIND_TEXT) { m.defaultText = dv; }
+                }
+                metas.Add(m);
+            }
+        }
+        return metas;
+    }
+
+    private static void SubmitGroupCommit(CubeSharedDbEntry se, SqlGroupCommitTicket ticket) {
+        bool becomeLeader = false;
+        lock (se.commitQueueLock) {
+            se.commitQueue.Add(ticket);
+            if (!se.commitLeaderActive) {
+                se.commitLeaderActive = true;
+                becomeLeader = true;
+            }
+        }
+
+        if (!becomeLeader) {
+            int spins = 0;
+            while (true) {
+                bool finished = false;
+                lock (se.commitQueueLock) { finished = ticket.done; }
+                if (finished) { break; }
+                spins = spins + 1;
+                if (spins < 64) { Thread.Sleep(0); }
+                else { Thread.Sleep(1); }
+            }
+            return;
+        }
+
+        // 领导者循环排空提交队列，每批最多合并 64 笔并发事务为 1 次 WAL WriteAt + 1 次 fsync
+        try {
+            while (true) {
+                List<SqlGroupCommitTicket>? batch = null;
+                lock (se.commitQueueLock) {
+                    if (se.commitQueue.Count == 0) {
+                        se.commitLeaderActive = false;
+                        break;
+                    }
+                    int take = se.commitQueue.Count;
+                    if (take > 64) { take = 64; }
+                    batch = new List<SqlGroupCommitTicket>(take);
+                    for (int i = 0; i < take; i = i + 1) {
+                        batch.Add(se.commitQueue[i]);
+                    }
+                    if (take == se.commitQueue.Count) {
+                        se.commitQueue.Clear();
+                    } else {
+                        List<SqlGroupCommitTicket> rest = new List<SqlGroupCommitTicket>(se.commitQueue.Count - take);
+                        for (int i = take; i < se.commitQueue.Count; i = i + 1) {
+                            rest.Add(se.commitQueue[i]);
+                        }
+                        se.commitQueue = rest;
+                    }
+                }
+
+                string fatalErr = "";
+                int survived = 0;
+                lock (se.sqlCommitLock) {
+                    ZanDatabase d = se.db;
+                    Dict<string, List<string>> pkMap = new Dict<string, List<string>>();
+                    Dict<string, List<CubeSqlColMeta>> metaMap = new Dict<string, List<CubeSqlColMeta>>();
+                    for (int i = 0; i < batch.Count; i = i + 1) {
+                        CubeDbTx tx = batch[i].tx;
+                        if (tx.stages == null) { continue; }
+                        foreach (string tn in tx.stages) {
+                            if (tx.stages[tn].OpCount() == 0) { continue; }
+                            if (!pkMap.ContainsKey(tn)) {
+                                pkMap[tn] = CubeSqlConnection.LoadPkColsFromDb(d, tn);
+                                metaMap[tn] = CubeSqlConnection.LoadColMetaFromDb(d, tn);
+                            }
+                        }
+                    }
+
+                    try {
+                        // 先持久化任何待关闭的 dense-id 标志并 Checkpoint，确保即便 WAL 落盘后发生 I/O 故障，
+                        // 冷重开重放非稠密行后也不会误用旧的 dense=1 快路径。
+                        bool anyPreDisableDense = false;
+                        for (int i = 0; i < batch.Count; i = i + 1) {
+                            SqlGroupCommitTicket tk = batch[i];
+                            if (tk.disableDense != null && tk.disableDense!.Count > 0) {
+                                for (int j = 0; j < tk.disableDense!.Count; j = j + 1) {
+                                    string tn = tk.disableDense![j];
+                                    if (d.kv!.Get("__sql_id_dense:" + tn) != "0") {
+                                        d.kv!.Put("__sql_id_dense:" + tn, "0");
+                                        anyPreDisableDense = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (anyPreDisableDense) {
+                            d.kv!.Checkpoint();
+                            lock (CubeSqlConnection.registryLock) {
+                                se.metaVersion.Store((int)se.metaVersion.Load() + 1);
+                            }
+                        }
+                        survived = d.CommitDbTxBatch(batch, pkMap, metaMap);
+                    } catch (Exception ex) {
+                        fatalErr = ex.Message != null && ex.Message.Length > 0 ? ex.Message : "group commit failed";
+                    }
+
+                    if (fatalErr.Length == 0 && survived > 0) {
+                        bool anyMetaChange = false;
+                        for (int i = 0; i < batch.Count; i = i + 1) {
+                            SqlGroupCommitTicket tk = batch[i];
+                            if (!tk.ok) { continue; }
+                            if (tk.disableDense != null && tk.disableDense!.Count > 0) {
+                                for (int j = 0; j < tk.disableDense!.Count; j = j + 1) {
+                                    string tn = tk.disableDense![j];
+                                    d.kv!.Put("__sql_id_dense:" + tn, "0");
+                                    string intPkCol = d.kv!.Get("__sql_int_pk:" + tn);
+                                    if (intPkCol != null && intPkCol.Length > 0) {
+                                        RecordTable? rt = d.GetRecordTable(tn);
+                                        if (rt != null && rt.IsOpen()) {
+                                            rt.EnsurePagedIndex(intPkCol, 8L * 1024L * 1024L);
+                                        }
+                                    }
+                                }
+                                anyMetaChange = true;
+                            }
+                            if (tk.idMaxMap != null && tk.idMaxMap!.Count > 0) {
+                                foreach (string tn in tk.idMaxMap!) {
+                                    long txMax = tk.idMaxMap![tn];
+                                    string raw = d.kv!.Get("__sql_id_max:" + tn);
+                                    long cur = (raw != null && raw.Length > 0) ? Convert.ToInt64(raw) : 0L;
+                                    if (txMax > cur) {
+                                        d.kv!.Put("__sql_id_max:" + tn, Convert.ToString(txMax));
+                                        anyMetaChange = true;
+                                    }
+                                }
+                            }
+                        }
+                        lock (CubeSqlConnection.registryLock) {
+                            se.writeVersion.Store((int)se.writeVersion.Load() + 1);
+                            if (anyMetaChange) {
+                                se.metaVersion.Store((int)se.metaVersion.Load() + 1);
+                            }
+                        }
+                    }
+                }
+
+                lock (se.commitQueueLock) {
+                    if (fatalErr.Length == 0 && survived > 0) {
+                        se.groupCommitBatches = se.groupCommitBatches + 1L;
+                        se.groupCommitTxns = se.groupCommitTxns + (long)survived;
+                        if (survived > 1) {
+                            se.groupCommitSyncsSaved = se.groupCommitSyncsSaved + (long)(survived - 1);
+                        }
+                    }
+                    for (int i = 0; i < batch.Count; i = i + 1) {
+                        SqlGroupCommitTicket tk = batch[i];
+                        if (fatalErr.Length > 0 && !tk.ok) {
+                            tk.errorMsg = fatalErr;
+                            tk.errorCode = 1;
+                            tk.tx.aborted = true;
+                        }
+                        tk.done = true;
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            string msg = ex.Message != null && ex.Message.Length > 0 ? ex.Message : "group commit leader error";
+            lock (se.commitQueueLock) {
+                se.commitLeaderActive = false;
+                for (int i = 0; i < se.commitQueue.Count; i = i + 1) {
+                    se.commitQueue[i].ok = false;
+                    se.commitQueue[i].errorMsg = msg;
+                    se.commitQueue[i].errorCode = 1;
+                    se.commitQueue[i].done = true;
+                }
+                se.commitQueue.Clear();
+            }
+        }
+    }
+}

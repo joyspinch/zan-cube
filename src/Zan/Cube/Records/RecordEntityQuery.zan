@@ -577,7 +577,7 @@ internal class RecordPredicate {
             if (!condition) {
                 if (tv == 0) { return ExprNode.Const(n.IVal); }
                 if (tv == 1) { return ExprNode.Const(n.DVal); }
-                if (tv == 2 && n.SVal != null) { return ExprNode.Const(n.SVal); }
+                if (tv == 2 && n.SVal != null) { return ExprNode.Const(n.SVal!); }
                 if (tv == 5) { return ExprNode.Const(n.LVal); }
             }
             throw new NotSupportedException("Invalid or null record predicate constant");

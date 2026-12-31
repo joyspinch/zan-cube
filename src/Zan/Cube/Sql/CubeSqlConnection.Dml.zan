@@ -730,16 +730,18 @@ public partial class CubeSqlConnection {
                 denseMismatch = true;
             }
             if (!denseMismatch) {
-                if (row == null && tx != null && id > rt.TotalRows()) {
+                if (row == null && tx != null) {
                     List<RecordRow>? stg = tx.GetStagedInserts(plan.tableName);
-                    int sIdx = id - rt.TotalRows() - 1;
-                    if (stg != null && sIdx >= 0 && sIdx < stg.Count) {
-                        if (!CubeSqlConnection.VerifyDenseIdRow(stg[sIdx], id, schema)) {
-                            this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
-                            denseId = false;
-                            denseMismatch = true;
-                        } else {
-                            RecordRow cand = CubeSqlConnection.CloneRow(stg[sIdx], schema, rt);
+                    if (stg != null && stg.Count > 0) {
+                        int hitStgIdx = -1;
+                        for (int si = 0; si < stg.Count; si = si + 1) {
+                            if (CubeSqlConnection.VerifyDenseIdRow(stg[si], id, schema)) {
+                                hitStgIdx = si;
+                                break;
+                            }
+                        }
+                        if (hitStgIdx >= 0) {
+                            RecordRow cand = CubeSqlConnection.CloneRow(stg[hitStgIdx], schema, rt);
                             bool wroteNull0 = CubeSqlConnection.ApplySetItems(cand, schema, rt, setItems, prms);
                             if (hasConstraints) {
                                 this.ValidateRowConstraintsLocked(rt, plan.tableName, schema, cand, metas, pkCols, id, tx);
@@ -752,7 +754,7 @@ public partial class CubeSqlConnection {
                                     this.SetTableIdDenseCoreLocked(plan.tableName, false, !this.inTxn);
                                 }
                             }
-                            tx.Update(plan.tableName, stg[sIdx].id, cand);
+                            tx.Update(plan.tableName, stg[hitStgIdx].id, cand);
                             this.lastChanges = 1;
                             return 1;
                         }
@@ -1039,17 +1041,15 @@ public partial class CubeSqlConnection {
                     if (row != null) {
                         tx.Delete(plan.tableName, id);
                         ok = true;
-                    } else if (id > rt.TotalRows()) {
+                    } else {
                         List<RecordRow>? stg = tx.GetStagedInserts(plan.tableName);
-                        int sIdx = id - rt.TotalRows() - 1;
-                        if (stg != null && sIdx >= 0 && sIdx < stg.Count) {
-                            if (!CubeSqlConnection.VerifyDenseIdRow(stg[sIdx], id, schema)) {
-                                this.SetTableIdDenseLocked(plan.tableName, false);
-                                denseId = false;
-                                denseMismatch = true;
-                            } else {
-                                tx.Delete(plan.tableName, stg[sIdx].id);
-                                ok = true;
+                        if (stg != null && stg.Count > 0) {
+                            for (int si = 0; si < stg.Count; si = si + 1) {
+                                if (CubeSqlConnection.VerifyDenseIdRow(stg[si], id, schema)) {
+                                    tx.Delete(plan.tableName, stg[si].id);
+                                    ok = true;
+                                    break;
+                                }
                             }
                         }
                     }

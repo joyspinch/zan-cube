@@ -17,7 +17,10 @@ internal class StressStats {
     public StressStats(int numWriters) {
         this.mtx = new object();
         this.latencies = new List<long>();
-        this.writerCommits = new int[numWriters];
+        int cap = numWriters;
+        if (cap < 1) { cap = 1; }
+        if (cap > 256) { cap = 256; }
+        this.writerCommits = new int[cap];
     }
 
     public void RecordLatency(long ms) {
@@ -71,8 +74,14 @@ public class Program {
         }
     }
 
+    private static string TempSubDir(string name) {
+        string baseTmp = Path.GetTempPath();
+        if (baseTmp == null || baseTmp.Length == 0) { baseTmp = "."; }
+        return Path.Combine(baseTmp, name);
+    }
+
     private static void TestBankTransferConservation(int itersPerWriter) {
-        string dir = "/tmp/cube_stress_bank";
+        string dir = TempSubDir("cube_stress_bank");
         CleanupDir(dir);
         Directory.CreateDirectory(dir);
         string dbPath = dir + "/db";
@@ -140,7 +149,7 @@ public class Program {
                                 }
                                 done = true;
                             } catch (Exception) {
-                                try { if (conn.inTxn) { conn.Rollback(); } } catch (Exception) { }
+                                if (conn.inTxn) { conn.Rollback(); }
                                 conflictedTx.Increment();
                                 Thread.Sleep(1);
                             }
@@ -169,7 +178,7 @@ public class Program {
                             conn.Commit();
                             readerChecks.Increment();
                         } catch (Exception) {
-                            try { if (conn.inTxn) { conn.Rollback(); } } catch (Exception) { }
+                            if (conn.inTxn) { conn.Rollback(); }
                         }
                         Thread.Sleep(1);
                     }
@@ -194,6 +203,8 @@ public class Program {
             DbResult vr = verify.Query("SELECT COUNT(*), SUM(balance) FROM accounts", new DbParams());
             Assert(vr.RowCount() == 1 && vr.GetInt(0, 0) == (long)numAccounts && vr.GetInt(0, 1) == expectedTotal,
                 "Reopen conservation mismatch: cnt=" + vr.GetString(0, 0) + " sum=" + vr.GetString(0, 1));
+            DbResult ic = verify.Query("PRAGMA integrity_check", new DbParams());
+            Assert(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok", "integrity_check failed after stress: " + (ic.RowCount() > 0 ? ic.GetString(0, 0) : "empty"));
             verify.Close();
 
             List<long> latencies = stats.SnapshotSortedLatencies();
@@ -218,7 +229,7 @@ public class Program {
     }
 
     private static void TestPkUniqueContentionStorm() {
-        string dir = "/tmp/cube_stress_pk_uniq";
+        string dir = TempSubDir("cube_stress_pk_uniq");
         CleanupDir(dir);
         Directory.CreateDirectory(dir);
         string dbPath = dir + "/db";
@@ -245,7 +256,7 @@ public class Program {
                             conn.Commit();
                             totalInserted.Increment();
                         } catch (Exception) {
-                            try { if (conn.inTxn) { conn.Rollback(); } } catch (Exception) { }
+                            if (conn.inTxn) { conn.Rollback(); }
                             totalRejected.Increment();
                         }
                     }
@@ -274,12 +285,17 @@ public class Program {
     }
 
     public static void Main(string[] args) {
-        int iters = 40;
-        if (Environment.ArgCount() >= 2 && Environment.ArgAt(0) == "--iters") {
-            iters = (int)Convert.ToInt64(Environment.ArgAt(1));
+        try {
+            int iters = 40;
+            if (Environment.ArgCount() >= 2 && Environment.ArgAt(0) == "--iters") {
+                iters = (int)Convert.ToInt64(Environment.ArgAt(1));
+            }
+            TestBankTransferConservation(iters);
+            TestPkUniqueContentionStorm();
+            Console.WriteLine("ALL_STRESS_CONCURRENCY_PASSED");
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL_UNHANDLED: " + ex.Message);
+            Environment.Exit(1);
         }
-        TestBankTransferConservation(iters);
-        TestPkUniqueContentionStorm();
-        Console.WriteLine("ALL_STRESS_CONCURRENCY_PASSED");
     }
 }

@@ -1,0 +1,266 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeVfsFaultAndGroupCommit;
+
+// 第一梯队核心验收套件：
+// 1. SQLite VFS 风格步进式 I/O 故障穷举（对跨表事务的每第 k=1..N 次 Write/Append/Sync/Truncate 精确注入故障与半写，验证任意边界原子恢复）；
+// 2. PRAGMA integrity_check / quick_check 正常态与人为损坏态（计数漂移、索引键漂移）双向检出验收；
+// 3. WAL Group Commit 在 synchronous=FULL 下 12 写线程实测 fsync 合并（syncs_saved > 0）与数据完整性验收。
+public class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static string TempSubDir(string name) {
+        string baseTmp = Path.GetTempPath();
+        if (baseTmp == null || baseTmp.Length == 0) { baseTmp = "."; }
+        return Path.Combine(baseTmp, name);
+    }
+
+    private static void CleanupDir(string dir) {
+        if (Directory.Exists(dir)) {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    private static void SeedBaseDb(string dbPath) {
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        c.Execute("PRAGMA synchronous = FULL", new DbParams());
+        c.Execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, code TEXT UNIQUE, balance INTEGER, memo TEXT)", new DbParams());
+        c.Execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, acc_id INTEGER, delta INTEGER, note TEXT)", new DbParams());
+        c.Execute("CREATE INDEX idx_acc_memo ON accounts(memo)", new DbParams());
+        c.BeginTransaction();
+        c.Execute("INSERT INTO accounts (id, code, balance, memo) VALUES (1, 'A01', 1000, 'alpha_long_memo_payload_001')", new DbParams());
+        c.Execute("INSERT INTO accounts (id, code, balance, memo) VALUES (2, 'A02', 2000, 'beta_long_memo_payload_002')", new DbParams());
+        c.Execute("INSERT INTO ledger (id, acc_id, delta, note) VALUES (1, 1, 1000, 'init_a01_long_note_text')", new DbParams());
+        c.Execute("INSERT INTO ledger (id, acc_id, delta, note) VALUES (2, 2, 2000, 'init_a02_long_note_text')", new DbParams());
+        c.Commit();
+        c.Execute("PRAGMA wal_checkpoint", new DbParams());
+        c.Close();
+    }
+
+    private static void RunTargetCrossTableTx(CubeSqlConnection c) {
+        c.BeginTransaction();
+        c.Execute("UPDATE accounts SET balance = 750, memo = 'alpha_updated_memo_payload_999' WHERE id = 1", new DbParams());
+        c.Execute("UPDATE accounts SET balance = 2250, memo = 'beta_updated_memo_payload_999' WHERE id = 2", new DbParams());
+        c.Execute("INSERT INTO ledger (id, acc_id, delta, note) VALUES (3, 1, -250, 'xfer_out_long_payload_tx')", new DbParams());
+        c.Execute("INSERT INTO ledger (id, acc_id, delta, note) VALUES (4, 2, 250, 'xfer_in_long_payload_tx')", new DbParams());
+        c.Commit();
+    }
+
+    // 1. SQLite VFS 风格步进式故障穷举：k = 1..N 每次写/同步均注入 EIO 或 torn partial write
+    private static void TestStepwiseVfsFaultExhaustion() {
+        string probeDir = TempSubDir("cube_vfs_probe");
+        CleanupDir(probeDir);
+        Directory.CreateDirectory(probeDir);
+        string probeDb = Path.Combine(probeDir, "db");
+        SeedBaseDb(probeDb);
+
+        CubeSqlConnection probe = CubeSqlConnection.Open(probeDb);
+        PageFileFaultInjector.StartCounting("");
+        RunTargetCrossTableTx(probe);
+        int totalOps = PageFileFaultInjector.GetIoCount();
+        PageFileFaultInjector.Reset();
+        probe.Close();
+        CleanupDir(probeDir);
+
+        Assert(totalOps >= 4, "Expected >= 4 PageFile I/O ops in cross-table tx, got " + Convert.ToString(totalOps));
+
+        int preStates = 0;
+        int postStates = 0;
+        int faultedOps = 0;
+
+        for (int k = 1; k <= totalOps; k = k + 1) {
+            string iterDir = TempSubDir("cube_vfs_k_" + Convert.ToString(k));
+            CleanupDir(iterDir);
+            Directory.CreateDirectory(iterDir);
+            string iterDb = Path.Combine(iterDir, "db");
+            SeedBaseDb(iterDb);
+
+            bool partial = (k % 2 == 0);
+            CubeSqlConnection c = CubeSqlConnection.Open(iterDb);
+            PageFileFaultInjector.ArmFailOnOp(k, "", partial, true);
+            bool threw = false;
+            try {
+                RunTargetCrossTableTx(c);
+            } catch (Exception) {
+                threw = true;
+            }
+            bool triggered = PageFileFaultInjector.WasTriggered();
+            string desc = PageFileFaultInjector.GetLastFaultDesc();
+            PageFileFaultInjector.Reset();
+            if (triggered) { faultedOps = faultedOps + 1; }
+            c.Close();
+
+            // 故障后冷重开：必须通过 integrity_check 且处于严格全前或全后原子态
+            CubeSqlConnection r = CubeSqlConnection.Open(iterDb);
+            DbResult ic = r.Query("PRAGMA integrity_check", new DbParams());
+            Assert(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok",
+                "VFS fault k=" + Convert.ToString(k) + " (" + desc + ") failed integrity_check: " + (ic.RowCount() > 0 ? ic.GetString(0, 0) : "empty"));
+
+            DbResult acc = r.Query("SELECT id, balance FROM accounts ORDER BY id", new DbParams());
+            DbResult ldg = r.Query("SELECT COUNT(*), SUM(delta) FROM ledger", new DbParams());
+            Assert(acc.RowCount() == 2, "VFS fault k=" + Convert.ToString(k) + " lost account rows");
+            long b1 = acc.GetInt(0, 1);
+            long b2 = acc.GetInt(1, 1);
+            long lCnt = ldg.GetInt(0, 0);
+            long lSum = ldg.GetInt(0, 1);
+            r.Close();
+            CleanupDir(iterDir);
+
+            bool isPre = (b1 == 1000L && b2 == 2000L && lCnt == 2L && lSum == 3000L);
+            bool isPost = (b1 == 750L && b2 == 2250L && lCnt == 4L && lSum == 3000L);
+            Assert(isPre || isPost,
+                "VFS fault k=" + Convert.ToString(k) + " (" + desc + ", threw=" + Convert.ToString(threw)
+                + ") produced TORN state: b1=" + Convert.ToString(b1) + " b2=" + Convert.ToString(b2)
+                + " lCnt=" + Convert.ToString(lCnt) + " lSum=" + Convert.ToString(lSum));
+            if (isPre) { preStates = preStates + 1; }
+            else { postStates = postStates + 1; }
+        }
+
+        Assert(faultedOps == totalOps, "Every step k=1..N should have triggered injected fault");
+        Console.WriteLine("PASS_VFS_EXHAUSTION total_ops=" + Convert.ToString(totalOps)
+            + " faulted=" + Convert.ToString(faultedOps)
+            + " atomic_pre=" + Convert.ToString(preStates)
+            + " atomic_post=" + Convert.ToString(postStates));
+    }
+
+    // 2. PRAGMA integrity_check / quick_check 正常态 + 损坏态双检
+    private static void TestIntegrityCheckDetection() {
+        string dir = TempSubDir("cube_integrity_test");
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = Path.Combine(dir, "db");
+        SeedBaseDb(dbPath);
+
+        CubeSqlConnection c = CubeSqlConnection.Open(dbPath);
+        DbResult okFull = c.Query("PRAGMA integrity_check", new DbParams());
+        Assert(okFull.RowCount() == 1 && okFull.GetString(0, 0) == "ok", "healthy DB should pass integrity_check");
+        DbResult okQuick = c.Query("PRAGMA quick_check", new DbParams());
+        Assert(okQuick.RowCount() == 1 && okQuick.GetString(0, 0) == "ok", "healthy DB should pass quick_check");
+
+        // 人为注入 activeRows 头计数漂移与二级索引条目缺失，验证 integrity_check 精准检出
+        ZanDatabase? rawDb = c.UnderlyingDatabase();
+        RecordTable rt = rawDb!.GetRecordTable("accounts");
+        int savedActive = rt.activeRows;
+        rt.activeRows = savedActive + 7;
+        DbResult badCnt = c.Query("PRAGMA integrity_check", new DbParams());
+        Assert(badCnt.RowCount() >= 1 && badCnt.GetString(0, 0) != "ok", "integrity_check must detect activeRows mismatch");
+        Assert(badCnt.GetString(0, 0).IndexOf("activeRows header mismatch", 0) >= 0, "unexpected error: " + badCnt.GetString(0, 0));
+        rt.activeRows = savedActive;
+
+        // 构建并清空内存二级索引模拟索引漂移
+        rt.EnsureIndex("memo");
+        rt.indexes["memo"].Clear();
+        DbResult badIdx = c.Query("PRAGMA integrity_check", new DbParams());
+        Assert(badIdx.RowCount() >= 1 && badIdx.GetString(0, 0) != "ok", "integrity_check must detect index mismatch");
+        Assert(badIdx.GetString(0, 0).IndexOf("entry count mismatch", 0) >= 0, "unexpected index error: " + badIdx.GetString(0, 0));
+
+        // 恢复后再次验证通过
+        c.Close();
+        CubeSqlConnection c2 = CubeSqlConnection.Open(dbPath);
+        DbResult okAgain = c2.Query("PRAGMA integrity_check", new DbParams());
+        Assert(okAgain.RowCount() == 1 && okAgain.GetString(0, 0) == "ok", "reopened clean DB should pass integrity_check");
+        c2.Close();
+        CleanupDir(dir);
+        Console.WriteLine("PASS_INTEGRITY_CHECK healthy=ok corrupted_header_detected=1 corrupted_index_detected=1");
+    }
+
+    // 3. WAL Group Commit 在 synchronous=FULL 下 12 并发写线程真实 fsync 合并验收
+    private static void TestWalGroupCommitFullSync() {
+        string dir = TempSubDir("cube_group_commit_full");
+        CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = Path.Combine(dir, "db");
+
+        CubeSqlConnection anchor = CubeSqlConnection.Open(dbPath);
+        anchor.Execute("PRAGMA synchronous = FULL", new DbParams());
+        anchor.Execute("CREATE TABLE events (id INTEGER PRIMARY KEY, worker INTEGER, seq INTEGER, payload TEXT)", new DbParams());
+
+        int numWorkers = 12;
+        int itersPerWorker = 30;
+        long t0 = Stopwatch.GetMilliseconds();
+        using (AtomicInt done = new AtomicInt(0))
+        using (AtomicInt okTx = new AtomicInt(0))
+        using (AtomicInt errTx = new AtomicInt(0)) {
+            for (int w = 0; w < numWorkers; w = w + 1) {
+                int wid = w;
+                Thread.Start(delegate() {
+                    CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+                    conn.Execute("PRAGMA synchronous = FULL", new DbParams());
+                    for (int i = 0; i < itersPerWorker; i = i + 1) {
+                        int rowId = wid * 1000 + i + 10;
+                        try {
+                            conn.BeginTransaction();
+                            conn.Execute("INSERT INTO events (id, worker, seq, payload) VALUES (?, ?, ?, ?)",
+                                DbParams.Of(rowId, wid, i, "gc_full_sync_payload_" + Convert.ToString(rowId)));
+                            conn.Commit();
+                            okTx.Increment();
+                        } catch (Exception) {
+                            if (conn.inTxn) { conn.Rollback(); }
+                            errTx.Increment();
+                        }
+                    }
+                    conn.Close();
+                    done.Increment();
+                });
+            }
+            while (done.Load() < numWorkers) {
+                Thread.Sleep(5);
+            }
+            long elapsedMs = Stopwatch.GetMilliseconds() - t0;
+            if (elapsedMs <= 0L) { elapsedMs = 1L; }
+
+            Assert(errTx.Load() == 0, "Disjoint PK inserts under FULL group commit had errors: " + Convert.ToString(errTx.Load()));
+            Assert(okTx.Load() == (long)(numWorkers * itersPerWorker), "Missing commits");
+
+            DbResult gs = anchor.Query("PRAGMA cube_group_commit_stats", new DbParams());
+            long batches = gs.GetInt(0, 0);
+            long txns = gs.GetInt(0, 1);
+            long syncsSaved = gs.GetInt(0, 2);
+            Assert(txns == (long)(numWorkers * itersPerWorker), "group commit txns mismatch: " + Convert.ToString(txns));
+            Assert(batches > 0L && batches < txns && syncsSaved > 0L,
+                "Expected real fsync coalescing (syncs_saved > 0), got batches=" + Convert.ToString(batches) + " txns=" + Convert.ToString(txns));
+
+            DbResult ic = anchor.Query("PRAGMA integrity_check", new DbParams());
+            Assert(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok", "integrity_check failed after group commit");
+            anchor.Close();
+
+            // 冷重开校验全部落盘
+            CubeSqlConnection reopen = CubeSqlConnection.Open(dbPath);
+            DbResult cnt = reopen.Query("SELECT COUNT(*), COUNT(DISTINCT id) FROM events", new DbParams());
+            Assert(cnt.GetInt(0, 0) == (long)(numWorkers * itersPerWorker) && cnt.GetInt(0, 1) == (long)(numWorkers * itersPerWorker),
+                "Reopen row count mismatch after group commit");
+            DbResult ic2 = reopen.Query("PRAGMA integrity_check", new DbParams());
+            Assert(ic2.RowCount() == 1 && ic2.GetString(0, 0) == "ok", "Reopen integrity_check failed");
+            reopen.Close();
+            CleanupDir(dir);
+
+            Console.WriteLine("PASS_WAL_GROUP_COMMIT workers=12 txns=" + Convert.ToString(txns)
+                + " batches=" + Convert.ToString(batches)
+                + " syncs_saved=" + Convert.ToString(syncsSaved)
+                + " elapsed_ms=" + Convert.ToString(elapsedMs));
+        }
+    }
+
+    public static void Main(string[] args) {
+        try {
+            TestStepwiseVfsFaultExhaustion();
+            TestIntegrityCheckDetection();
+            TestWalGroupCommitFullSync();
+            Console.WriteLine("ALL_VFS_FAULT_AND_GROUP_COMMIT_PASSED");
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL_UNHANDLED: " + ex.Message);
+            Environment.Exit(1);
+        }
+    }
+}

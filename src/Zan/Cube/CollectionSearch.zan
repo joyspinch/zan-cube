@@ -112,6 +112,7 @@ public class CollectionSearch {
                 head = JsonValue.Parse(raw);
             } catch (Exception _ex) {
                 // 快照头 JSON 损坏时捕获异常保持 head 为 null，由后续判定记入 problems
+                head = null;
             }
             if (head == null) {
                 problems.Add(headKey + " unparseable");

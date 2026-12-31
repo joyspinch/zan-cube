@@ -13,6 +13,15 @@ public partial class CubeSqlConnection {
             if (plan.pragmaName == "table_info" && plan.pragmaVal.Length > 0) {
                 return this.QueryPragmaTableInfoLocked(plan.pragmaVal);
             }
+            if (plan.pragmaName == "integrity_check") {
+                return this.QueryPragmaIntegrityCheckLocked(false);
+            }
+            if (plan.pragmaName == "quick_check") {
+                return this.QueryPragmaIntegrityCheckLocked(true);
+            }
+            if (plan.pragmaName == "cube_group_commit_stats") {
+                return this.QueryPragmaGroupCommitStatsLocked();
+            }
             this.ExecPragmaLocked(plan);
             DbResult pr = new DbResult();
             pr.SetColumnCount(1);
@@ -142,11 +151,15 @@ public partial class CubeSqlConnection {
             bool denseMismatch = false;
             if (fastLimit != 0 && fastOffset == 0) {
                 row = curTx != null ? curTx.Get(plan.tableName, id) : rt.Get(id);
-                if (row == null && curTx != null && id > rt.TotalRows()) {
+                if (row == null && curTx != null) {
                     List<RecordRow>? stg = curTx.GetStagedInserts(plan.tableName);
-                    int sIdx = id - rt.TotalRows() - 1;
-                    if (stg != null && sIdx >= 0 && sIdx < stg.Count) {
-                        row = stg[sIdx];
+                    if (stg != null && stg.Count > 0) {
+                        for (int si = 0; si < stg.Count; si = si + 1) {
+                            if (CubeSqlConnection.VerifyDenseIdRow(stg[si], id, schema)) {
+                                row = stg[si];
+                                break;
+                            }
+                        }
                     }
                 }
                 if (row != null && !CubeSqlConnection.VerifyDenseIdRow(row, id, schema)) {

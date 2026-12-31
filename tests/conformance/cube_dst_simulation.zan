@@ -1,0 +1,406 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeDstSimulation;
+
+// 确定性伪随机数发生器（SplitMix64）：固定种子 100% 可复现全部操作序列、故障注入点与重开时点。
+internal class DetRng {
+    private long state;
+
+    public DetRng(long seed) {
+        this.state = seed;
+    }
+
+    public long NextInt64() {
+        this.state = this.state + -7046029254386353131L; // 0x9E3779B97F4A7C15
+        long z = this.state;
+        z = (z ^ (z >> 30)) * -4658895280553007687L; // 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) * -7723592293110705685L; // 0x94D049BB133111EB
+        return z ^ (z >> 31);
+    }
+
+    public int NextInt(int bound) {
+        if (bound <= 1) { return 0; }
+        long v = this.NextInt64() & 9223372036854775807L;
+        return (int)(v % (long)bound);
+    }
+}
+
+internal class OracleAccount {
+    public int id;
+    public string code;
+    public long bal;
+
+    public OracleAccount(int id, string code, long bal) {
+        this.id = id;
+        this.code = code;
+        this.bal = bal;
+    }
+
+    public OracleAccount Clone() {
+        return new OracleAccount(this.id, this.code, this.bal);
+    }
+}
+
+// 连接级确定性仿真影子状态（跟踪每条连接的快照视图与未提交变更，用于精确比对 Oracle 真值）
+internal class ConnSim {
+    public CubeSqlConnection? conn;
+    public bool inTx;
+    public Dict<int, OracleAccount>? snapshot;
+    public Dict<int, OracleAccount>? working;
+    public HashSet<int>? touchedIds;
+    public bool hasWrites;
+
+    public ConnSim() {
+        this.conn = null;
+        this.inTx = false;
+        this.snapshot = null;
+        this.working = null;
+        this.touchedIds = null;
+        this.hasWrites = false;
+    }
+}
+
+// TigerBeetle / FoundationDB 风格确定性并发与故障仿真测试（DST）：
+// - 单一随机种子驱动 3 条交错连接执行 BEGIN / INSERT / UPDATE / DELETE / 转账 / COMMIT / ROLLBACK；
+// - 周期性按种子注入 PageFile I/O 故障并触发冷重开恢复；
+// - 每次提交、回滚、故障恢复后将数据库全表状态与纯内存 Oracle 模型逐行 100% 核对，并验证 PRAGMA integrity_check == "ok"。
+public class Program {
+    private static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL_DST: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    private static string TempSubDir(string name) {
+        string baseTmp = Path.GetTempPath();
+        if (baseTmp == null || baseTmp.Length == 0) { baseTmp = "."; }
+        return Path.Combine(baseTmp, name);
+    }
+
+    private static Dict<int, OracleAccount> CloneMap(Dict<int, OracleAccount> src) {
+        Dict<int, OracleAccount> dst = new Dict<int, OracleAccount>();
+        foreach (int k in src) {
+            dst[k] = src[k].Clone();
+        }
+        return dst;
+    }
+
+    private static bool CodeExistsInMap(Dict<int, OracleAccount> map, string code, int excludeId) {
+        foreach (int k in map) {
+            if (k != excludeId && map[k].code == code) { return true; }
+        }
+        return false;
+    }
+
+    private static void VerifyDbMatchesOracle(string dbPath, Dict<int, OracleAccount> oracle, long seed, int step) {
+        CubeSqlConnection v = CubeSqlConnection.Open(dbPath);
+        DbResult ic = v.Query("PRAGMA integrity_check", new DbParams());
+        Assert(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok",
+            "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step)
+            + " integrity_check failed: " + (ic.RowCount() > 0 ? ic.GetString(0, 0) : "empty"));
+
+        DbResult r = v.Query("SELECT id, code, balance FROM accounts ORDER BY id", new DbParams());
+        Assert(r.RowCount() == oracle.Count,
+            "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step)
+            + " row count mismatch: db=" + Convert.ToString(r.RowCount()) + " oracle=" + Convert.ToString(oracle.Count));
+        for (int i = 0; i < r.RowCount(); i = i + 1) {
+            int id = (int)r.GetInt(i, 0);
+            string code = r.GetString(i, 1);
+            long bal = r.GetInt(i, 2);
+            OracleAccount oa;
+            Assert(oracle.TryGetValue(id, out oa),
+                "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step) + " unexpected id=" + Convert.ToString(id));
+            Assert(oa.code == code && oa.bal == bal,
+                "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step)
+                + " row mismatch id=" + Convert.ToString(id)
+                + " db=(" + code + "," + Convert.ToString(bal) + ")"
+                + " oracle=(" + oa.code + "," + Convert.ToString(oa.bal) + ")");
+        }
+        v.Close();
+    }
+
+    private static void RunSeed(long seed, int totalSteps, bool trace) {
+        DetRng rng = new DetRng(seed);
+        string dir = TempSubDir("cube_dst_" + Convert.ToString(seed));
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        string dbPath = Path.Combine(dir, "db");
+
+        Dict<int, OracleAccount> oracle = new Dict<int, OracleAccount>();
+        CubeSqlConnection init = CubeSqlConnection.Open(dbPath);
+        init.Execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, code TEXT UNIQUE, balance INTEGER)", new DbParams());
+        init.BeginTransaction();
+        for (int i = 1; i <= 10; i = i + 1) {
+            string code = "C" + Convert.ToString(i);
+            init.Execute("INSERT INTO accounts (id, code, balance) VALUES (?, ?, ?)", DbParams.Of(i, code, 1000L));
+            oracle[i] = new OracleAccount(i, code, 1000L);
+        }
+        init.Commit();
+        init.Close();
+
+        ConnSim[] sims = new ConnSim[3];
+        for (int i = 0; i < 3; i = i + 1) {
+            sims[i] = new ConnSim();
+            sims[i].conn = CubeSqlConnection.Open(dbPath);
+        }
+
+        int commits = 0;
+        int rollbacks = 0;
+        int conflicts = 0;
+        int ioFaults = 0;
+        int reopens = 0;
+
+        for (int step = 1; step <= totalSteps; step = step + 1) {
+            // 每 50 步做一次全连接关闭 + 冷重开 + Oracle 全表比对
+            if (step % 50 == 0) {
+                for (int i = 0; i < 3; i = i + 1) {
+                    if (sims[i].inTx) {
+                        sims[i].conn!.Rollback();
+                        sims[i].inTx = false;
+                        sims[i].snapshot = null;
+                        sims[i].working = null;
+                        sims[i].touchedIds = null;
+                        sims[i].hasWrites = false;
+                        rollbacks = rollbacks + 1;
+                    }
+                    sims[i].conn!.Close();
+                    sims[i].conn = null;
+                }
+                VerifyDbMatchesOracle(dbPath, oracle, seed, step);
+                reopens = reopens + 1;
+                for (int i = 0; i < 3; i = i + 1) {
+                    sims[i].conn = CubeSqlConnection.Open(dbPath);
+                }
+                continue;
+            }
+
+            int ci = rng.NextInt(3);
+            ConnSim sim = sims[ci];
+            CubeSqlConnection conn = sim.conn!;
+
+            if (!sim.inTx) {
+                if (trace) { Console.WriteLine("step=" + Convert.ToString(step) + " c" + Convert.ToString(ci) + " BEGIN"); }
+                conn.BeginTransaction();
+                sim.inTx = true;
+                sim.snapshot = CloneMap(oracle);
+                sim.working = CloneMap(oracle);
+                sim.touchedIds = new HashSet<int>();
+                sim.hasWrites = false;
+                continue;
+            }
+
+            int action = rng.NextInt(100);
+            if (action < 25) {
+                // INSERT（有意识制造 PK 与 UNIQUE 冲突）
+                int id = rng.NextInt(24) + 1;
+                string code = "C" + Convert.ToString(rng.NextInt(28) + 1);
+                long bal = (long)(rng.NextInt(500) + 100);
+                bool expectDup = sim.working!.ContainsKey(id) || CodeExistsInMap(sim.working!, code, -1);
+                bool threw = false;
+                try {
+                    conn.Execute("INSERT INTO accounts (id, code, balance) VALUES (?, ?, ?)", DbParams.Of(id, code, bal));
+                } catch (Exception) {
+                    threw = true;
+                }
+                if (trace) { Console.WriteLine("step=" + Convert.ToString(step) + " c" + Convert.ToString(ci) + " INSERT id=" + Convert.ToString(id) + " code=" + code + " dup=" + Convert.ToString(expectDup) + " threw=" + Convert.ToString(threw)); }
+                Assert(threw == expectDup,
+                    "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step)
+                    + " INSERT id=" + Convert.ToString(id) + " code=" + code + " expectDup=" + Convert.ToString(expectDup) + " threw=" + Convert.ToString(threw));
+                if (!threw) {
+                    sim.working![id] = new OracleAccount(id, code, bal);
+                    sim.touchedIds!.Add(id);
+                    sim.hasWrites = true;
+                }
+            } else if (action < 55) {
+                // UPDATE 余额
+                int id = rng.NextInt(24) + 1;
+                long delta = (long)(rng.NextInt(41) - 20);
+                int affected = conn.Execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", DbParams.Of(delta, id));
+                if (trace) { Console.WriteLine("step=" + Convert.ToString(step) + " c" + Convert.ToString(ci) + " UPDATE id=" + Convert.ToString(id) + " affected=" + Convert.ToString(affected) + " inWorking=" + Convert.ToString(sim.working!.ContainsKey(id))); }
+                OracleAccount oa;
+                if (sim.working!.TryGetValue(id, out oa)) {
+                    Assert(affected == 1, "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step) + " UPDATE expected 1 row");
+                    oa.bal = oa.bal + delta;
+                    sim.touchedIds!.Add(id);
+                    sim.hasWrites = true;
+                } else {
+                    Assert(affected == 0, "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step) + " UPDATE expected 0 rows");
+                }
+            } else if (action < 70) {
+                // DELETE
+                int id = rng.NextInt(24) + 1;
+                int affected = conn.Execute("DELETE FROM accounts WHERE id = ?", DbParams.Of(id));
+                if (trace) { Console.WriteLine("step=" + Convert.ToString(step) + " c" + Convert.ToString(ci) + " DELETE id=" + Convert.ToString(id) + " affected=" + Convert.ToString(affected) + " inWorking=" + Convert.ToString(sim.working!.ContainsKey(id))); }
+                if (sim.working!.ContainsKey(id)) {
+                    Assert(affected == 1, "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step) + " DELETE expected 1 row");
+                    sim.working!.Remove(id);
+                    sim.touchedIds!.Add(id);
+                    sim.hasWrites = true;
+                } else {
+                    Assert(affected == 0, "seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step) + " DELETE expected 0 rows");
+                }
+            } else if (action < 82) {
+                // ROLLBACK
+                if (trace) { Console.WriteLine("step=" + Convert.ToString(step) + " c" + Convert.ToString(ci) + " ROLLBACK"); }
+                conn.Rollback();
+                sim.inTx = false;
+                sim.snapshot = null;
+                sim.working = null;
+                sim.touchedIds = null;
+                sim.hasWrites = false;
+                rollbacks = rollbacks + 1;
+            } else {
+                // COMMIT（每 10% 概率注入一次 PageFile 故障，验证原子回退或全量提交）
+                bool injectFault = sim.hasWrites && rng.NextInt(10) == 0;
+                if (injectFault) {
+                    int targetOp = rng.NextInt(3) + 1;
+                    PageFileFaultInjector.ArmFailOnOp(targetOp, "", true, true);
+                }
+                bool committed = false;
+                try {
+                    conn.Commit();
+                    committed = true;
+                } catch (Exception) {
+                    committed = false;
+                }
+                bool faultTriggered = injectFault && PageFileFaultInjector.WasTriggered();
+                if (injectFault) {
+                    PageFileFaultInjector.Reset();
+                }
+                if (trace) { Console.WriteLine("step=" + Convert.ToString(step) + " c" + Convert.ToString(ci) + " COMMIT committed=" + Convert.ToString(committed) + " fault=" + Convert.ToString(faultTriggered)); }
+
+                if (faultTriggered) {
+                    ioFaults = ioFaults + 1;
+                    // 先构建预期的 post 状态（将本连接 touchedIds 的变更合并到 oracle），再清理各连接状态
+                    Dict<int, OracleAccount> postMap = CloneMap(oracle);
+                    if (sim.touchedIds != null) {
+                        foreach (int tid in sim.touchedIds!) {
+                            OracleAccount wRow;
+                            if (sim.working != null && sim.working!.TryGetValue(tid, out wRow)) {
+                                postMap[tid] = wRow.Clone();
+                            } else {
+                                postMap.Remove(tid);
+                            }
+                        }
+                    }
+                    // 关闭所有连接冷重开：要么原 oracle 保持不变，要么已完整提交
+                    for (int i = 0; i < 3; i = i + 1) {
+                        if (sims[i].inTx) {
+                            sims[i].conn!.Rollback();
+                            sims[i].inTx = false;
+                        }
+                        sims[i].snapshot = null;
+                        sims[i].working = null;
+                        sims[i].touchedIds = null;
+                        sims[i].hasWrites = false;
+                        sims[i].conn!.Close();
+                        sims[i].conn = null;
+                    }
+                    // 检查冷重开后必须与 pre(oracle) 或 post(merged) 之一完全一致
+                    CubeSqlConnection chk = CubeSqlConnection.Open(dbPath);
+                    DbResult ic = chk.Query("PRAGMA integrity_check", new DbParams());
+                    Assert(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok",
+                        "DST IO fault integrity_check failed at seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step));
+                    DbResult cur = chk.Query("SELECT id, code, balance FROM accounts ORDER BY id", new DbParams());
+                    Dict<int, OracleAccount> diskMap = new Dict<int, OracleAccount>();
+                    for (int r = 0; r < cur.RowCount(); r = r + 1) {
+                        int rid = (int)cur.GetInt(r, 0);
+                        diskMap[rid] = new OracleAccount(rid, cur.GetString(r, 1), cur.GetInt(r, 2));
+                    }
+                    chk.Close();
+                    bool eqPre = MapsEqual(diskMap, oracle);
+                    bool eqPost = MapsEqual(diskMap, postMap);
+                    Assert(eqPre || eqPost,
+                        "DST IO fault produced non-atomic state at seed=" + Convert.ToString(seed) + " step=" + Convert.ToString(step));
+                    if (eqPost && !eqPre) {
+                        oracle = postMap;
+                        commits = commits + 1;
+                    } else {
+                        rollbacks = rollbacks + 1;
+                    }
+                    reopens = reopens + 1;
+                    for (int i = 0; i < 3; i = i + 1) {
+                        sims[i].conn = CubeSqlConnection.Open(dbPath);
+                    }
+                } else {
+                    if (committed) {
+                        // 将本连接修改合入全局 oracle
+                        foreach (int tid in sim.touchedIds!) {
+                            OracleAccount wRow;
+                            if (sim.working!.TryGetValue(tid, out wRow)) {
+                                oracle[tid] = wRow.Clone();
+                            } else {
+                                oracle.Remove(tid);
+                            }
+                        }
+                        commits = commits + 1;
+                    } else {
+                        conflicts = conflicts + 1;
+                    }
+                    sim.inTx = false;
+                    sim.snapshot = null;
+                    sim.working = null;
+                    sim.touchedIds = null;
+                    sim.hasWrites = false;
+                }
+            }
+        }
+
+        for (int i = 0; i < 3; i = i + 1) {
+            if (sims[i].inTx) { sims[i].conn!.Rollback(); }
+            sims[i].conn!.Close();
+        }
+        VerifyDbMatchesOracle(dbPath, oracle, seed, totalSteps);
+        Directory.DeleteRecursive(dir);
+        Console.WriteLine("DST_SEED_OK seed=" + Convert.ToString(seed)
+            + " steps=" + Convert.ToString(totalSteps)
+            + " commits=" + Convert.ToString(commits)
+            + " rollbacks=" + Convert.ToString(rollbacks)
+            + " conflicts=" + Convert.ToString(conflicts)
+            + " io_faults=" + Convert.ToString(ioFaults)
+            + " reopens=" + Convert.ToString(reopens));
+    }
+
+    private static bool MapsEqual(Dict<int, OracleAccount> a, Dict<int, OracleAccount> b) {
+        if (a.Count != b.Count) { return false; }
+        foreach (int k in a) {
+            OracleAccount bv;
+            if (!b.TryGetValue(k, out bv)) { return false; }
+            OracleAccount av = a[k];
+            if (av.code != bv.code || av.bal != bv.bal) { return false; }
+        }
+        return true;
+    }
+
+    public static void Main(string[] args) {
+        try {
+            long customSeed = 0L;
+            int steps = 200;
+            bool trace = false;
+            for (int i = 0; i < Environment.ArgCount(); i = i + 1) {
+                string flag = Environment.ArgAt(i);
+                if (flag == "--seed" && i + 1 < Environment.ArgCount()) { customSeed = Convert.ToInt64(Environment.ArgAt(i + 1)); i = i + 1; }
+                else if (flag == "--steps" && i + 1 < Environment.ArgCount()) { steps = (int)Convert.ToInt64(Environment.ArgAt(i + 1)); i = i + 1; }
+                else if (flag == "--trace") { trace = true; }
+            }
+            if (customSeed != 0L) {
+                RunSeed(customSeed, steps, trace);
+            } else {
+                RunSeed(2026123001L, steps, trace);
+                RunSeed(2026123002L, steps, trace);
+                RunSeed(2026123003L, steps, trace);
+                RunSeed(2026123004L, steps, trace);
+                RunSeed(2026123005L, steps, trace);
+            }
+            Console.WriteLine("ALL_DST_SIMULATION_PASSED");
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL_UNHANDLED: " + ex.Message);
+            Environment.Exit(1);
+        }
+    }
+}

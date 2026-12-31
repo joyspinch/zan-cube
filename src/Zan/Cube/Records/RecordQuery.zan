@@ -45,7 +45,7 @@ public class RecordQuery {
             if (depth > RecordPredicate.MAX_DEPTH || visits > RecordPredicate.MAX_VISITS) {
                 throw new NotSupportedException("Combined record predicate exceeds depth or node limit");
             }
-            next = ExprNode.Binary("&&", this.expr, next);
+            next = ExprNode.Binary("&&", this.expr!, next);
         }
         this.expr = next;
         this.predicateDepth = depth;

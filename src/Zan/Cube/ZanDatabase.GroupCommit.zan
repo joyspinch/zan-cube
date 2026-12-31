@@ -1,0 +1,464 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+namespace Zan.Cube;
+
+// SQL 事务组提交票据（不持有 CubeSqlConnection 引用，保持无环 DAG，避免 ARC 强引用环 W2209）。
+internal class SqlGroupCommitTicket {
+    public CubeDbTx tx;
+    public Dict<string, long>? idMaxMap;
+    public List<string>? disableDense;
+    public bool done;
+    public bool ok;
+    public string errorMsg;
+    public int errorCode;
+
+    public SqlGroupCommitTicket(CubeDbTx tx, Dict<string, long>? idMaxMap, List<string>? disableDense) {
+        this.tx = tx;
+        this.idMaxMap = idMaxMap;
+        this.disableDense = disableDense;
+        this.done = false;
+        this.ok = false;
+        this.errorMsg = "";
+        this.errorCode = 0;
+    }
+}
+
+// ZanDatabase 跨表统一 WAL 领导者成组提交（Group Commit）：
+// 将同一窗口内到达的多笔并发 CubeDbTx 合并为：
+//   1. 逐笔严格串行化校验（MVCC 行版本冲突 + 批内行写冲突 + RecordTable 唯一索引 + SQL PK/UNIQUE 约束）；
+//   2. 全部通过校验的事务打包为连续的标准化 WAL 帧流，仅执行 1 次 WriteAt + 1 次 fsync；
+//   3. 落盘成功后统一应用到参与表、更新 mvccSeq 并批量唤醒所有跟随者，零改变 .tx.zwal 磁盘格式。
+public partial class ZanDatabase {
+
+    internal int CommitDbTxBatch(List<SqlGroupCommitTicket> tickets, Dict<string, List<string>> pkColsByTable, Dict<string, List<CubeSqlColMeta>> metasByTable) {
+        if (this.readOnly) { throw new InvalidOperationException("ZanDatabase is opened read-only"); }
+        if (tickets == null || tickets.Count == 0) { return 0; }
+
+        // 1. 收集本批次全部参与表名并按字典序排序（全局统一锁序，绝对无死锁）
+        Dict<string, RecordTable> tableMap = new Dict<string, RecordTable>();
+        List<string> allTableNames = new List<string>();
+        for (int ti = 0; ti < tickets.Count; ti = ti + 1) {
+            CubeDbTx tx = tickets[ti].tx;
+            if (tx.stages == null) { continue; }
+            foreach (string tname in tx.stages) {
+                CubeDbTableStage st = tx.stages[tname];
+                if (st.OpCount() == 0) { continue; }
+                if (!tableMap.ContainsKey(tname)) {
+                    tableMap[tname] = st.table;
+                    allTableNames.Add(tname);
+                }
+            }
+        }
+        if (allTableNames.Count == 0) {
+            for (int ti = 0; ti < tickets.Count; ti = ti + 1) {
+                tickets[ti].tx.committed = true;
+                tickets[ti].ok = true;
+            }
+            return tickets.Count;
+        }
+        ZanDatabase.SortStrings(allTableNames);
+
+        int nAllTables = allTableNames.Count;
+        List<RecordTable> lockedTables = new List<RecordTable>(nAllTables);
+        for (int i = 0; i < nAllTables; i = i + 1) {
+            lockedTables.Add(tableMap[allTableNames[i]]);
+        }
+
+        bool needAutoCheckpoint = false;
+        int survivingCount = 0;
+        Mutex.Lock(this.dbTxMtx);
+        int lockedCount = 0;
+        try {
+            for (int i = 0; i < nAllTables; i = i + 1) {
+                lockedTables[i].EnterTableWrite();
+                lockedCount = i + 1;
+            }
+
+            // 刷盘并截断任何参与表残留的表级 .zwal（防混合 WAL 覆盖）
+            for (int i = 0; i < nAllTables; i = i + 1) {
+                RecordTable rt = lockedTables[i];
+                if (rt.walFile != null && rt.walFile!.IsOpen() && rt.walValidSize > (long)RecordTable.WAL_HEADER_SIZE) {
+                    this.PersistTableForCheckpointLocked(rt);
+                }
+            }
+
+            // 批内冲突追踪器：确保同一批内相互冲突的两笔事务，先到者胜出、后者准确收到冲突/唯一约束错
+            Dict<string, HashSet<int>> batchTouchedIds = new Dict<string, HashSet<int>>();
+            Dict<string, HashSet<string>> batchPkKeys = new Dict<string, HashSet<string>>();
+            Dict<string, HashSet<string>> batchUniqKeys = new Dict<string, HashSet<string>>();
+            Dict<string, int> batchNextRowId = new Dict<string, int>();
+            for (int i = 0; i < nAllTables; i = i + 1) {
+                string tn = allTableNames[i];
+                batchTouchedIds[tn] = new HashSet<int>();
+                batchPkKeys[tn] = new HashSet<string>();
+                batchUniqKeys[tn] = new HashSet<string>();
+                batchNextRowId[tn] = lockedTables[i].totalRows + 1;
+            }
+
+            List<SqlGroupCommitTicket> survivors = new List<SqlGroupCommitTicket>(tickets.Count);
+            List<List<CubeDbTableStage>> survivorStages = new List<List<CubeDbTableStage>>(tickets.Count);
+            List<long> survivorSeqs = new List<long>(tickets.Count);
+
+            this.EnsureDbTxWalOpenLocked();
+            long runningSeq = this.lastDbTxSeq;
+            ByteBuffer coalescedWal = ByteBuffer.Alloc(4096 * tickets.Count);
+            try {
+                for (int ti = 0; ti < tickets.Count; ti = ti + 1) {
+                    SqlGroupCommitTicket tk = tickets[ti];
+                    CubeDbTx tx = tk.tx;
+                    List<string> activeNames = new List<string>();
+                    if (tx.stages != null) {
+                        foreach (string tn in tx.stages) {
+                            if (tx.stages[tn].OpCount() > 0) { activeNames.Add(tn); }
+                        }
+                    }
+                    if (activeNames.Count == 0) {
+                        tx.committed = true;
+                        tk.ok = true;
+                        survivingCount = survivingCount + 1;
+                        continue;
+                    }
+                    ZanDatabase.SortStrings(activeNames);
+                    List<CubeDbTableStage> stages = new List<CubeDbTableStage>(activeNames.Count);
+                    for (int si = 0; si < activeNames.Count; si = si + 1) {
+                        stages.Add(tx.stages[activeNames[si]]);
+                    }
+
+                    // Phase 1: 校验该票据（MVCC 行版本 + 批内行冲突 + RecordTable 唯一索引 + SQL PK/UNIQUE）
+                    string failMsg = "";
+                    int failCode = 5;
+                    bool conflict = false;
+                    for (int si = 0; si < stages.Count && failMsg.Length == 0; si = si + 1) {
+                        CubeDbTableStage st = stages[si];
+                        RecordTable rt = st.table;
+                        RecordSchema schema = rt.schema!;
+                        if (rt.readOnly || !rt.IsOpen()) {
+                            failMsg = "RecordTable not writable: " + st.tableName;
+                            failCode = 1;
+                            break;
+                        }
+                        if (rt.inTx) {
+                            failMsg = "legacy tx active on table: " + st.tableName;
+                            failCode = 5;
+                            break;
+                        }
+                        HashSet<int> touched = batchTouchedIds[st.tableName];
+                        if (st.updates.Count > 0) {
+                            foreach (int id in st.updates) {
+                                if (touched.Contains(id)) { conflict = true; failMsg = "database transaction conflict"; break; }
+                                MvccVersion head;
+                                if (rt.mvccHeads.TryGetValue(id, out head) && head.commitSeq > st.readSeq) {
+                                    conflict = true; failMsg = "database transaction conflict"; break;
+                                }
+                                if (id > rt.totalRows || rt.tombstones.ContainsKey(id)) {
+                                    conflict = true; failMsg = "database transaction conflict"; break;
+                                }
+                                try {
+                                    rt.ValidateUniqueForRowLocked(st.updates[id], id);
+                                } catch (Exception ex) {
+                                    failMsg = ex.Message; failCode = 19; break;
+                                }
+                            }
+                        }
+                        if (failMsg.Length > 0) { break; }
+                        if (st.deletes.Count() > 0) {
+                            foreach (int id in st.deletes) {
+                                if (touched.Contains(id)) { conflict = true; failMsg = "database transaction conflict"; break; }
+                                MvccVersion head;
+                                if (rt.mvccHeads.TryGetValue(id, out head) && head.commitSeq > st.readSeq) {
+                                    conflict = true; failMsg = "database transaction conflict"; break;
+                                }
+                            }
+                        }
+                        if (failMsg.Length > 0) { break; }
+                        if (st.inserts.Count > 0) {
+                            try {
+                                rt.ValidateUniqueForBatchLocked(st.inserts);
+                            } catch (Exception ex) {
+                                failMsg = ex.Message; failCode = 19; break;
+                            }
+                        }
+
+                        // SQL 层 PK & UNIQUE 校验（含批内冲突）
+                        List<string>? pkCols = null;
+                        List<string> foundPks;
+                        if (pkColsByTable.TryGetValue(st.tableName, out foundPks)) { pkCols = foundPks; }
+                        List<CubeSqlColMeta>? metas = null;
+                        List<CubeSqlColMeta> foundMetas;
+                        if (metasByTable.TryGetValue(st.tableName, out foundMetas)) { metas = foundMetas; }
+
+                        bool hasPk = pkCols != null && pkCols!.Count > 0;
+                        bool hasUniq = false;
+                        if (metas != null) {
+                            for (int mi = 0; mi < metas!.Count; mi = mi + 1) {
+                                if (metas![mi].isUnique) { hasUniq = true; break; }
+                            }
+                        }
+                        if (hasPk || hasUniq) {
+                            HashSet<int> excludeIds = new HashSet<int>();
+                            foreach (int uid in st.updates) { excludeIds.Add(uid); }
+                            foreach (int did in st.deletes) { excludeIds.Add(did); }
+                            List<RecordRow> candRows = new List<RecordRow>();
+                            foreach (int uid in st.updates) { candRows.Add(st.updates[uid]); }
+                            for (int k = 0; k < st.inserts.Count; k = k + 1) { candRows.Add(st.inserts[k]); }
+
+                            HashSet<string> batchPks = batchPkKeys[st.tableName];
+                            HashSet<string> batchUniqs = batchUniqKeys[st.tableName];
+                            for (int r = 0; r < candRows.Count && failMsg.Length == 0; r = r + 1) {
+                                RecordRow row = candRows[r];
+                                if (hasPk) {
+                                    string pkKey = CubeSqlConnection.PkValueKeyStatic(row, schema, pkCols!);
+                                    if (batchPks.Contains(pkKey) || CubeSqlConnection.HasCommittedPkMatchLocked(rt, schema, row, pkCols!, excludeIds)) {
+                                        failMsg = "UNIQUE constraint failed: " + st.tableName;
+                                        failCode = 19;
+                                        break;
+                                    }
+                                }
+                                if (hasUniq && metas != null) {
+                                    for (int mi = 0; mi < metas!.Count; mi = mi + 1) {
+                                        CubeSqlColMeta cm = metas![mi];
+                                        if (!cm.isUnique) { continue; }
+                                        RecordColumn? col = schema.FindColumn(cm.name);
+                                        if (col == null || row.IsNullCol(col.colIndex)) { continue; }
+                                        string uk = cm.name + "\x1e" + CubeSqlConnection.ColValueKeyStatic(row, col);
+                                        if (batchUniqs.Contains(uk) || CubeSqlConnection.HasCommittedColMatchLocked(rt, col, row, excludeIds)) {
+                                            failMsg = "UNIQUE constraint failed: " + st.tableName + "." + col.name;
+                                            failCode = 19;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (failMsg.Length > 0) {
+                        tx.hasConflict = conflict;
+                        tx.aborted = true;
+                        tk.ok = false;
+                        tk.errorMsg = failMsg;
+                        tk.errorCode = failCode;
+                        continue;
+                    }
+
+                    // 登记批内已占用行 ID 与约束键，并打包单笔事务 WAL 帧追加至 coalescedWal
+                    runningSeq = runningSeq + 1L;
+                    ByteBuffer payload = ByteBuffer.Alloc(1024);
+                    try {
+                        payload.WriteU64(runningSeq);
+                        payload.WriteU32((long)stages.Count);
+                        for (int si = 0; si < stages.Count; si = si + 1) {
+                            CubeDbTableStage st = stages[si];
+                            RecordTable rt = st.table;
+                            RecordSchema schema = rt.schema!;
+                            int rbytes = schema.rowBytes;
+                            HashSet<int> touched = batchTouchedIds[st.tableName];
+                            HashSet<string> batchPks = batchPkKeys[st.tableName];
+                            HashSet<string> batchUniqs = batchUniqKeys[st.tableName];
+                            List<string>? pkCols = null;
+                            List<string> foundPks2;
+                            if (pkColsByTable.TryGetValue(st.tableName, out foundPks2)) { pkCols = foundPks2; }
+                            List<CubeSqlColMeta>? metas = null;
+                            List<CubeSqlColMeta> foundMetas2;
+                            if (metasByTable.TryGetValue(st.tableName, out foundMetas2)) { metas = foundMetas2; }
+
+                            foreach (int id in st.updates) {
+                                touched.Add(id);
+                                if (!rt.mvccHeads.ContainsKey(id)) {
+                                    RecordRow? baseRow = rt.GetLocked(id);
+                                    if (baseRow != null) {
+                                        rt.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
+                                    }
+                                }
+                                RecordRow urow = st.updates[id];
+                                urow.id = id;
+                                urow.isActive = true;
+                                urow.table = rt;
+                                urow.data[0] = 1;
+                                rt.FlushRowBlobsLocked(urow);
+                                if (pkCols != null && pkCols!.Count > 0) {
+                                    batchPks.Add(CubeSqlConnection.PkValueKeyStatic(urow, schema, pkCols!));
+                                }
+                                if (metas != null) {
+                                    for (int mi = 0; mi < metas!.Count; mi = mi + 1) {
+                                        if (!metas![mi].isUnique) { continue; }
+                                        RecordColumn? col = schema.FindColumn(metas![mi].name);
+                                        if (col != null && !urow.IsNullCol(col.colIndex)) {
+                                            batchUniqs.Add(metas![mi].name + "\x1e" + CubeSqlConnection.ColValueKeyStatic(urow, col));
+                                        }
+                                    }
+                                }
+                            }
+                            foreach (int id in st.deletes) {
+                                touched.Add(id);
+                                if (!rt.mvccHeads.ContainsKey(id)) {
+                                    RecordRow? baseRow = rt.GetLocked(id);
+                                    if (baseRow != null) {
+                                        rt.mvccHeads[id] = new MvccVersion(0L, baseRow.data, false, null);
+                                    }
+                                }
+                            }
+                            int firstInsId = batchNextRowId[st.tableName];
+                            for (int k = 0; k < st.inserts.Count; k = k + 1) {
+                                RecordRow irow = st.inserts[k];
+                                irow.id = firstInsId + k;
+                                irow.isActive = true;
+                                irow.table = rt;
+                                irow.data[0] = 1;
+                                rt.FlushRowBlobsLocked(irow);
+                                if (pkCols != null && pkCols!.Count > 0) {
+                                    batchPks.Add(CubeSqlConnection.PkValueKeyStatic(irow, schema, pkCols!));
+                                }
+                                if (metas != null) {
+                                    for (int mi = 0; mi < metas!.Count; mi = mi + 1) {
+                                        if (!metas![mi].isUnique) { continue; }
+                                        RecordColumn? col = schema.FindColumn(metas![mi].name);
+                                        if (col != null && !irow.IsNullCol(col.colIndex)) {
+                                            batchUniqs.Add(metas![mi].name + "\x1e" + CubeSqlConnection.ColValueKeyStatic(irow, col));
+                                        }
+                                    }
+                                }
+                            }
+                            batchNextRowId[st.tableName] = firstInsId + st.inserts.Count;
+
+                            byte[] nameBytes = Encoding.GetBytes(st.tableName);
+                            payload.WriteU16(nameBytes.Length);
+                            if (nameBytes.Length > 0) { payload.WriteRaw(nameBytes, nameBytes.Length); }
+                            payload.WriteU32((long)st.OpCount());
+                            foreach (int id in st.updates) {
+                                RecordRow urow = st.updates[id];
+                                payload.WriteU8(RecordTable.OP_UPDATE);
+                                payload.WriteU32((long)id);
+                                payload.WriteRaw(urow.data, rbytes);
+                            }
+                            foreach (int id in st.deletes) {
+                                payload.WriteU8(RecordTable.OP_DELETE);
+                                payload.WriteU32((long)id);
+                            }
+                            for (int k = 0; k < st.inserts.Count; k = k + 1) {
+                                RecordRow irow = st.inserts[k];
+                                payload.WriteU8(RecordTable.OP_ADD);
+                                payload.WriteU32((long)irow.id);
+                                payload.WriteRaw(irow.data, rbytes);
+                            }
+                        }
+
+                        int plen = payload.Length();
+                        long crc = payload.Crc32(plen);
+                        coalescedWal.WriteU32((long)plen);
+                        coalescedWal.WriteU32(crc);
+                        coalescedWal.WriteRaw(payload.Raw(), plen);
+                    } finally {
+                        payload.Free();
+                    }
+
+                    survivors.Add(tk);
+                    survivorStages.Add(stages);
+                    survivorSeqs.Add(runningSeq);
+                }
+
+                // 若本批存在通过校验的事务：统一 Sync 脏 Blob + 仅 1 次合并 WriteAt + 1 次 fsync！
+                if (survivors.Count > 0) {
+                    for (int i = 0; i < nAllTables; i = i + 1) {
+                        RecordTable rt = lockedTables[i];
+                        if (rt.blobDirty) {
+                            rt.WriteBlobHeaderLocked();
+                            if (!rt.blobFile!.Sync()) {
+                                throw new IOException("failed to sync record table blob file on group commit: " + rt.name);
+                            }
+                            rt.blobDirty = false;
+                        }
+                    }
+
+                    int totalWalBytes = coalescedWal.Length();
+                    long off = this.dbTxWalBytes >= (long)DB_TX_WAL_HEADER_SIZE ? this.dbTxWalBytes : this.dbTxWalFile!.Size();
+                    if (off < (long)DB_TX_WAL_HEADER_SIZE) { off = (long)DB_TX_WAL_HEADER_SIZE; }
+                    if (this.dbTxWalFile!.WriteAt(off, coalescedWal.Raw(), totalWalBytes) != totalWalBytes) {
+                        throw new IOException("failed to write coalesced database WAL batch");
+                    }
+                    if (!this.dbTxWalFile!.Sync()) {
+                        throw new IOException("failed to sync coalesced database WAL batch");
+                    }
+                    this.dbTxWalBytes = off + (long)totalWalBytes;
+                    this.lastDbTxSeq = runningSeq;
+                    this.dbTxApplyDirty = true;
+
+                    // Phase 3: 顺序应用所有已持久化事务到各参与表
+                    byte[] zeroFlag = new byte[1];
+                    HashSet<string> dirtyHeaderTables = new HashSet<string>();
+                    for (int bi = 0; bi < survivors.Count; bi = bi + 1) {
+                        List<CubeDbTableStage> stages = survivorStages[bi];
+                        for (int si = 0; si < stages.Count; si = si + 1) {
+                            CubeDbTableStage st = stages[si];
+                            RecordTable rt = st.table;
+                            int rbytes = rt.schema!.rowBytes;
+                            long newMvccSeq = rt.mvccSeq + 1L;
+                            bool hasAnyIdx = rt.indexes.Count > 0 || (rt.pagedIndexes != null && rt.pagedIndexes.Count > 0);
+
+                            foreach (int id in st.updates) {
+                                RecordRow urow = st.updates[id];
+                                RecordRow? prevRow = hasAnyIdx ? rt.GetLocked(id) : null;
+                                this.ApplyRowWriteLocked(rt, id, urow.data, rbytes);
+                                if (prevRow != null) { rt.UnindexRowLocked(prevRow); }
+                                if (hasAnyIdx) { rt.IndexRowLocked(urow); }
+                                MvccVersion oldHead;
+                                rt.mvccHeads.TryGetValue(id, out oldHead);
+                                rt.mvccHeads[id] = new MvccVersion(newMvccSeq, urow.data, false, oldHead);
+                            }
+                            foreach (int id in st.deletes) {
+                                if (id > 0 && id <= rt.totalRows && !rt.tombstones.ContainsKey(id)) {
+                                    RecordRow? prevRow = hasAnyIdx ? rt.GetLocked(id) : null;
+                                    if (prevRow != null) { rt.UnindexRowLocked(prevRow); }
+                                    rt.tombstones[id] = true;
+                                    rt.activeRows = rt.activeRows - 1;
+                                    this.ApplyRowWriteLocked(rt, id, zeroFlag, 1);
+                                    MvccVersion oldHead;
+                                    rt.mvccHeads.TryGetValue(id, out oldHead);
+                                    rt.mvccHeads[id] = new MvccVersion(newMvccSeq, null, true, oldHead);
+                                }
+                            }
+                            for (int k = 0; k < st.inserts.Count; k = k + 1) {
+                                RecordRow irow = st.inserts[k];
+                                this.ApplyRowWriteLocked(rt, irow.id, irow.data, rbytes);
+                                if (irow.id > rt.totalRows) { rt.totalRows = irow.id; }
+                                rt.activeRows = rt.activeRows + 1;
+                                if (hasAnyIdx) { rt.IndexRowLocked(irow); }
+                                rt.mvccHeads[irow.id] = new MvccVersion(newMvccSeq, irow.data, false, null);
+                            }
+                            rt.mvccSeq = newMvccSeq;
+                            dirtyHeaderTables.Add(st.tableName);
+                        }
+                        survivors[bi].tx.committed = true;
+                        survivors[bi].ok = true;
+                        survivingCount = survivingCount + 1;
+                    }
+                    foreach (string dtn in dirtyHeaderTables) {
+                        tableMap[dtn].WriteHeaderLocked();
+                    }
+
+                    this.dbTxApplyDirty = false;
+                    this.dbTxPendingCommits = this.dbTxPendingCommits + survivors.Count;
+                    if (this.dbTxPendingCommits >= 64 || this.dbTxWalBytes >= 1048576L) {
+                        needAutoCheckpoint = true;
+                    }
+                }
+            } finally {
+                coalescedWal.Free();
+            }
+        } finally {
+            for (int i = lockedCount - 1; i >= 0; i = i - 1) {
+                lockedTables[i].ExitTableWrite();
+            }
+            Mutex.Unlock(this.dbTxMtx);
+        }
+
+        if (needAutoCheckpoint) {
+            this.CheckpointDbTxWalLocked();
+        }
+        return survivingCount;
+    }
+}

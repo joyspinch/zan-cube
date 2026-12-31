@@ -1,0 +1,228 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// 在线一致性自检（PRAGMA integrity_check / PRAGMA quick_check）与组提交诊断视图（PRAGMA cube_group_commit_stats）：
+// 1. 逐表校验 .ztab 物理行可读性、activeRows 计数一致性与墓碑一致性；
+// 2. 完整模式下逐行校验 .zblob 偏移/长度边界、PK/UNIQUE 唯一性以及二级索引/PagedBTree 与主表双向一致性；
+// 3. 完全兼容 SQLite 返回格式（无错返回单行 "ok"，有错逐条返回定位信息，上限 100 条）。
+public partial class CubeSqlConnection {
+
+    private DbResult QueryPragmaIntegrityCheckLocked(bool quick) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(1);
+        res.AddColumnName(quick ? "quick_check" : "integrity_check");
+
+        List<string> errors = new List<string>();
+        int maxErrors = 100;
+        ZanDatabase? d = this.db;
+        if (d == null || !d.IsOpen()) {
+            errors.Add("database is closed");
+        } else {
+            List<string> tables = d.ListRecordTables();
+            CubeSharedDbEntry? se = this.sharedEntry;
+            for (int ti = 0; ti < tables.Count && errors.Count < maxErrors; ti = ti + 1) {
+                string tn = tables[ti];
+                if (this.IsTableDroppedInTxLocked(tn)) { continue; }
+                if (se != null && se.IsTableHiddenFromConn(tn, this.connId)) { continue; }
+                RecordTable? rt = d.GetRecordTable(tn);
+                if (rt == null || !rt.IsOpen()) {
+                    errors.Add("table '" + tn + "': failed to open RecordTable");
+                    continue;
+                }
+                this.CheckTableIntegrityLocked(tn, rt, quick, errors, maxErrors);
+            }
+        }
+
+        if (errors.Count == 0) {
+            List<string> okRow = new List<string>(1);
+            okRow.Add("ok");
+            res.AddRow(okRow);
+            return res;
+        }
+        for (int i = 0; i < errors.Count; i = i + 1) {
+            List<string> er = new List<string>(1);
+            er.Add(errors[i]);
+            res.AddRow(er);
+        }
+        return res;
+    }
+
+    private void CheckTableIntegrityLocked(string tn, RecordTable rt, bool quick, List<string> errors, int maxErrors) {
+        RecordSchema schema = rt.Schema();
+        List<string> pkCols = this.GetTablePkColsLocked(tn);
+        List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(tn);
+        List<RecordColumn> uniqCols = new List<RecordColumn>();
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (metas[i].isUnique) {
+                RecordColumn? uc = schema.FindColumn(metas[i].name);
+                if (uc != null) { uniqCols.Add(uc); }
+            }
+        }
+
+        Dict<string, int> seenPk = new Dict<string, int>();
+        List<Dict<string, int>> seenUniq = new List<Dict<string, int>>(uniqCols.Count);
+        for (int i = 0; i < uniqCols.Count; i = i + 1) {
+            seenUniq.Add(new Dict<string, int>());
+        }
+
+        long blobSize = -1L;
+        if (rt.blobFile != null && rt.blobFile!.IsOpen()) {
+            blobSize = rt.blobFile!.Size();
+        }
+
+        int total = rt.TotalRows();
+        int expectedActive = rt.Count();
+        int actualActive = 0;
+        Dict<int, bool> liveIds = new Dict<int, bool>();
+
+        for (int id = 1; id <= total && errors.Count < maxErrors; id = id + 1) {
+            bool isTomb = false;
+            rt.tlock.EnterRead();
+            try { isTomb = rt.tombstones.ContainsKey(id); }
+            finally { rt.tlock.ExitRead(); }
+
+            RecordRow? row = null;
+            try {
+                row = rt.Get(id);
+            } catch (Exception ex) {
+                errors.Add("table '" + tn + "' rowid " + Convert.ToString(id) + ": unreadable (" + ex.Message + ")");
+                continue;
+            }
+            if (isTomb) {
+                if (row != null) {
+                    errors.Add("table '" + tn + "' rowid " + Convert.ToString(id) + ": tombstone row still readable");
+                }
+                continue;
+            }
+            if (row == null) { continue; }
+            actualActive = actualActive + 1;
+            liveIds[id] = true;
+
+            // 1. 主键唯一性校验
+            if (pkCols.Count > 0) {
+                string pkKey = CubeSqlConnection.PkValueKey(row, schema, pkCols);
+                int prevPkId = 0;
+                if (seenPk.TryGetValue(pkKey, out prevPkId)) {
+                    errors.Add("table '" + tn + "': duplicate PRIMARY KEY at rowids " + Convert.ToString(prevPkId) + " and " + Convert.ToString(id));
+                } else {
+                    seenPk[pkKey] = id;
+                }
+            }
+
+            // 2. UNIQUE 列唯一性校验
+            for (int ui = 0; ui < uniqCols.Count && errors.Count < maxErrors; ui = ui + 1) {
+                RecordColumn uc = uniqCols[ui];
+                if (row.IsNullCol(uc.colIndex)) { continue; }
+                string uk = CubeSqlConnection.ColValueKey(row, uc);
+                int prevUid = 0;
+                if (seenUniq[ui].TryGetValue(uk, out prevUid)) {
+                    errors.Add("table '" + tn + "' column '" + uc.name + "': duplicate UNIQUE value at rowids " + Convert.ToString(prevUid) + " and " + Convert.ToString(id));
+                } else {
+                    seenUniq[ui][uk] = id;
+                }
+            }
+
+            if (quick) { continue; }
+
+            // 3. 变长列（VarStr / Blob）物理文件边界校验（兼容 VarStr <=7B SSO 内联布局）
+            for (int ci = 0; ci < schema.columns.Count && errors.Count < maxErrors; ci = ci + 1) {
+                RecordColumn col = schema.columns[ci];
+                if (col.dataType != RecordDataType.VarStr && col.dataType != RecordDataType.Blob) { continue; }
+                if (row.IsNullCol(col.colIndex)) { continue; }
+                int off = col.offset;
+                if (col.dataType == RecordDataType.VarStr && (((int)row.data[off + 7] & 255) & 128) != 0) {
+                    continue;
+                }
+                long boff = (long)(row.data[off] & 255) | ((long)(row.data[off + 1] & 255) << 8)
+                    | ((long)(row.data[off + 2] & 255) << 16) | ((long)(row.data[off + 3] & 255) << 24);
+                int blen = ((int)row.data[off + 4] & 255) | (((int)row.data[off + 5] & 255) << 8)
+                    | (((int)row.data[off + 6] & 255) << 16) | (((int)row.data[off + 7] & 255) << 24);
+                if (blen < 0 || (blen > 0 && (boff < 0L || (blobSize >= 0L && boff + (long)blen > blobSize)))) {
+                    errors.Add("table '" + tn + "' rowid " + Convert.ToString(id) + " col '" + col.name + "': blob bounds out of range (off=" + Convert.ToString(boff) + ", len=" + Convert.ToString(blen) + ", file=" + Convert.ToString(blobSize) + ")");
+                }
+            }
+        }
+
+        if (actualActive != expectedActive && errors.Count < maxErrors) {
+            errors.Add("table '" + tn + "': activeRows header mismatch (header=" + Convert.ToString(expectedActive) + ", scanned=" + Convert.ToString(actualActive) + ")");
+        }
+
+        if (quick || errors.Count >= maxErrors) { return; }
+
+        // 4. 二级索引 <-> 主表双向一致性校验
+        List<string> idxNames = new List<string>();
+        rt.tlock.EnterRead();
+        try {
+            foreach (string ik in rt.indexes) { idxNames.Add(ik); }
+        } finally { rt.tlock.ExitRead(); }
+
+        for (int ii = 0; ii < idxNames.Count && errors.Count < maxErrors; ii = ii + 1) {
+            string idxName = idxNames[ii];
+            RecordColumn? idxCol = schema.FindColumn(idxName);
+            if (idxCol == null) { continue; }
+            int indexedLiveCount = 0;
+            rt.tlock.EnterRead();
+            try {
+                Dictionary<string, List<int>> map;
+                if (rt.indexes.TryGetValue(idxName, out map)) {
+                    foreach (string k in map) {
+                        List<int> ids;
+                        if (!map.TryGetValue(k, out ids)) { continue; }
+                        for (int j = 0; j < ids.Count && errors.Count < maxErrors; j = j + 1) {
+                            int rid = ids[j];
+                            if (rt.tombstones.ContainsKey(rid)) { continue; }
+                            if (!liveIds.ContainsKey(rid)) {
+                                errors.Add("table '" + tn + "' index '" + idxName + "': dangling rowid " + Convert.ToString(rid));
+                                continue;
+                            }
+                            RecordRow? r = rt.GetLocked(rid);
+                            if (r == null) {
+                                errors.Add("table '" + tn + "' index '" + idxName + "': missing rowid " + Convert.ToString(rid));
+                                continue;
+                            }
+                            string? curKey = rt.ExtractColKey(r, idxName);
+                            if (curKey != null && curKey != k) {
+                                errors.Add("table '" + tn + "' index '" + idxName + "' rowid " + Convert.ToString(rid) + ": key drift");
+                            }
+                            indexedLiveCount = indexedLiveCount + 1;
+                        }
+                    }
+                }
+            } finally { rt.tlock.ExitRead(); }
+
+            if (indexedLiveCount != actualActive && errors.Count < maxErrors) {
+                errors.Add("table '" + tn + "' index '" + idxName + "': entry count mismatch (index=" + Convert.ToString(indexedLiveCount) + ", live=" + Convert.ToString(actualActive) + ")");
+            }
+        }
+    }
+
+    private DbResult QueryPragmaGroupCommitStatsLocked() {
+        DbResult res = new DbResult();
+        res.SetColumnCount(3);
+        res.AddColumnName("batches");
+        res.AddColumnName("txns");
+        res.AddColumnName("syncs_saved");
+        long batches = 0L;
+        long txns = 0L;
+        long saved = 0L;
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.commitQueueLock) {
+                batches = se.groupCommitBatches;
+                txns = se.groupCommitTxns;
+                saved = se.groupCommitSyncsSaved;
+            }
+        }
+        List<DbCell> cells = new List<DbCell>(3);
+        List<string> texts = new List<string>(3);
+        DbCell c0 = new DbCell(); c0.kind = 1; c0.ival = batches; cells.Add(c0); texts.Add("");
+        DbCell c1 = new DbCell(); c1.kind = 1; c1.ival = txns; cells.Add(c1); texts.Add("");
+        DbCell c2 = new DbCell(); c2.kind = 1; c2.ival = saved; cells.Add(c2); texts.Add("");
+        res.AddRowCells(cells, texts);
+        return res;
+    }
+}

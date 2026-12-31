@@ -1,0 +1,113 @@
+using System;
+using System.Threading;
+
+namespace Zan.Cube;
+
+// SQLite VFS 风格步进式 I/O 故障注入器：
+// - 默认 active == false，热路径仅 1 次静态布尔判断（零锁、零分配、零性能损耗）；
+// - 支持统计单次事务/检查点的总写/同步次数，并对第 k 次（1..N）Write/Append/Sync/Truncate 精确注入故障或半写（torn write），
+//   用于穷举验证任意系统调用边界断电后的原子性与可恢复性。
+[ThreadSafe]
+public class PageFileFaultInjector {
+    internal static bool active = false;
+    private static object stateLock = new object();
+    private static int ioCount = 0;
+    private static int failOnOp = 0;       // 0 表示只计数不注入故障；>0 表示在第 failOnOp 次 I/O 触发
+    private static bool failAllAfter = true;
+    private static bool allowPartial = false;
+    private static bool triggered = false;
+    private static string pathFilter = "";
+    private static int lastFaultOp = 0;
+    private static string lastFaultKind = "";
+    private static string lastFaultPath = "";
+
+    public static void Reset() {
+        lock (PageFileFaultInjector.stateLock) {
+            PageFileFaultInjector.active = false;
+            PageFileFaultInjector.ioCount = 0;
+            PageFileFaultInjector.failOnOp = 0;
+            PageFileFaultInjector.failAllAfter = true;
+            PageFileFaultInjector.allowPartial = false;
+            PageFileFaultInjector.triggered = false;
+            PageFileFaultInjector.pathFilter = "";
+            PageFileFaultInjector.lastFaultOp = 0;
+            PageFileFaultInjector.lastFaultKind = "";
+            PageFileFaultInjector.lastFaultPath = "";
+        }
+    }
+
+    public static void StartCounting(string filter = "") {
+        lock (PageFileFaultInjector.stateLock) {
+            PageFileFaultInjector.ioCount = 0;
+            PageFileFaultInjector.failOnOp = 0;
+            PageFileFaultInjector.failAllAfter = true;
+            PageFileFaultInjector.allowPartial = false;
+            PageFileFaultInjector.triggered = false;
+            PageFileFaultInjector.pathFilter = filter != null ? filter : "";
+            PageFileFaultInjector.lastFaultOp = 0;
+            PageFileFaultInjector.lastFaultKind = "";
+            PageFileFaultInjector.lastFaultPath = "";
+            PageFileFaultInjector.active = true;
+        }
+    }
+
+    public static void ArmFailOnOp(int targetOp, string filter = "", bool allowPartialWrite = false, bool failSubsequent = true) {
+        lock (PageFileFaultInjector.stateLock) {
+            PageFileFaultInjector.ioCount = 0;
+            PageFileFaultInjector.failOnOp = targetOp > 0 ? targetOp : 1;
+            PageFileFaultInjector.failAllAfter = failSubsequent;
+            PageFileFaultInjector.allowPartial = allowPartialWrite;
+            PageFileFaultInjector.triggered = false;
+            PageFileFaultInjector.pathFilter = filter != null ? filter : "";
+            PageFileFaultInjector.lastFaultOp = 0;
+            PageFileFaultInjector.lastFaultKind = "";
+            PageFileFaultInjector.lastFaultPath = "";
+            PageFileFaultInjector.active = true;
+        }
+    }
+
+    public static int GetIoCount() {
+        lock (PageFileFaultInjector.stateLock) { return PageFileFaultInjector.ioCount; }
+    }
+
+    public static bool WasTriggered() {
+        lock (PageFileFaultInjector.stateLock) { return PageFileFaultInjector.triggered; }
+    }
+
+    public static string GetLastFaultDesc() {
+        lock (PageFileFaultInjector.stateLock) {
+            if (!PageFileFaultInjector.triggered) { return ""; }
+            return "op#" + Convert.ToString(PageFileFaultInjector.lastFaultOp)
+                + " " + PageFileFaultInjector.lastFaultKind
+                + " (" + PageFileFaultInjector.lastFaultPath + ")";
+        }
+    }
+
+    // 返回值：0 = 正常执行；1 = 直接返回失败（EIO/ENOSPC）；2 = 允许半写（仅写入 count/2 后失败，模拟 torn write）
+    internal static int CheckOp(string kind, string path, int byteCount) {
+        if (!PageFileFaultInjector.active) { return 0; }
+        lock (PageFileFaultInjector.stateLock) {
+            if (!PageFileFaultInjector.active) { return 0; }
+            string f = PageFileFaultInjector.pathFilter;
+            if (f.Length > 0 && (path == null || path.IndexOf(f, 0) < 0)) {
+                return 0;
+            }
+            if (PageFileFaultInjector.triggered && PageFileFaultInjector.failAllAfter) {
+                return 1;
+            }
+            PageFileFaultInjector.ioCount = PageFileFaultInjector.ioCount + 1;
+            int cur = PageFileFaultInjector.ioCount;
+            if (PageFileFaultInjector.failOnOp > 0 && cur == PageFileFaultInjector.failOnOp) {
+                PageFileFaultInjector.triggered = true;
+                PageFileFaultInjector.lastFaultOp = cur;
+                PageFileFaultInjector.lastFaultKind = kind;
+                PageFileFaultInjector.lastFaultPath = path != null ? path : "";
+                if (PageFileFaultInjector.allowPartial && byteCount > 1 && (kind == "write" || kind == "append")) {
+                    return 2;
+                }
+                return 1;
+            }
+            return 0;
+        }
+    }
+}
