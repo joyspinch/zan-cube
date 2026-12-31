@@ -512,6 +512,57 @@ public partial class CubeSqlConnection {
                 }
             }
         }
+        // 5b. 表达式 UNIQUE 索引校验（排除自身）
+        List<CubeExprIndexMeta> eidxs = this.GetTableExprIndexesLocked(tableName);
+        if (eidxs.Count > 0) {
+            DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+            for (int eii = 0; eii < eidxs.Count; eii = eii + 1) {
+                CubeExprIndexMeta eidx = eidxs[eii];
+                if (!eidx.isUnique) { continue; }
+                if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, updRow, selfPhysId, schema, emptyPrms)) { continue; }
+                bool eNull = false;
+                string eKey = CubeSqlConnection.EvalExprIndexKey(schema, updRow, selfPhysId, eidx, out eNull);
+                if (eNull) { continue; }
+                for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                    if (pi == selfPrepIdx || prepDeleted[pi]) { continue; }
+                    if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, prepRows[pi], 0, schema, emptyPrms)) { continue; }
+                    bool phn = false;
+                    string pk = CubeSqlConnection.EvalExprIndexKey(schema, prepRows[pi], 0, eidx, out phn);
+                    if (!phn && pk == eKey) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + eidx.name;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+                if (curStaged0 != null) {
+                    for (int si = 0; si < curStaged0.Count; si = si + 1) {
+                        if (si == selfStageIdx) { continue; }
+                        bool replacedByPrep = false;
+                        for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                            if (!prepDeleted[pi] && prepReplaceIds[pi] == -(si + 1)) { replacedByPrep = true; break; }
+                        }
+                        if (replacedByPrep) { continue; }
+                        if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, curStaged0[si], curStaged0[si].id, schema, emptyPrms)) { continue; }
+                        bool shn = false;
+                        string sk = CubeSqlConnection.EvalExprIndexKey(schema, curStaged0[si], curStaged0[si].id, eidx, out shn);
+                        if (!shn && sk == eKey) {
+                            this.lastError = "UNIQUE constraint failed: " + tableName + "." + eidx.name;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+                int eHit = this.FindExistingRowByExprUniqueLocked(rt, tableName, schema, updRow, selfPhysId, eidx, selfPhysId, tx, extraDelPhysSet);
+                if (eHit > 0) {
+                    bool replacedByPrep = false;
+                    for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                        if (!prepDeleted[pi] && prepReplaceIds[pi] == eHit) { replacedByPrep = true; break; }
+                    }
+                    if (!replacedByPrep) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + eidx.name;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+            }
+        }
         // 6. 外键约束校验
         this.ValidateChildFkRowLocked(tableName, schema, updRow, tx, prepRows, prepDeleted, false);
     }

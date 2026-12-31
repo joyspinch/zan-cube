@@ -46,6 +46,9 @@ public class CubeSqlPlan {
     public string indexName;
     public string indexCol;
     public List<string>? indexCols;
+    public List<string>? indexExprs;
+    public bool hasExprIndex;
+    public string indexCreateSql;
     public bool isUniqueIndex;
     public string indexWhereSql;
     public CubeSqlPred? indexWherePred;
@@ -110,6 +113,9 @@ public class CubeSqlPlan {
         this.indexName = "";
         this.indexCol = "";
         this.indexCols = null;
+        this.indexExprs = null;
+        this.hasExprIndex = false;
+        this.indexCreateSql = "";
         this.isUniqueIndex = false;
         this.indexWhereSql = "";
         this.indexWherePred = null;

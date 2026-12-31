@@ -598,6 +598,10 @@ public class CubeSqlParser {
         if (this.MatchKw("INDEX")) {
             CubeSqlPlan plan = new CubeSqlPlan(CubeSqlPlan.STMT_CREATE_INDEX);
             plan.isUniqueIndex = uniqueIdx;
+            plan.indexCreateSql = this.src.Trim();
+            if (plan.indexCreateSql.EndsWith(";")) {
+                plan.indexCreateSql = plan.indexCreateSql.Substring(0, plan.indexCreateSql.Length - 1).Trim();
+            }
             if (this.MatchKw("IF")) {
                 this.MatchKw("NOT");
                 this.MatchKw("EXISTS");
@@ -608,16 +612,51 @@ public class CubeSqlParser {
             plan.tableName = this.ExpectIdent();
             this.ExpectPunct("(");
             List<string> icols = new List<string>();
+            List<string> iexprs = new List<string>();
+            bool anyExpr = false;
             while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
-                icols.Add(this.ExpectIdent());
-                this.MatchKw("ASC");
-                this.MatchKw("DESC");
+                int itemStart = this.tokStartPos;
+                int tokCount = 0;
+                string firstIdent = "";
+                bool firstIsIdent = this.curKind == CubeSqlParser.TOK_IDENT;
+                int depth = 0;
+                int lastNonDirEnd = itemStart;
+                while (this.curKind != CubeSqlParser.TOK_EOF) {
+                    if (depth == 0 && (this.IsPunct(",") || this.IsPunct(")"))) { break; }
+                    if (depth == 0 && tokCount > 0 && (this.IsKw("ASC") || this.IsKw("DESC"))) {
+                        this.Advance();
+                        if (this.IsPunct(",") || this.IsPunct(")")) { break; }
+                        lastNonDirEnd = this.pos;
+                        tokCount = tokCount + 1;
+                        continue;
+                    }
+                    if (tokCount == 0 && firstIsIdent) { firstIdent = this.curText; }
+                    if (this.IsPunct("(")) { depth = depth + 1; }
+                    else if (this.IsPunct(")")) { depth = depth - 1; }
+                    lastNonDirEnd = this.pos;
+                    tokCount = tokCount + 1;
+                    this.Advance();
+                }
+                if (tokCount == 0) { this.SyntaxError("empty index key expression"); }
+                string rawExpr = this.src.Substring(itemStart, lastNonDirEnd - itemStart).Trim();
+                if (tokCount == 1 && firstIsIdent) {
+                    icols.Add(firstIdent);
+                    iexprs.Add(firstIdent);
+                } else {
+                    anyExpr = true;
+                    icols.Add(rawExpr);
+                    iexprs.Add(rawExpr);
+                }
                 if (!this.MatchPunct(",")) { break; }
             }
             this.ExpectPunct(")");
-            if (icols.Count == 0) { this.SyntaxError("expected column name in CREATE INDEX"); }
+            if (icols.Count == 0) { this.SyntaxError("expected column or expression in CREATE INDEX"); }
             plan.indexCol = icols[0];
             if (icols.Count >= 2) { plan.indexCols = icols; }
+            if (anyExpr) {
+                plan.hasExprIndex = true;
+                plan.indexExprs = iexprs;
+            }
             if (this.MatchKw("WHERE")) {
                 int wStart = this.tokStartPos;
                 CubeSqlPred wp = this.ParsePredOr();
@@ -766,11 +805,42 @@ public class CubeSqlParser {
         return tplan;
     }
 
+    private string ParseBalancedParenExprSql() {
+        this.ExpectPunct("(");
+        int exprStart = this.tokStartPos;
+        int depth = 1;
+        int exprEnd = exprStart;
+        while (this.curKind != CubeSqlParser.TOK_EOF && depth > 0) {
+            if (this.IsPunct("(")) {
+                depth = depth + 1;
+                this.Advance();
+            } else if (this.IsPunct(")")) {
+                depth = depth - 1;
+                if (depth == 0) {
+                    exprEnd = this.tokStartPos;
+                    this.Advance();
+                    break;
+                }
+                this.Advance();
+            } else {
+                this.Advance();
+            }
+        }
+        if (depth != 0) {
+            this.SyntaxError("unclosed '(' in expression");
+        }
+        string expr = exprEnd > exprStart ? this.src.Substring(exprStart, exprEnd - exprStart).Trim() : "";
+        if (expr.Length == 0) {
+            this.SyntaxError("empty generated column expression");
+        }
+        return expr;
+    }
+
     private CubeSqlColDef ParseColDef() {
         string colName = this.ExpectIdent();
         int dt = RecordDataType.VarStr;
         int flen = 0;
-        if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("PRIMARY") && !this.IsKw("NOT") && !this.IsKw("NULL") && !this.IsKw("DEFAULT") && !this.IsKw("UNIQUE") && !this.IsKw("CHECK") && !this.IsKw("REFERENCES") && !this.IsKw("CONSTRAINT")) {
+        if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("PRIMARY") && !this.IsKw("NOT") && !this.IsKw("NULL") && !this.IsKw("DEFAULT") && !this.IsKw("UNIQUE") && !this.IsKw("CHECK") && !this.IsKw("REFERENCES") && !this.IsKw("CONSTRAINT") && !this.IsKw("GENERATED") && !this.IsKw("AS")) {
             string tname = this.curUpper;
             this.Advance();
             int typeLen = 0;
@@ -805,6 +875,9 @@ public class CubeSqlParser {
         CubeSqlVal? defaultVal = null;
         List<string>? colChecks = null;
         CubeSqlFkDef? colFk = null;
+        bool isGenerated = false;
+        bool isStoredGen = false;
+        string genExpr = "";
         while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(",") && !this.IsPunct(")") && !this.IsPunct(";")) {
             if (this.MatchKw("CONSTRAINT")) {
                 if (this.curKind == CubeSqlParser.TOK_IDENT) { this.Advance(); }
@@ -825,6 +898,18 @@ public class CubeSqlParser {
                 List<string> oneCol = new List<string>(1);
                 oneCol.Add(colName);
                 colFk = this.ParseReferencesClause(oneCol);
+            } else if (this.MatchKw("GENERATED")) {
+                this.MatchKw("ALWAYS");
+                if (!this.MatchKw("AS")) { this.SyntaxError("expected AS in GENERATED ALWAYS AS"); }
+                genExpr = this.ParseBalancedParenExprSql();
+                isGenerated = true;
+                if (this.MatchKw("STORED")) { isStoredGen = true; }
+                else { this.MatchKw("VIRTUAL"); isStoredGen = false; }
+            } else if (this.MatchKw("AS")) {
+                genExpr = this.ParseBalancedParenExprSql();
+                isGenerated = true;
+                if (this.MatchKw("STORED")) { isStoredGen = true; }
+                else { this.MatchKw("VIRTUAL"); isStoredGen = false; }
             } else if (this.MatchKw("DEFAULT")) {
                 hasDefault = true;
                 if (this.MatchPunct("(")) {
@@ -844,6 +929,12 @@ public class CubeSqlParser {
                 this.Advance();
             }
         }
+        if (isGenerated && isPk) {
+            throw new DbException("generated column cannot be PRIMARY KEY", 1, DbProvider.SQLite);
+        }
+        if (isGenerated && hasDefault) {
+            throw new DbException("cannot use DEFAULT on a generated column", 1, DbProvider.SQLite);
+        }
         CubeSqlColDef cd = new CubeSqlColDef(colName, dt, flen, isPk, autoInc);
         cd.notNull = notNull;
         cd.isUnique = isUnique;
@@ -851,6 +942,9 @@ public class CubeSqlParser {
         cd.defaultVal = defaultVal;
         cd.checkExprs = colChecks;
         cd.fkDef = colFk;
+        cd.isGenerated = isGenerated;
+        cd.isStoredGen = isStoredGen;
+        cd.genExpr = genExpr;
         return cd;
     }
 

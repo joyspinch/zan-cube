@@ -332,6 +332,17 @@ public partial class CubeSqlConnection {
                     }
                 }
                 this.SaveTablePartialIndexesLocked(tname, kept);
+            } else if (kind == "expr") {
+                this.exprIdxCache.Remove(tname);
+                List<CubeExprIndexMeta> elist = this.GetTableExprIndexesLocked(tname);
+                List<CubeExprIndexMeta> ekept = new List<CubeExprIndexMeta>();
+                for (int i = 0; i < elist.Count; i = i + 1) {
+                    if (CubeSqlParser.AsciiLower(elist[i].name) != idxLow) {
+                        ekept.Add(elist[i]);
+                    }
+                }
+                this.SaveTableExprIndexesLocked(tname, ekept);
+                this.planCache.Clear();
             } else if (kind == "full_uniq" && f.Count >= 3 && this.TableExistsInternalLocked(tname, holdingCommitLock)) {
                 string colSpec = f[2];
                 List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(tname);

@@ -694,6 +694,9 @@ public partial class CubeSqlConnection {
                     else if (m.defaultKind == CubeSqlVal.KIND_DOUBLE) { m.defaultDouble = dv.Length > 0 ? dv.ToDouble() : 0.0; }
                     else if (m.defaultKind == CubeSqlVal.KIND_TEXT) { m.defaultText = dv; }
                 }
+                if (f.Count > 6) { m.isGenerated = f[6] == "1"; }
+                if (f.Count > 7) { m.isStoredGen = f[7] == "1"; }
+                if (f.Count > 8) { m.genExpr = f[8]; }
                 metas.Add(m);
             }
         }
@@ -706,7 +709,7 @@ public partial class CubeSqlConnection {
         bool anyInteresting = false;
         for (int i = 0; i < metas.Count; i = i + 1) {
             CubeSqlColMeta m = metas[i];
-            if (m.notNull || m.isUnique || m.hasDefault) { anyInteresting = true; break; }
+            if (m.notNull || m.isUnique || m.hasDefault || m.isGenerated) { anyInteresting = true; break; }
         }
         if (!anyInteresting) { return; }
         string enc = "";
@@ -719,7 +722,7 @@ public partial class CubeSqlConnection {
                 else if (m.defaultKind == CubeSqlVal.KIND_DOUBLE) { dv = Convert.ToString(m.defaultDouble); }
                 else if (m.defaultKind == CubeSqlVal.KIND_TEXT) { dv = m.defaultText; }
             }
-            enc = enc + m.name + "\x1f" + (m.notNull ? "1" : "0") + "\x1f" + (m.isUnique ? "1" : "0") + "\x1f" + (m.hasDefault ? "1" : "0") + "\x1f" + Convert.ToString(m.defaultKind) + "\x1f" + dv;
+            enc = enc + m.name + "\x1f" + (m.notNull ? "1" : "0") + "\x1f" + (m.isUnique ? "1" : "0") + "\x1f" + (m.hasDefault ? "1" : "0") + "\x1f" + Convert.ToString(m.defaultKind) + "\x1f" + dv + "\x1f" + (m.isGenerated ? "1" : "0") + "\x1f" + (m.isStoredGen ? "1" : "0") + "\x1f" + m.genExpr;
         }
         this.db!.kv!.Put("__sql_meta:" + tableName, enc);
         this.BumpSharedMetaVersionLocked();
@@ -813,6 +816,9 @@ public partial class CubeSqlConnection {
                 cm.notNull = cd.notNull;
                 cm.isUnique = cd.isUnique;
                 cm.hasDefault = cd.hasDefault;
+                cm.isGenerated = cd.isGenerated;
+                cm.isStoredGen = cd.isStoredGen;
+                cm.genExpr = cd.genExpr;
                 if (cd.hasDefault && cd.defaultVal != null) {
                     cm.defaultKind = cd.defaultVal!.kind;
                     cm.defaultInt = cd.defaultVal!.ival;
@@ -848,6 +854,7 @@ public partial class CubeSqlConnection {
         if (allFks.Count > 0) {
             this.ValidateFkDefsForCreateLocked(plan.tableName, schema, allFks);
         }
+        this.ValidateGeneratedColumnsLocked(plan.tableName, schema, metas);
         List<string>? tPks = plan.tablePkCols;
         if (tPks != null) {
             for (int i = 0; i < tPks.Count; i = i + 1) {
@@ -1119,6 +1126,10 @@ public partial class CubeSqlConnection {
     }
 
     private void ExecCreateIndexLocked(CubeSqlPlan plan) {
+        if (plan.hasExprIndex) {
+            this.ExecCreateExprIndexLocked(plan);
+            return;
+        }
         if (plan.indexWhereSql.Length > 0 || plan.indexWherePred != null) {
             this.ExecCreatePartialIndexLocked(plan);
             return;
@@ -1316,6 +1327,7 @@ public partial class CubeSqlConnection {
         this.ValidateCompositeUniqueForRowLocked(rt, tableName, schema, row, excludeId, tx);
         this.ValidateCheckConstraintsLocked(tableName, schema, row, excludeId);
         this.ValidatePartialUniqueForRowLocked(rt, tableName, schema, row, excludeId, excludeId, tx, null);
+        this.ValidateExprUniqueForRowLocked(rt, tableName, schema, row, excludeId, excludeId, tx, null);
         this.ValidateChildFkRowLocked(tableName, schema, row, tx, null, null, false);
     }
 

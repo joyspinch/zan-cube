@@ -46,12 +46,16 @@ public partial class CubeSqlConnection {
         }
 
         int existingRows = rt.Count();
+        if (cd!.isGenerated && cd!.isStoredGen) {
+            this.lastError = "cannot add a STORED column";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
         bool hasNonNullDefault = cd!.hasDefault && cd!.defaultVal != null && cd!.defaultVal!.kind != CubeSqlVal.KIND_NULL;
-        if (cd!.notNull && !hasNonNullDefault && existingRows > 0) {
+        if (!cd!.isGenerated && cd!.notNull && !hasNonNullDefault && existingRows > 0) {
             this.lastError = "Cannot add a NOT NULL column with default value NULL";
             throw new DbException(this.lastError!, 1, DbProvider.SQLite);
         }
-        if (cd!.isUnique && existingRows > 1) {
+        if (!cd!.isGenerated && cd!.isUnique && existingRows > 1) {
             this.lastError = "Cannot add a UNIQUE column to a table with multiple rows";
             throw new DbException(this.lastError!, 19, DbProvider.SQLite);
         }
@@ -60,6 +64,9 @@ public partial class CubeSqlConnection {
         cm.notNull = cd!.notNull;
         cm.isUnique = cd!.isUnique;
         cm.hasDefault = cd!.hasDefault;
+        cm.isGenerated = cd!.isGenerated;
+        cm.isStoredGen = cd!.isStoredGen;
+        cm.genExpr = cd!.genExpr;
         if (cd!.hasDefault && cd!.defaultVal != null) {
             cm.defaultKind = cd!.defaultVal!.kind;
             cm.defaultInt = cd!.defaultVal!.ival;
@@ -67,8 +74,13 @@ public partial class CubeSqlConnection {
             cm.defaultText = cd!.defaultVal!.sval;
         }
 
-        // 若新列含 CHECK 约束，在演进 Schema 前先在临时 Schema 上校验列名与现有回填行（确保失败时零副作用）
-        if (cd!.checkExprs != null && cd!.checkExprs!.Count > 0) {
+        List<CubeSqlColMeta> existingMetas = this.LoadFreshCommittedColMetaLocked(plan.tableName);
+        List<CubeSqlColMeta> testMetas = new List<CubeSqlColMeta>(existingMetas.Count + 1);
+        for (int mi = 0; mi < existingMetas.Count; mi = mi + 1) { testMetas.Add(existingMetas[mi]); }
+        if (CubeSqlConnection.FindColMeta(testMetas, cm.name) == null) { testMetas.Add(cm); }
+
+        // 若新列为生成列或含 CHECK 约束，在演进 Schema 前先在临时 Schema 上校验表达式/列名/回填行（确保失败时零副作用）
+        if (cd!.isGenerated || (cd!.checkExprs != null && cd!.checkExprs!.Count > 0)) {
             RecordSchema testSchema = new RecordSchema();
             for (int oc = 0; oc < oldSchema.columns.Count; oc = oc + 1) {
                 RecordColumn ec = oldSchema.columns[oc];
@@ -90,16 +102,25 @@ public partial class CubeSqlConnection {
             else if (cd!.dataType == RecordDataType.Blob) { testSchema.AddBlob(cd!.name); }
             else { testSchema.AddVarStr(cd!.name); }
 
-            List<CubeSqlPred> newChkPreds = new List<CubeSqlPred>(cd!.checkExprs!.Count);
-            for (int ci = 0; ci < cd!.checkExprs!.Count; ci = ci + 1) {
-                CubeSqlPred cp = CubeSqlParser.ParsePredOnly(cd!.checkExprs![ci]);
-                this.ValidatePredColumnsLocked(cp, testSchema, plan.tableName);
-                newChkPreds.Add(cp);
+            if (cd!.isGenerated) {
+                this.ValidateGeneratedColumnsLocked(plan.tableName, testSchema, testMetas);
             }
-            if (existingRows > 0) {
+
+            List<CubeSqlPred> newChkPreds = new List<CubeSqlPred>();
+            if (cd!.checkExprs != null) {
+                for (int ci = 0; ci < cd!.checkExprs!.Count; ci = ci + 1) {
+                    CubeSqlPred cp = CubeSqlParser.ParsePredOnly(cd!.checkExprs![ci]);
+                    this.ValidatePredColumnsLocked(cp, testSchema, plan.tableName);
+                    newChkPreds.Add(cp);
+                }
+            }
+            if (existingRows > 0 && (newChkPreds.Count > 0 || (cd!.isGenerated && (cd!.notNull || cd!.isUnique)))) {
                 RecordColumn? tNewCol = testSchema.FindColumn(cd!.name);
                 DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
                 bool checkFailed = false;
+                bool notNullFailed = false;
+                bool uniqueFailed = false;
+                Dict<string, bool> seenGenUniq = new Dict<string, bool>();
                 rt.ScanZeroAlloc((int id, RecordRow curRow) => {
                     RecordRow testRow = new RecordRow(testSchema);
                     for (int oc = 0; oc < oldSchema.columns.Count; oc = oc + 1) {
@@ -120,8 +141,26 @@ public partial class CubeSqlConnection {
                         }
                     }
                     if (tNewCol != null) {
-                        if (hasNonNullDefault) { CubeSqlConnection.ApplyDefaultToRow(testRow, tNewCol!, cm); }
-                        else { testRow.SetNullCol(tNewCol!.colIndex, true); }
+                        if (cd!.isGenerated) {
+                            testRow.SetNullCol(tNewCol!.colIndex, true);
+                            this.ComputeGeneratedColumnsForRowLocked(testSchema, testRow, id, testMetas);
+                        } else if (hasNonNullDefault) {
+                            CubeSqlConnection.ApplyDefaultToRow(testRow, tNewCol!, cm);
+                        } else {
+                            testRow.SetNullCol(tNewCol!.colIndex, true);
+                        }
+                        if (cd!.isGenerated && cd!.notNull && testRow.IsNullCol(tNewCol!.colIndex)) {
+                            notNullFailed = true;
+                            return false;
+                        }
+                        if (cd!.isGenerated && cd!.isUnique && !testRow.IsNullCol(tNewCol!.colIndex)) {
+                            string gk = CubeSqlConnection.ColValueKey(testRow, tNewCol!);
+                            if (seenGenUniq.ContainsKey(gk)) {
+                                uniqueFailed = true;
+                                return false;
+                            }
+                            seenGenUniq[gk] = true;
+                        }
                     }
                     for (int ci = 0; ci < newChkPreds.Count; ci = ci + 1) {
                         if (CubeSqlConnection.EvalPredTri(newChkPreds[ci], testRow, id, testSchema, emptyPrms) == 0) {
@@ -131,6 +170,14 @@ public partial class CubeSqlConnection {
                     }
                     return true;
                 });
+                if (notNullFailed) {
+                    this.lastError = "NOT NULL constraint failed: " + plan.tableName + "." + cd!.name;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+                if (uniqueFailed) {
+                    this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + cd!.name;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
                 if (checkFailed) {
                     this.lastError = "CHECK constraint failed: " + plan.tableName;
                     throw new DbException(this.lastError!, 19, DbProvider.SQLite);
@@ -178,18 +225,24 @@ public partial class CubeSqlConnection {
                 activeIds.Add(id);
                 return true;
             });
+            bool anyNullBackfilled = false;
             for (int i = 0; i < activeIds.Count; i = i + 1) {
                 int id = activeIds[i];
                 RecordRow? r = rt.Get(id);
                 if (r == null) { continue; }
-                if (hasNonNullDefault) {
+                if (cd!.isGenerated) {
+                    r.SetNullCol(newCol!.colIndex, true);
+                    this.ComputeGeneratedColumnsForRowLocked(newSchema, r, id, testMetas);
+                    if (r.IsNullCol(newCol!.colIndex)) { anyNullBackfilled = true; }
+                } else if (hasNonNullDefault) {
                     CubeSqlConnection.ApplyDefaultToRow(r, newCol!, cm);
                 } else {
                     r.SetNullCol(newCol!.colIndex, true);
+                    anyNullBackfilled = true;
                 }
                 rt.Update(id, r);
             }
-            if (!hasNonNullDefault && activeIds.Count > 0) {
+            if (anyNullBackfilled && activeIds.Count > 0) {
                 this.MarkTableHasNullsLocked(plan.tableName);
             }
         }
@@ -202,11 +255,7 @@ public partial class CubeSqlConnection {
             }
         }
 
-        List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(plan.tableName);
-        if (CubeSqlConnection.FindColMeta(metas, cm.name) == null) {
-            metas.Add(cm);
-        }
-        this.SaveTableColMetaLocked(plan.tableName, metas);
+        this.SaveTableColMetaLocked(plan.tableName, testMetas);
         if (cd!.checkExprs != null && cd!.checkExprs!.Count > 0) {
             this.AppendTableCheckExprsLocked(plan.tableName, cd!.checkExprs!);
         }

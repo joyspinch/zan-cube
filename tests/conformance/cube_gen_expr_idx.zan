@@ -1,0 +1,275 @@
+using System;
+using System.IO;
+using Zan.Data;
+using Zan.Cube;
+
+namespace CubeGenExprIdxTest;
+
+class Program {
+    static int failures = 0;
+
+    static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Program.failures = Program.failures + 1;
+        }
+    }
+
+    static bool ExpectError(CubeSqlConnection conn, string sql, string expectedSub, string label) {
+        try {
+            conn.Execute(sql);
+            Console.WriteLine("FAIL: expected error for [" + label + "] but succeeded: " + sql);
+            Program.failures = Program.failures + 1;
+            return false;
+        } catch (Exception ex) {
+            string em = ex.Message != null ? ex.Message : "";
+            if (expectedSub.Length > 0 && em.ToLower().IndexOf(expectedSub.ToLower()) < 0) {
+                Console.WriteLine("FAIL: [" + label + "] error '" + em + "' did not contain '" + expectedSub + "'");
+                Program.failures = Program.failures + 1;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    static void CleanupDir(string dir) {
+        if (Directory.Exists(dir)) {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    static int Main() {
+        string dir = "/tmp/cube_r19_gen_expr_test";
+        Program.CleanupDir(dir);
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/test.zdb";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+
+        // 1. Rejections on CREATE TABLE generated columns
+        Program.ExpectError(conn,
+            "CREATE TABLE bad_self (id INTEGER PRIMARY KEY, a INTEGER GENERATED ALWAYS AS (a + 1) VIRTUAL)",
+            "circular", "self-ref generated col");
+        Program.ExpectError(conn,
+            "CREATE TABLE bad_cyc (id INTEGER PRIMARY KEY, a INTEGER AS (b + 1), b INTEGER AS (a + 1))",
+            "circular", "mutual-cycle generated col");
+        Program.ExpectError(conn,
+            "CREATE TABLE bad_unk (id INTEGER PRIMARY KEY, a INTEGER AS (no_such_col + 1))",
+            "no such column", "unknown ref generated col");
+        Program.ExpectError(conn,
+            "CREATE TABLE bad_pk (id INTEGER PRIMARY KEY, a INTEGER GENERATED ALWAYS AS (id * 2) STORED PRIMARY KEY)",
+            "PRIMARY KEY", "PK on generated col");
+        Program.ExpectError(conn,
+            "CREATE TABLE bad_def (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 0 GENERATED ALWAYS AS (id * 2) VIRTUAL)",
+            "DEFAULT", "DEFAULT on generated col");
+
+        // 2. STORED, VIRTUAL, shorthand AS (...), chained dependencies (out-of-order c -> b -> a)
+        conn.Execute(
+            "CREATE TABLE items (" +
+            "id INTEGER PRIMARY KEY, " +
+            "price INTEGER NOT NULL, " +
+            "qty INTEGER NOT NULL, " +
+            "grand INTEGER GENERATED ALWAYS AS (subtotal + tax) STORED, " +
+            "subtotal INTEGER GENERATED ALWAYS AS (price * qty) STORED, " +
+            "tax INTEGER AS (subtotal / 10) VIRTUAL, " +
+            "label TEXT GENERATED ALWAYS AS (UPPER(TRIM(code))) VIRTUAL, " +
+            "code TEXT" +
+            ")");
+
+        // Positional INSERT skips generated columns (id, price, qty, code)
+        conn.Execute("INSERT INTO items VALUES (1, 100, 3, '  abc  ')");
+        conn.Execute("INSERT INTO items (id, price, qty, code) VALUES (2, 200, 2, 'xyz')");
+
+        DbResult r1 = conn.Query("SELECT id, subtotal, tax, grand, label FROM items ORDER BY id");
+        Program.Check(r1.RowCount() == 2, "items row count == 2");
+        Program.Check(r1.GetInt(0, 1) == 300L, "row1 subtotal == 300");
+        Program.Check(r1.GetInt(0, 2) == 30L, "row1 tax == 30");
+        Program.Check(r1.GetInt(0, 3) == 330L, "row1 grand == 330");
+        Program.Check(r1.GetString(0, 4) == "ABC", "row1 label == ABC");
+        Program.Check(r1.GetInt(1, 1) == 400L, "row2 subtotal == 400");
+        Program.Check(r1.GetInt(1, 2) == 40L, "row2 tax == 40");
+        Program.Check(r1.GetInt(1, 3) == 440L, "row2 grand == 440");
+        Program.Check(r1.GetString(1, 4) == "XYZ", "row2 label == XYZ");
+
+        // Explicit INSERT / UPDATE into generated column rejected
+        Program.ExpectError(conn,
+            "INSERT INTO items (id, price, qty, subtotal, code) VALUES (3, 10, 1, 999, 'k')",
+            "generated column", "explicit insert into generated col");
+        Program.ExpectError(conn,
+            "UPDATE items SET grand = 0 WHERE id = 1",
+            "generated column", "explicit update of generated col");
+        Program.ExpectError(conn,
+            "INSERT INTO items (id, price, qty, code) VALUES (1, 50, 2, 'u') ON CONFLICT(id) DO UPDATE SET subtotal = 999",
+            "generated column", "upsert update of generated col");
+
+        // UPDATE fast-PK & general WHERE recompute generated columns
+        conn.Execute("UPDATE items SET price = 150 WHERE id = 1");
+        DbResult r2 = conn.Query("SELECT subtotal, tax, grand FROM items WHERE id = 1");
+        Program.Check(r2.GetInt(0, 0) == 450L, "fast-pk update subtotal == 450");
+        Program.Check(r2.GetInt(0, 1) == 45L, "fast-pk update tax == 45");
+        Program.Check(r2.GetInt(0, 2) == 495L, "fast-pk update grand == 495");
+
+        conn.Execute("UPDATE items SET qty = 5 WHERE price >= 200");
+        DbResult r3 = conn.Query("SELECT subtotal, tax, grand FROM items WHERE id = 2");
+        Program.Check(r3.GetInt(0, 0) == 1000L, "where update subtotal == 1000");
+        Program.Check(r3.GetInt(0, 1) == 100L, "where update tax == 100");
+        Program.Check(r3.GetInt(0, 2) == 1100L, "where update grand == 1100");
+
+        // ON CONFLICT DO UPDATE recomputes generated columns + RETURNING
+        DbResult rUp = conn.Query(
+            "INSERT INTO items (id, price, qty, code) VALUES (1, 50, 4, '  new  ') " +
+            "ON CONFLICT(id) DO UPDATE SET price = excluded.price, qty = excluded.qty, code = excluded.code " +
+            "RETURNING id, subtotal, tax, grand, label");
+        Program.Check(rUp.RowCount() == 1, "upsert returning row count == 1");
+        Program.Check(rUp.GetInt(0, 1) == 200L, "upsert subtotal == 200");
+        Program.Check(rUp.GetInt(0, 2) == 20L, "upsert tax == 20");
+        Program.Check(rUp.GetInt(0, 3) == 220L, "upsert grand == 220");
+        Program.Check(rUp.GetString(0, 4) == "NEW", "upsert label == NEW");
+
+        // 3. PRAGMA table_info vs PRAGMA table_xinfo
+        DbResult ti = conn.Query("PRAGMA table_info(items)");
+        Program.Check(ti.RowCount() == 4, "table_info hides generated cols (4 normal cols)");
+        DbResult txi = conn.Query("PRAGMA table_xinfo(items)");
+        Program.Check(txi.RowCount() == 8, "table_xinfo shows all 8 cols");
+        int hid0 = 0; int hid2 = 0; int hid3 = 0;
+        for (int i = 0; i < txi.RowCount(); i = i + 1) {
+            string h = txi.GetString(i, 6);
+            if (h == "0") { hid0 = hid0 + 1; }
+            else if (h == "2") { hid2 = hid2 + 1; }
+            else if (h == "3") { hid3 = hid3 + 1; }
+        }
+        Program.Check(hid0 == 4, "table_xinfo normal cols == 4");
+        Program.Check(hid2 == 2, "table_xinfo VIRTUAL cols == 2");
+        Program.Check(hid3 == 2, "table_xinfo STORED cols == 2");
+
+        // 4. Constraints (NOT NULL, UNIQUE, CHECK) on generated columns
+        conn.Execute(
+            "CREATE TABLE tagged (" +
+            "id INTEGER PRIMARY KEY, " +
+            "raw TEXT, " +
+            "norm TEXT GENERATED ALWAYS AS (LOWER(raw)) STORED NOT NULL UNIQUE, " +
+            "score INTEGER, " +
+            "doubled INTEGER GENERATED ALWAYS AS (score * 2) VIRTUAL CHECK (doubled >= 0)" +
+            ")");
+        conn.Execute("INSERT INTO tagged (id, raw, score) VALUES (1, 'Alpha', 5)");
+        Program.ExpectError(conn,
+            "INSERT INTO tagged (id, raw, score) VALUES (2, NULL, 5)",
+            "NOT NULL", "NOT NULL on generated col");
+        Program.ExpectError(conn,
+            "INSERT INTO tagged (id, raw, score) VALUES (2, 'ALPHA', 5)",
+            "UNIQUE", "UNIQUE on generated col");
+        Program.ExpectError(conn,
+            "INSERT INTO tagged (id, raw, score) VALUES (3, 'Beta', -3)",
+            "CHECK", "CHECK on generated col");
+
+        // 5. ALTER TABLE ADD COLUMN ... VIRTUAL (backfill) vs STORED (rejected)
+        Program.ExpectError(conn,
+            "ALTER TABLE items ADD COLUMN bad_s INTEGER GENERATED ALWAYS AS (price + 1) STORED",
+            "STORED", "ALTER TABLE ADD STORED col rejected");
+        conn.Execute("ALTER TABLE items ADD COLUMN double_grand INTEGER GENERATED ALWAYS AS (grand * 2) VIRTUAL");
+        DbResult rAlt = conn.Query("SELECT id, double_grand FROM items ORDER BY id");
+        Program.Check(rAlt.RowCount() == 2, "alter backfill row count == 2");
+        Program.Check(rAlt.GetInt(0, 1) == 440L, "alter backfill row1 double_grand == 440");
+        Program.Check(rAlt.GetInt(1, 1) == 2200L, "alter backfill row2 double_grand == 2200");
+        conn.Execute("UPDATE items SET price = 60 WHERE id = 1");
+        DbResult rAlt2 = conn.Query("SELECT grand, double_grand FROM items WHERE id = 1");
+        Program.Check(rAlt2.GetInt(0, 0) == 264L, "post-alter update grand == 264");
+        Program.Check(rAlt2.GetInt(0, 1) == 528L, "post-alter update double_grand == 528");
+
+        // 6. Expression Indexes (UNIQUE + non-unique + NULLs + UPDATE/DELETE + EXPLAIN + sqlite_master + DROP)
+        conn.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, name TEXT)");
+        conn.Execute("CREATE UNIQUE INDEX idx_users_email_low ON users (LOWER(email))");
+        conn.Execute("INSERT INTO users VALUES (1, 'Alice@Example.com', 'Alice')");
+        conn.Execute("INSERT INTO users VALUES (2, NULL, 'NoEmail1')");
+        conn.Execute("INSERT INTO users VALUES (3, NULL, 'NoEmail2')");
+        Program.ExpectError(conn,
+            "INSERT INTO users VALUES (4, 'alice@example.com', 'DupAlice')",
+            "UNIQUE", "expr unique index rejects case-insensitive dup on INSERT");
+        Program.ExpectError(conn,
+            "INSERT INTO users VALUES (4, 'Bob@Example.com', 'Bob1'), (5, 'bob@example.com', 'Bob2')",
+            "UNIQUE", "expr unique index rejects batch dup");
+        conn.Execute("INSERT INTO users VALUES (4, 'Bob@Example.com', 'Bob')");
+        Program.ExpectError(conn,
+            "UPDATE users SET email = 'ALICE@EXAMPLE.COM' WHERE id = 4",
+            "UNIQUE", "expr unique index rejects dup on UPDATE");
+
+        // Query & EXPLAIN QUERY PLAN via expression index
+        DbResult qExp = conn.Query("EXPLAIN QUERY PLAN SELECT name FROM users WHERE LOWER(email) = 'alice@example.com'");
+        Program.Check(qExp.RowCount() >= 1, "EXPLAIN QUERY PLAN returned rows");
+        string expDetail = qExp.GetString(0, 3);
+        Program.Check(expDetail.IndexOf("USING INDEX idx_users_email_low") >= 0, "EXPLAIN shows USING INDEX idx_users_email_low: " + expDetail);
+
+        DbResult qUser = conn.Query("SELECT id, name FROM users WHERE LOWER(email) = 'alice@example.com'");
+        Program.Check(qUser.RowCount() == 1, "expr index lookup count == 1");
+        Program.Check(qUser.GetInt(0, 0) == 1L && qUser.GetString(0, 1) == "Alice", "expr index lookup returned Alice");
+
+        // UPDATE & DELETE maintenance of expression index lookup cache
+        conn.Execute("UPDATE users SET email = 'Alice2@Example.com' WHERE id = 1");
+        DbResult qOld = conn.Query("SELECT id FROM users WHERE LOWER(email) = 'alice@example.com'");
+        Program.Check(qOld.RowCount() == 0, "old expr key no longer matches after UPDATE");
+        DbResult qNew = conn.Query("SELECT id, name FROM users WHERE LOWER(email) = 'alice2@example.com'");
+        Program.Check(qNew.RowCount() == 1 && qNew.GetInt(0, 0) == 1L, "new expr key matches after UPDATE");
+
+        conn.Execute("DELETE FROM users WHERE id = 4");
+        DbResult qDel = conn.Query("SELECT id FROM users WHERE LOWER(email) = 'bob@example.com'");
+        Program.Check(qDel.RowCount() == 0, "deleted row no longer matches expr index");
+
+        // Arithmetic expression index
+        conn.Execute("CREATE INDEX idx_items_total ON items (price * qty)");
+        DbResult qArithExp = conn.Query("EXPLAIN QUERY PLAN SELECT id FROM items WHERE (price * qty) = 240");
+        Program.Check(qArithExp.RowCount() >= 1 && qArithExp.GetString(0, 3).IndexOf("USING INDEX idx_items_total") >= 0,
+            "EXPLAIN shows USING INDEX idx_items_total");
+        DbResult qArith = conn.Query("SELECT id FROM items WHERE (price * qty) = 240");
+        Program.Check(qArith.RowCount() == 1 && qArith.GetInt(0, 0) == 1L, "arith expr index returns id=1 (60*4=240)");
+
+        // sqlite_master introspection for indexes
+        DbResult smIdx = conn.Query("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index'");
+        bool foundEmailIdx = false;
+        bool foundTotalIdx = false;
+        for (int i = 0; i < smIdx.RowCount(); i = i + 1) {
+            string nm = smIdx.GetString(i, 0);
+            if (nm == "idx_users_email_low") { foundEmailIdx = true; }
+            if (nm == "idx_items_total") { foundTotalIdx = true; }
+        }
+        Program.Check(foundEmailIdx && foundTotalIdx, "sqlite_master lists both expression indexes");
+
+        // 7. Cold reopen persistence
+        conn.Close();
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(dbPath);
+
+        DbResult reTxi = conn2.Query("PRAGMA table_xinfo(items)");
+        Program.Check(reTxi.RowCount() == 9, "reopen table_xinfo has 9 cols (including ALTER VIRTUAL)");
+        conn2.Execute("INSERT INTO items (id, price, qty, code) VALUES (3, 100, 1, '  re  ')");
+        DbResult reItem = conn2.Query("SELECT subtotal, tax, grand, label, double_grand FROM items WHERE id = 3");
+        Program.Check(reItem.GetInt(0, 0) == 100L && reItem.GetInt(0, 1) == 10L && reItem.GetInt(0, 2) == 110L
+            && reItem.GetString(0, 3) == "RE" && reItem.GetInt(0, 4) == 220L,
+            "reopen generated cols work on new INSERT");
+
+        Program.ExpectError(conn2,
+            "INSERT INTO users VALUES (10, 'ALICE2@EXAMPLE.COM', 'DupAfterReopen')",
+            "UNIQUE", "reopen expr unique index still enforced");
+        DbResult reExp = conn2.Query("EXPLAIN QUERY PLAN SELECT name FROM users WHERE LOWER(email) = 'alice2@example.com'");
+        Program.Check(reExp.RowCount() >= 1 && reExp.GetString(0, 3).IndexOf("USING INDEX idx_users_email_low") >= 0,
+            "reopen EXPLAIN still uses idx_users_email_low");
+
+        // DROP INDEX removes uniqueness & sqlite_master entry
+        conn2.Execute("DROP INDEX idx_users_email_low");
+        conn2.Execute("INSERT INTO users VALUES (10, 'ALICE2@EXAMPLE.COM', 'AllowedAfterDrop')");
+        DbResult smAfterDrop = conn2.Query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_users_email_low'");
+        Program.Check(smAfterDrop.RowCount() == 0, "dropped expr index absent from sqlite_master");
+
+        // Integrity check
+        DbResult ic = conn2.Query("PRAGMA integrity_check");
+        Program.Check(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok", "PRAGMA integrity_check == ok");
+
+        conn2.Close();
+        Program.CleanupDir(dir);
+
+        if (Program.failures == 0) {
+            Console.WriteLine("PASS: cube_gen_expr_idx (all checks passed)");
+            return 0;
+        }
+        Console.WriteLine("TOTAL FAILURES: " + Convert.ToString(Program.failures));
+        return 1;
+    }
+}

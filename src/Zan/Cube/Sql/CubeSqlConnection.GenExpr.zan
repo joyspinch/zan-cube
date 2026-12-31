@@ -1,0 +1,845 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+internal class CubeExprIndexMeta {
+    public string name;
+    public string tableName;
+    public List<string> exprs;
+    public List<string> normExprs;
+    public bool isUnique;
+    public string whereSql;
+    public CubeSqlPred? wherePred;
+    public string createSql;
+
+    public CubeExprIndexMeta(
+        string name, string tableName, List<string> exprs, List<string> normExprs,
+        bool isUnique, string whereSql, CubeSqlPred? wherePred, string createSql) {
+        this.name = name != null ? name : "";
+        this.tableName = tableName != null ? tableName : "";
+        this.exprs = exprs;
+        this.normExprs = normExprs;
+        this.isUnique = isUnique;
+        this.whereSql = whereSql != null ? whereSql : "";
+        this.wherePred = wherePred;
+        this.createSql = createSql != null ? createSql : "";
+    }
+}
+
+internal class CubeExprIndexLookup {
+    public int writeVer;
+    public Dict<string, List<int>> keyToRowIds;
+
+    public CubeExprIndexLookup(int writeVer) {
+        this.writeVer = writeVer;
+        this.keyToRowIds = new Dict<string, List<int>>();
+    }
+}
+
+// CubeSqlConnection 生成列（GENERATED ALWAYS AS ... STORED/VIRTUAL）与表达式索引子系统
+public partial class CubeSqlConnection {
+    private static bool HasGeneratedCols(List<CubeSqlColMeta> metas) {
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (metas[i].isGenerated) { return true; }
+        }
+        return false;
+    }
+
+    private static CubeSqlColMeta? FindGenColMeta(List<CubeSqlColMeta> metas, string name) {
+        if (name == null || name.Length == 0) { return null; }
+        string low = CubeSqlParser.AsciiLower(name);
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (metas[i].isGenerated && CubeSqlParser.AsciiLower(metas[i].name) == low) {
+                return metas[i];
+            }
+        }
+        return null;
+    }
+
+    private static bool IsSqlExprKeywordOrLiteral(string up) {
+        return up == "NULL" || up == "TRUE" || up == "FALSE"
+            || up == "CASE" || up == "WHEN" || up == "THEN" || up == "ELSE" || up == "END"
+            || up == "AND" || up == "OR" || up == "NOT" || up == "IS" || up == "IN"
+            || up == "BETWEEN" || up == "LIKE" || up == "AS" || up == "CAST"
+            || up == "DISTINCT" || up == "EXISTS" || up == "SELECT" || up == "FROM"
+            || up == "WHERE" || up == "COLLATE" || up == "NOCASE" || up == "BINARY"
+            || up == "RTRIM" || up == "ESCAPE" || up == "GLOB" || up == "MATCH"
+            || up == "REGEXP" || up == "ISNULL" || up == "NOTNULL";
+    }
+
+    private static List<string> ExtractExprReferencedCols(string exprSql) {
+        List<string> refs = new List<string>();
+        if (exprSql == null || exprSql.Length == 0) { return refs; }
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(exprSql);
+        Dict<string, bool> seen = new Dict<string, bool>();
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            CubeAdvToken tk = toks[i];
+            if (!tk.isIdent || tk.isString) { continue; }
+            if (i + 1 < toks.Count && !toks[i + 1].isString && toks[i + 1].text == "(") {
+                continue;
+            }
+            if (CubeSqlConnection.IsSqlExprKeywordOrLiteral(tk.upper)) { continue; }
+            string low = CubeSqlParser.AsciiLower(tk.text);
+            if (!seen.ContainsKey(low)) {
+                seen[low] = true;
+                refs.Add(low);
+            }
+        }
+        return refs;
+    }
+
+    private void ValidateGeneratedColumnsLocked(string tableName, RecordSchema schema, List<CubeSqlColMeta> metas) {
+        if (!CubeSqlConnection.HasGeneratedCols(metas)) { return; }
+        Dict<string, CubeSqlColMeta> genMap = new Dict<string, CubeSqlColMeta>();
+        Dict<string, List<string>> deps = new Dict<string, List<string>>();
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            CubeSqlColMeta cm = metas[i];
+            if (!cm.isGenerated) { continue; }
+            string low = CubeSqlParser.AsciiLower(cm.name);
+            genMap[low] = cm;
+            List<string> refs = CubeSqlConnection.ExtractExprReferencedCols(cm.genExpr);
+            for (int r = 0; r < refs.Count; r = r + 1) {
+                string rc = refs[r];
+                if (rc == low) {
+                    this.lastError = "circular reference in generated column: " + cm.name;
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+                if (schema.FindColumn(rc) == null && !CubeSqlConnection.IsRowIdCol(rc)) {
+                    this.lastError = "no such column: " + rc;
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+            deps[low] = refs;
+        }
+        // 3-color DFS 环检测（0=未访问, 1=访问中, 2=已完成）
+        Dict<string, int> state = new Dict<string, int>();
+        foreach (string gname in genMap) {
+            int st = 0;
+            if (state.TryGetValue(gname, out st) && st == 2) { continue; }
+            if (CubeSqlConnection.HasGenCycleDfs(gname, genMap, deps, state)) {
+                this.lastError = "circular reference in generated column: " + genMap[gname].name;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+        }
+    }
+
+    private static bool HasGenCycleDfs(
+        string node, Dict<string, CubeSqlColMeta> genMap,
+        Dict<string, List<string>> deps, Dict<string, int> state) {
+        state[node] = 1;
+        List<string> refs;
+        if (deps.TryGetValue(node, out refs)) {
+            for (int i = 0; i < refs.Count; i = i + 1) {
+                string nxt = refs[i];
+                if (!genMap.ContainsKey(nxt)) { continue; }
+                int st = 0;
+                if (state.TryGetValue(nxt, out st)) {
+                    if (st == 1) { return true; }
+                    if (st == 2) { continue; }
+                }
+                if (CubeSqlConnection.HasGenCycleDfs(nxt, genMap, deps, state)) { return true; }
+            }
+        }
+        state[node] = 2;
+        return false;
+    }
+
+    private static void BuildGenTopoOrderDfs(
+        string node, Dict<string, CubeSqlColMeta> genMap,
+        Dict<string, List<string>> deps, Dict<string, bool> visited, List<CubeSqlColMeta> order) {
+        if (visited.ContainsKey(node)) { return; }
+        visited[node] = true;
+        List<string> refs;
+        if (deps.TryGetValue(node, out refs)) {
+            for (int i = 0; i < refs.Count; i = i + 1) {
+                string nxt = refs[i];
+                if (genMap.ContainsKey(nxt) && !visited.ContainsKey(nxt)) {
+                    CubeSqlConnection.BuildGenTopoOrderDfs(nxt, genMap, deps, visited, order);
+                }
+            }
+        }
+        order.Add(genMap[node]);
+    }
+
+    private static string FormatRowColForExpr(RecordRow row, int rowId, RecordColumn col) {
+        if (row.IsNullCol(col.colIndex)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+        int dt = col.dataType;
+        if (dt == RecordDataType.Int64) {
+            return Convert.ToString(row.GetInt64Fast(col));
+        }
+        if (dt == RecordDataType.Int32) {
+            return Convert.ToString((long)row.GetInt32Fast(col));
+        }
+        if (dt == RecordDataType.Bool) {
+            return row.GetBool(col.name) ? "1" : "0";
+        }
+        if (dt == RecordDataType.Float64) {
+            return CubeSqlAdvanced.FormatNumber(row.GetFloat64(col.name));
+        }
+        if (dt == RecordDataType.Float32) {
+            return CubeSqlAdvanced.FormatNumber((double)row.GetFloat32(col.name));
+        }
+        return row.GetStr(col.name);
+    }
+
+    private static void WriteEvalValToRowCol(RecordRow row, RecordColumn col, string val) {
+        if (CubeSqlAdvanced.IsNullVal(val)) {
+            row.SetNullCol(col.colIndex, true);
+            return;
+        }
+        row.SetNullCol(col.colIndex, false);
+        int dt = col.dataType;
+        if (dt == RecordDataType.Int64) {
+            double dv = 0.0;
+            row.SetInt64Fast(col, CubeSqlAdvanced.TryParseDouble(val, out dv) ? (long)dv : 0L);
+        } else if (dt == RecordDataType.Int32) {
+            double dv = 0.0;
+            row.SetInt32Fast(col, CubeSqlAdvanced.TryParseDouble(val, out dv) ? (int)dv : 0);
+        } else if (dt == RecordDataType.Bool) {
+            double dv = 0.0;
+            row.SetBoolFast(col, CubeSqlAdvanced.TryParseDouble(val, out dv) && dv != 0.0);
+        } else if (dt == RecordDataType.Float64) {
+            double dv = 0.0;
+            row.SetFloat64Fast(col, CubeSqlAdvanced.TryParseDouble(val, out dv) ? dv : 0.0);
+        } else if (dt == RecordDataType.Float32) {
+            double dv = 0.0;
+            row.SetFloat32Fast(col, CubeSqlAdvanced.TryParseDouble(val, out dv) ? (float)dv : 0.0f);
+        } else if (dt == RecordDataType.VarStr) {
+            row.SetVarStrFast(col, val);
+        } else {
+            row.SetStrFast(col, val);
+        }
+    }
+
+    private void ComputeGeneratedColumnsForRowLocked(
+        RecordSchema schema, RecordRow row, int rowId, List<CubeSqlColMeta> metas) {
+        if (!CubeSqlConnection.HasGeneratedCols(metas)) { return; }
+        Dict<string, CubeSqlColMeta> genMap = new Dict<string, CubeSqlColMeta>();
+        Dict<string, List<string>> deps = new Dict<string, List<string>>();
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (metas[i].isGenerated) {
+                string low = CubeSqlParser.AsciiLower(metas[i].name);
+                genMap[low] = metas[i];
+                deps[low] = CubeSqlConnection.ExtractExprReferencedCols(metas[i].genExpr);
+            }
+        }
+        Dict<string, bool> visited = new Dict<string, bool>();
+        List<CubeSqlColMeta> order = new List<CubeSqlColMeta>();
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (metas[i].isGenerated) {
+                string low = CubeSqlParser.AsciiLower(metas[i].name);
+                CubeSqlConnection.BuildGenTopoOrderDfs(low, genMap, deps, visited, order);
+            }
+        }
+
+        CubeSqlMemTable tbl = new CubeSqlMemTable();
+        List<string> memRow = new List<string>(schema.columns.Count + 1);
+        for (int c = 0; c < schema.columns.Count; c = c + 1) {
+            RecordColumn col = schema.columns[c];
+            tbl.cols.Add(col.name);
+            memRow.Add(CubeSqlConnection.FormatRowColForExpr(row, rowId, col));
+        }
+        if (schema.FindColumn("rowid") == null) {
+            tbl.cols.Add("rowid");
+            memRow.Add(Convert.ToString(rowId));
+        }
+        tbl.rows.Add(memRow);
+
+        for (int i = 0; i < order.Count; i = i + 1) {
+            CubeSqlColMeta cm = order[i];
+            string evalVal = CubeSqlAdvanced.EvalExpr(cm.genExpr, tbl, memRow);
+            RecordColumn? col = schema.FindColumn(cm.name);
+            if (col != null) {
+                CubeSqlConnection.WriteEvalValToRowCol(row, col, evalVal);
+                memRow[col.colIndex] = CubeSqlConnection.FormatRowColForExpr(row, rowId, col);
+            }
+        }
+    }
+
+    // ==================== Expression Indexes ====================
+
+    internal static string NormalizeIndexExpr(string exprRaw) {
+        string expr = CubeSqlAdvanced.TrimSql(exprRaw);
+        while (expr.Length >= 2 && expr[0] == '(' && expr[expr.Length - 1] == ')') {
+            List<CubeAdvToken> pt = CubeSqlAdvanced.Tokenize(expr);
+            if (pt.Count >= 2 && CubeSqlAdvanced.FindMatchingParen(pt, 0) == pt.Count - 1) {
+                expr = CubeSqlAdvanced.TrimSql(expr.Substring(1, expr.Length - 2));
+            } else {
+                break;
+            }
+        }
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(expr);
+        string outS = "";
+        bool prevWord = false;
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            CubeAdvToken tk = toks[i];
+            string piece = "";
+            bool curWord = false;
+            if (tk.isString) {
+                piece = "'" + tk.text.Replace("'", "''") + "'";
+            } else if (tk.isIdent) {
+                curWord = true;
+                if (i + 1 < toks.Count && !toks[i + 1].isString && toks[i + 1].text == "(") {
+                    piece = tk.upper;
+                } else if (CubeSqlConnection.IsSqlExprKeywordOrLiteral(tk.upper)) {
+                    piece = tk.upper;
+                } else {
+                    piece = CubeSqlParser.AsciiLower(tk.text);
+                }
+            } else {
+                piece = tk.text;
+                if (piece.Length > 0) {
+                    int ch = (int)piece[0];
+                    if (ch >= 48 && ch <= 57) { curWord = true; }
+                }
+            }
+            if (prevWord && curWord) { outS = outS + " "; }
+            outS = outS + piece;
+            prevWord = curWord;
+        }
+        return outS;
+    }
+
+    private List<CubeExprIndexMeta> GetTableExprIndexesLocked(string tableName) {
+        List<CubeExprIndexMeta> cached;
+        if (this.exprIdxCache.TryGetValue(tableName, out cached)) { return cached; }
+        List<CubeExprIndexMeta> list = new List<CubeExprIndexMeta>();
+        string raw = this.db!.kv!.Get("__sql_eidx:" + tableName);
+        if (raw != null && raw.Length > 0) {
+            List<string> lines = raw.Split("\x1e");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string ln = lines[i];
+                if (ln.Length == 0) { continue; }
+                List<string> f = ln.Split("\x1f");
+                if (f.Count < 4) { continue; }
+                string iname = f[0];
+                bool uniq = f[1] == "1";
+                string wsql = f[2].Trim();
+                List<string> rawExprs = f[3].Split("\x1d");
+                List<string> exprs = new List<string>(rawExprs.Count);
+                List<string> norms = new List<string>(rawExprs.Count);
+                for (int e = 0; e < rawExprs.Count; e = e + 1) {
+                    string ex = rawExprs[e].Trim();
+                    if (ex.Length > 0) {
+                        exprs.Add(ex);
+                        norms.Add(CubeSqlConnection.NormalizeIndexExpr(ex));
+                    }
+                }
+                string csql = f.Count >= 5 ? f[4] : "";
+                CubeSqlPred? wpred = wsql.Length > 0 ? CubeSqlParser.ParsePredOnly(wsql) : null;
+                list.Add(new CubeExprIndexMeta(iname, tableName, exprs, norms, uniq, wsql, wpred, csql));
+            }
+        }
+        this.exprIdxCache[tableName] = list;
+        return list;
+    }
+
+    private bool HasAnyExprUniqueLocked(string tableName) {
+        List<CubeExprIndexMeta> list = this.GetTableExprIndexesLocked(tableName);
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].isUnique) { return true; }
+        }
+        return false;
+    }
+
+    private void SaveTableExprIndexesLocked(string tableName, List<CubeExprIndexMeta> items) {
+        this.exprIdxCache[tableName] = items;
+        this.exprIdxLookupCache.Clear();
+        if (items.Count == 0) {
+            this.db!.kv!.Delete("__sql_eidx:" + tableName);
+            this.BumpSharedMetaVersionLocked();
+            return;
+        }
+        string enc = "";
+        for (int i = 0; i < items.Count; i = i + 1) {
+            CubeExprIndexMeta it = items[i];
+            if (i > 0) { enc = enc + "\x1e"; }
+            string exprJoin = "";
+            for (int e = 0; e < it.exprs.Count; e = e + 1) {
+                if (e > 0) { exprJoin = exprJoin + "\x1d"; }
+                exprJoin = exprJoin + it.exprs[e];
+            }
+            enc = enc + it.name + "\x1f" + (it.isUnique ? "1" : "0") + "\x1f" + it.whereSql + "\x1f" + exprJoin + "\x1f" + it.createSql;
+        }
+        this.db!.kv!.Put("__sql_eidx:" + tableName, enc);
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private static string NormalizeIndexValue(string v) {
+        double dv = 0.0;
+        if (CubeSqlAdvanced.TryParseDouble(v, out dv)) {
+            return CubeSqlAdvanced.FormatNumber(dv);
+        }
+        return v;
+    }
+
+    private static string EvalExprIndexKey(
+        RecordSchema schema, RecordRow row, int rowId, CubeExprIndexMeta eidx, out bool hasNull) {
+        hasNull = false;
+        CubeSqlMemTable tbl = new CubeSqlMemTable();
+        List<string> memRow = new List<string>(schema.columns.Count + 1);
+        for (int c = 0; c < schema.columns.Count; c = c + 1) {
+            RecordColumn col = schema.columns[c];
+            tbl.cols.Add(col.name);
+            memRow.Add(CubeSqlConnection.FormatRowColForExpr(row, rowId, col));
+        }
+        if (schema.FindColumn("rowid") == null) {
+            tbl.cols.Add("rowid");
+            memRow.Add(Convert.ToString(rowId));
+        }
+        tbl.rows.Add(memRow);
+
+        string key = "";
+        for (int i = 0; i < eidx.exprs.Count; i = i + 1) {
+            string val = CubeSqlAdvanced.EvalExpr(eidx.exprs[i], tbl, memRow);
+            if (CubeSqlAdvanced.IsNullVal(val)) {
+                hasNull = true;
+                return "";
+            }
+            if (i > 0) { key = key + "\x1f"; }
+            key = key + CubeSqlConnection.NormalizeIndexValue(val);
+        }
+        return key;
+    }
+
+    private void ExecCreateExprIndexLocked(CubeSqlPlan plan) {
+        if (this.inTxn) {
+            this.lastError = "cannot CREATE expression INDEX within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecCreateExprIndexCoreLocked(plan, true);
+            }
+        } else {
+            this.ExecCreateExprIndexCoreLocked(plan, false);
+        }
+    }
+
+    private void ExecCreateExprIndexCoreLocked(CubeSqlPlan plan, bool holdingCommitLock) {
+        RecordTable rt = this.RequireTableInternalLocked(plan.tableName, holdingCommitLock);
+        RecordSchema schema = rt.Schema();
+        List<string> exprs = new List<string>();
+        List<string> norms = new List<string>();
+        if (plan.indexExprs != null && plan.indexExprs!.Count > 0) {
+            for (int i = 0; i < plan.indexExprs!.Count; i = i + 1) {
+                string ex = plan.indexExprs![i].Trim();
+                if (ex.Length == 0) { continue; }
+                List<string> refs = CubeSqlConnection.ExtractExprReferencedCols(ex);
+                for (int r = 0; r < refs.Count; r = r + 1) {
+                    if (schema.FindColumn(refs[r]) == null && !CubeSqlConnection.IsRowIdCol(refs[r])) {
+                        this.lastError = "no such column: " + refs[r];
+                        throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                    }
+                }
+                exprs.Add(ex);
+                norms.Add(CubeSqlConnection.NormalizeIndexExpr(ex));
+            }
+        }
+        if (exprs.Count == 0) {
+            this.lastError = "CREATE INDEX missing expression";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        CubeSqlPred? wp = plan.indexWherePred;
+        if (wp == null && plan.indexWhereSql.Length > 0) {
+            wp = CubeSqlParser.ParsePredOnly(plan.indexWhereSql);
+        }
+        this.ValidatePredColumnsLocked(wp, schema, plan.tableName);
+
+        string idxLow = CubeSqlParser.AsciiLower(plan.indexName);
+        string existingReg = this.db!.kv!.Get("__sql_idx_reg:" + idxLow);
+        if (existingReg != null && existingReg.Length > 0) {
+            if (plan.ifNotExists) { return; }
+            this.lastError = "index already exists: " + plan.indexName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        this.exprIdxCache.Remove(plan.tableName);
+        List<CubeExprIndexMeta> list = this.GetTableExprIndexesLocked(plan.tableName);
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (CubeSqlParser.AsciiLower(list[i].name) == idxLow) {
+                if (plan.ifNotExists) { return; }
+                this.lastError = "index already exists: " + plan.indexName;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+        }
+
+        CubeExprIndexMeta meta = new CubeExprIndexMeta(
+            plan.indexName, plan.tableName, exprs, norms, plan.isUniqueIndex,
+            plan.indexWhereSql, wp, plan.indexCreateSql);
+
+        if (plan.isUniqueIndex) {
+            DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+            Dict<string, bool> seen = new Dict<string, bool>();
+            bool hasDup = false;
+            rt.ScanZeroAlloc((int id, RecordRow row) => {
+                if (wp != null && !CubeSqlConnection.EvalPred(wp, row, id, schema, emptyPrms)) { return true; }
+                bool hasNull = false;
+                string key = CubeSqlConnection.EvalExprIndexKey(schema, row, id, meta, out hasNull);
+                if (hasNull) { return true; }
+                if (seen.ContainsKey(key)) { hasDup = true; return false; }
+                seen[key] = true;
+                return true;
+            });
+            if (hasDup) {
+                this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + plan.indexName;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+
+        list.Add(meta);
+        this.SaveTableExprIndexesLocked(plan.tableName, list);
+        this.db!.kv!.Put("__sql_idx_reg:" + idxLow, plan.tableName + "\x1f" + "expr" + "\x1f" + plan.indexName + "\x1f" + plan.indexCreateSql);
+        this.db!.kv!.Checkpoint();
+        this.planCache.Clear();
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private int FindExistingRowByExprUniqueLocked(
+        RecordTable rt, string tableName, RecordSchema schema, RecordRow candidate, int candRowId,
+        CubeExprIndexMeta eidx, int excludeId, CubeDbTx? tx, Dict<int, bool>? excludeSet = null) {
+        if (!eidx.isUnique || eidx.exprs.Count == 0) { return 0; }
+        bool candNull = false;
+        string candKey = CubeSqlConnection.EvalExprIndexKey(schema, candidate, candRowId, eidx, out candNull);
+        if (candNull) { return 0; }
+        DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+        int foundId = 0;
+        if (tx != null) {
+            tx.ScanCommittedSnapshot(tableName, (int id, RecordRow cur) => {
+                if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { return true; }
+                if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, cur, id, schema, emptyPrms)) { return true; }
+                bool hn = false;
+                string k = CubeSqlConnection.EvalExprIndexKey(schema, cur, id, eidx, out hn);
+                if (!hn && k == candKey) {
+                    foundId = id;
+                    return false;
+                }
+                return true;
+            });
+            return foundId;
+        }
+        rt.ScanZeroAlloc((int id, RecordRow row) => {
+            if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { return true; }
+            if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, row, id, schema, emptyPrms)) { return true; }
+            bool hn = false;
+            string k = CubeSqlConnection.EvalExprIndexKey(schema, row, id, eidx, out hn);
+            if (!hn && k == candKey) {
+                foundId = id;
+                return false;
+            }
+            return true;
+        });
+        return foundId;
+    }
+
+    private void ValidateExprUniqueForRowLocked(
+        RecordTable rt, string tableName, RecordSchema schema, RecordRow row, int rowId,
+        int excludeId, CubeDbTx? tx, Dict<int, bool>? excludeSet = null) {
+        List<CubeExprIndexMeta> eidxs = this.GetTableExprIndexesLocked(tableName);
+        if (eidxs.Count == 0) { return; }
+        DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+        for (int i = 0; i < eidxs.Count; i = i + 1) {
+            CubeExprIndexMeta eidx = eidxs[i];
+            if (!eidx.isUnique) { continue; }
+            if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, row, rowId, schema, emptyPrms)) { continue; }
+            bool candNull = false;
+            string candKey = CubeSqlConnection.EvalExprIndexKey(schema, row, rowId, eidx, out candNull);
+            if (candNull) { continue; }
+            if (tx != null) {
+                List<RecordRow>? staged = tx.GetStagedInserts(tableName);
+                if (staged != null) {
+                    for (int si = 0; si < staged.Count; si = si + 1) {
+                        if (staged[si] == row) { continue; }
+                        if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, staged[si], staged[si].id, schema, emptyPrms)) { continue; }
+                        bool shn = false;
+                        string sk = CubeSqlConnection.EvalExprIndexKey(schema, staged[si], staged[si].id, eidx, out shn);
+                        if (!shn && sk == candKey) {
+                            this.lastError = "UNIQUE constraint failed: " + tableName + "." + eidx.name;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+            }
+            int hit = this.FindExistingRowByExprUniqueLocked(rt, tableName, schema, row, rowId, eidx, excludeId, tx, excludeSet);
+            if (hit > 0) {
+                this.lastError = "UNIQUE constraint failed: " + tableName + "." + eidx.name;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+    }
+
+    // ==================== Expression Index Query & EXPLAIN Acceleration ====================
+
+    private static bool TryParseExprIndexEqSelect(
+        string sqlRaw, DbParams prms,
+        out string tableName, out string projClause, out string normLhs, out string rhsVal,
+        out bool rhsIsNull, out string orderClause, out int limitVal, out int offsetVal) {
+        tableName = "";
+        projClause = "";
+        normLhs = "";
+        rhsVal = "";
+        rhsIsNull = false;
+        orderClause = "";
+        limitVal = -1;
+        offsetVal = 0;
+
+        string bound = CubeSqlAdvanced.BindParamsIntoSql(CubeSqlAdvanced.TrimSql(sqlRaw), prms);
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(bound);
+        if (toks.Count < 6 || toks[0].upper != "SELECT") { return false; }
+
+        int projStart = 1;
+        if (toks[1].upper == "DISTINCT") { return false; }
+        int fromIdx = -1;
+        int whereIdx = -1;
+        int orderIdx = -1;
+        int limitIdx = -1;
+        int offsetIdx = -1;
+        int depth = 0;
+        for (int i = projStart; i < toks.Count; i = i + 1) {
+            if (toks[i].isString) { continue; }
+            if (toks[i].text == "(") { depth = depth + 1; continue; }
+            if (toks[i].text == ")") { depth = depth - 1; continue; }
+            if (depth > 0) { continue; }
+            string u = toks[i].upper;
+            if (u == "UNION" || u == "INTERSECT" || u == "EXCEPT" || u == "JOIN" || u == "GROUP" || u == "HAVING" || u == "OVER") {
+                return false;
+            }
+            if (u == "FROM" && fromIdx < 0) { fromIdx = i; }
+            else if (u == "WHERE" && whereIdx < 0) { whereIdx = i; }
+            else if (u == "ORDER" && i + 1 < toks.Count && toks[i + 1].upper == "BY" && orderIdx < 0) { orderIdx = i; }
+            else if (u == "LIMIT" && limitIdx < 0) { limitIdx = i; }
+            else if (u == "OFFSET" && offsetIdx < 0) { offsetIdx = i; }
+        }
+        if (fromIdx < 0 || whereIdx < 0) { return false; }
+        // 仅单表无别名或简单表名（不含逗号/子查询）
+        if (whereIdx - fromIdx != 2) { return false; }
+        if (toks[fromIdx + 1].text == "(") { return false; }
+        tableName = CubeSqlAdvanced.UnquoteIdent(toks[fromIdx + 1].text);
+        projClause = CubeSqlAdvanced.TrimSql(bound.Substring(toks[projStart].start, toks[fromIdx].start - toks[projStart].start));
+
+        int whereEnd = bound.Length;
+        if (orderIdx >= 0) { whereEnd = toks[orderIdx].start; }
+        else if (limitIdx >= 0) { whereEnd = toks[limitIdx].start; }
+        string whereClause = CubeSqlAdvanced.TrimSql(bound.Substring(toks[whereIdx].end, whereEnd - toks[whereIdx].end));
+
+        List<CubeAdvToken> wt = CubeSqlAdvanced.Tokenize(whereClause);
+        int eqIdx = -1;
+        int wdepth = 0;
+        for (int i = 0; i < wt.Count; i = i + 1) {
+            if (wt[i].isString) { continue; }
+            if (wt[i].text == "(") { wdepth = wdepth + 1; continue; }
+            if (wt[i].text == ")") { wdepth = wdepth - 1; continue; }
+            if (wdepth > 0) { continue; }
+            if (wt[i].upper == "AND" || wt[i].upper == "OR") { return false; }
+            if (wt[i].text == "=") {
+                if (eqIdx >= 0) { return false; }
+                eqIdx = i;
+            }
+        }
+        if (eqIdx <= 0 || eqIdx >= wt.Count - 1) { return false; }
+
+        string lhsRaw = CubeSqlAdvanced.TrimSql(whereClause.Substring(0, wt[eqIdx].start));
+        string rhsRaw = CubeSqlAdvanced.TrimSql(whereClause.Substring(wt[eqIdx].end));
+        // 确认一侧是含列引用的表达式，另一侧是常量表达式
+        List<string> lRefs = CubeSqlConnection.ExtractExprReferencedCols(lhsRaw);
+        List<string> rRefs = CubeSqlConnection.ExtractExprReferencedCols(rhsRaw);
+        string exprSide = "";
+        string constSide = "";
+        if (lRefs.Count > 0 && rRefs.Count == 0) {
+            exprSide = lhsRaw;
+            constSide = rhsRaw;
+        } else if (rRefs.Count > 0 && lRefs.Count == 0) {
+            exprSide = rhsRaw;
+            constSide = lhsRaw;
+        } else {
+            return false;
+        }
+
+        normLhs = CubeSqlConnection.NormalizeIndexExpr(exprSide);
+        CubeSqlMemTable emptyTbl = new CubeSqlMemTable();
+        List<string> emptyRow = new List<string>();
+        string evalConst = CubeSqlAdvanced.EvalExpr(constSide, emptyTbl, emptyRow);
+        if (CubeSqlAdvanced.IsNullVal(evalConst)) {
+            rhsIsNull = true;
+            rhsVal = "";
+        } else {
+            rhsVal = CubeSqlConnection.NormalizeIndexValue(evalConst);
+        }
+
+        if (orderIdx >= 0) {
+            int ordEnd = limitIdx >= 0 ? toks[limitIdx].start : bound.Length;
+            orderClause = CubeSqlAdvanced.TrimSql(bound.Substring(toks[orderIdx + 1].end, ordEnd - toks[orderIdx + 1].end));
+        }
+        if (limitIdx >= 0 && limitIdx + 1 < toks.Count) {
+            limitVal = (int)Convert.ToInt64(toks[limitIdx + 1].text);
+            if (offsetIdx >= 0 && offsetIdx + 1 < toks.Count) {
+                offsetVal = (int)Convert.ToInt64(toks[offsetIdx + 1].text);
+            }
+        }
+        return true;
+    }
+
+    private CubeExprIndexMeta? MatchExprIndexLocked(string tableName, string normLhs) {
+        List<CubeExprIndexMeta> eidxs = this.GetTableExprIndexesLocked(tableName);
+        for (int i = 0; i < eidxs.Count; i = i + 1) {
+            CubeExprIndexMeta eidx = eidxs[i];
+            if (eidx.whereSql.Length > 0) { continue; }
+            if (eidx.normExprs.Count == 1 && eidx.normExprs[0] == normLhs) {
+                return eidx;
+            }
+        }
+        return null;
+    }
+
+    internal DbResult? TryExplainExprIndexQueryLocked(string sql, DbParams prms) {
+        string trimmed = CubeSqlAdvanced.TrimSql(sql);
+        string up = CubeSqlAdvanced.AsciiUpper(trimmed);
+        if (!up.StartsWith("EXPLAIN QUERY PLAN ")) { return null; }
+        string inner = CubeSqlAdvanced.TrimSql(trimmed.Substring(19));
+        string tableName = "";
+        string projClause = "";
+        string normLhs = "";
+        string rhsVal = "";
+        bool rhsIsNull = false;
+        string orderClause = "";
+        int limitVal = -1;
+        int offsetVal = 0;
+        if (!CubeSqlConnection.TryParseExprIndexEqSelect(
+            inner, prms, out tableName, out projClause, out normLhs, out rhsVal, out rhsIsNull,
+            out orderClause, out limitVal, out offsetVal)) {
+            return null;
+        }
+        if (!this.TableExistsLocked(tableName)) { return null; }
+        CubeExprIndexMeta? eidx = this.MatchExprIndexLocked(tableName, normLhs);
+        if (eidx == null) { return null; }
+
+        DbResult res = new DbResult();
+        res.SetColumnCount(4);
+        res.AddColumnName("id");
+        res.AddColumnName("parent");
+        res.AddColumnName("notused");
+        res.AddColumnName("detail");
+        List<DbCell> cells = new List<DbCell>(4);
+        List<string> texts = new List<string>(4);
+        DbCell c0 = new DbCell(); c0.kind = 1; c0.ival = 2L; cells.Add(c0); texts.Add("");
+        DbCell c1 = new DbCell(); c1.kind = 1; c1.ival = 0L; cells.Add(c1); texts.Add("");
+        DbCell c2 = new DbCell(); c2.kind = 1; c2.ival = 0L; cells.Add(c2); texts.Add("");
+        string detail = "SEARCH " + tableName + " USING INDEX " + eidx.name + " (" + eidx.exprs[0] + "=?)";
+        DbCell c3 = new DbCell(); c3.kind = 2; cells.Add(c3); texts.Add(detail);
+        res.AddRowCells(cells, texts);
+        return res;
+    }
+
+    private CubeExprIndexLookup GetOrBuildExprIndexLookupLocked(
+        RecordTable rt, string tableName, RecordSchema schema, CubeExprIndexMeta eidx) {
+        int curVer = this.sharedEntry != null ? (int)this.sharedEntry!.writeVersion.Load() : 0;
+        string cacheKey = tableName + "\x1f" + eidx.name;
+        CubeExprIndexLookup cached;
+        if (this.exprIdxLookupCache.TryGetValue(cacheKey, out cached) && cached.writeVer == curVer) {
+            return cached;
+        }
+        CubeExprIndexLookup built = new CubeExprIndexLookup(curVer);
+        rt.ScanZeroAlloc((int id, RecordRow row) => {
+            bool hn = false;
+            string k = CubeSqlConnection.EvalExprIndexKey(schema, row, id, eidx, out hn);
+            if (hn) { return true; }
+            List<int> bucket;
+            if (!built.keyToRowIds.TryGetValue(k, out bucket)) {
+                bucket = new List<int>();
+                built.keyToRowIds[k] = bucket;
+            }
+            bucket.Add(id);
+            return true;
+        });
+        this.exprIdxLookupCache[cacheKey] = built;
+        return built;
+    }
+
+    internal DbResult? TryQueryViaExprIndexLocked(string sql, DbParams prms) {
+        string trimmed = CubeSqlAdvanced.TrimSql(sql);
+        string up = CubeSqlAdvanced.AsciiUpper(trimmed);
+        if (!up.StartsWith("SELECT ") || up.IndexOf("WHERE") < 0) { return null; }
+
+        string tableName = "";
+        string projClause = "";
+        string normLhs = "";
+        string rhsVal = "";
+        bool rhsIsNull = false;
+        string orderClause = "";
+        int limitVal = -1;
+        int offsetVal = 0;
+        if (!CubeSqlConnection.TryParseExprIndexEqSelect(
+            trimmed, prms, out tableName, out projClause, out normLhs, out rhsVal, out rhsIsNull,
+            out orderClause, out limitVal, out offsetVal)) {
+            return null;
+        }
+        if (!this.TableExistsLocked(tableName)) { return null; }
+        CubeExprIndexMeta? eidx = this.MatchExprIndexLocked(tableName, normLhs);
+        if (eidx == null) { return null; }
+
+        // 跳过含聚合或窗口函数的投影，交给高级查询路径处理
+        string projUp = CubeSqlAdvanced.AsciiUpper(projClause);
+        if (projUp.IndexOf("OVER(") >= 0 || projUp.IndexOf(" OVER") >= 0
+            || projUp.IndexOf("COUNT(") >= 0 || projUp.IndexOf("SUM(") >= 0
+            || projUp.IndexOf("AVG(") >= 0 || projUp.IndexOf("MIN(") >= 0
+            || projUp.IndexOf("MAX(") >= 0) {
+            return null;
+        }
+
+        RecordTable rt = this.RequireTableLocked(tableName);
+        RecordSchema schema = rt.Schema();
+        CubeSqlMemTable src = new CubeSqlMemTable();
+        for (int c = 0; c < schema.columns.Count; c = c + 1) {
+            src.cols.Add(schema.columns[c].name);
+        }
+
+        if (!rhsIsNull) {
+            if (!this.inTxn) {
+                CubeExprIndexLookup lookup = this.GetOrBuildExprIndexLookupLocked(rt, tableName, schema, eidx);
+                List<int> hitIds;
+                if (lookup.keyToRowIds.TryGetValue(rhsVal, out hitIds)) {
+                    for (int i = 0; i < hitIds.Count; i = i + 1) {
+                        RecordRow? r = rt.Get(hitIds[i]);
+                        if (r == null) { continue; }
+                        List<string> mrow = new List<string>(schema.columns.Count);
+                        for (int c = 0; c < schema.columns.Count; c = c + 1) {
+                            mrow.Add(CubeSqlConnection.FormatRowColForExpr(r, hitIds[i], schema.columns[c]));
+                        }
+                        src.rows.Add(mrow);
+                    }
+                }
+            } else {
+                this.FlushBulkToActiveTxLocked();
+                CubeDbTx? tx = this.activeTx;
+                if (tx != null) {
+                    tx.ScanVisible(tableName, (int id, RecordRow r) => {
+                        bool hn = false;
+                        string k = CubeSqlConnection.EvalExprIndexKey(schema, r, id, eidx, out hn);
+                        if (!hn && k == rhsVal) {
+                            List<string> mrow = new List<string>(schema.columns.Count);
+                            for (int c = 0; c < schema.columns.Count; c = c + 1) {
+                                mrow.Add(CubeSqlConnection.FormatRowColForExpr(r, id, schema.columns[c]));
+                            }
+                            src.rows.Add(mrow);
+                        }
+                        return true;
+                    });
+                }
+            }
+        }
+
+        List<string> projItems = CubeSqlAdvanced.SplitTopLevelCommas(projClause);
+        CubeSqlMemTable cur = this.EvalPlainProjection(src, projItems);
+        if (orderClause.Length > 0) {
+            this.SortMemTable(cur, orderClause);
+        }
+        if (limitVal >= 0) {
+            this.SliceMemTable(cur, offsetVal, limitVal);
+        }
+        return cur.ToDbResult();
+    }
+}

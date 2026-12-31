@@ -15,6 +15,9 @@ public class CubeSqlColDef {
     public CubeSqlVal? defaultVal;
     public List<string>? checkExprs;
     public CubeSqlFkDef? fkDef;
+    public bool isGenerated;
+    public bool isStoredGen;
+    public string genExpr;
 
     public CubeSqlColDef(string name, int dataType, int fixedLen, bool isPrimaryKey, bool autoIncrement) {
         this.name = name != null ? name : "";
@@ -28,5 +31,8 @@ public class CubeSqlColDef {
         this.defaultVal = null;
         this.checkExprs = null;
         this.fkDef = null;
+        this.isGenerated = false;
+        this.isStoredGen = false;
+        this.genExpr = "";
     }
 }

@@ -48,10 +48,25 @@ public partial class CubeSqlConnection {
             }
         }
         bool hasNonDensePk = pkCols.Count > 0 && !idDense;
+        bool hasGenCols = CubeSqlConnection.HasGeneratedCols(metas);
+        if (hasGenCols && cols != null) {
+            for (int ci = 0; ci < cols.Count; ci = ci + 1) {
+                CubeSqlColMeta? gcm = CubeSqlConnection.FindGenColMeta(metas, cols[ci]);
+                if (gcm != null) {
+                    this.lastError = "cannot INSERT into generated column \"" + gcm.name + "\"";
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+        }
         List<CubePartialIndexMeta> partialIdxs = this.GetTablePartialIndexesLocked(plan.tableName);
         bool hasPartialUnique = false;
         for (int pi0 = 0; pi0 < partialIdxs.Count; pi0 = pi0 + 1) {
             if (partialIdxs[pi0].isUnique) { hasPartialUnique = true; break; }
+        }
+        List<CubeExprIndexMeta> exprIdxs = this.GetTableExprIndexesLocked(plan.tableName);
+        bool hasExprUnique = false;
+        for (int ei0 = 0; ei0 < exprIdxs.Count; ei0 = ei0 + 1) {
+            if (exprIdxs[ei0].isUnique) { hasExprUnique = true; break; }
         }
         bool hasOnConflict = plan.onConflictAction != CubeSqlPlan.CONFLICT_NONE;
         bool ocDoNothing = plan.onConflictAction == CubeSqlPlan.CONFLICT_DO_NOTHING;
@@ -77,6 +92,10 @@ public partial class CubeSqlConnection {
                     this.lastError = "no such column: " + ocSets[i].colName;
                     throw new DbException(this.lastError!, 1, DbProvider.SQLite);
                 }
+                if (hasGenCols && CubeSqlConnection.FindGenColMeta(metas, ocSets[i].colName) != null) {
+                    this.lastError = "cannot UPDATE generated column \"" + ocSets[i].colName + "\"";
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
                 if (ocSets[i].arithOp != CubeSqlSetItem.ARITH_NONE && schema.FindColumn(ocSets[i].arithBaseCol) == null) {
                     this.lastError = "no such column: " + ocSets[i].arithBaseCol;
                     throw new DbException(this.lastError!, 1, DbProvider.SQLite);
@@ -90,19 +109,19 @@ public partial class CubeSqlConnection {
         bool hasOutFks = this.foreignKeysEnabled && this.HasOutgoingFksLocked(plan.tableName);
         bool hasInFks = this.foreignKeysEnabled && this.HasIncomingFksLocked(plan.tableName, holdingCommitLock);
         bool hasTriggers = this.HasTriggersForTableLocked(plan.tableName, CubeSqlTriggerDef.EVENT_INSERT);
-        if ((hasOnConflict || hasPartialUnique || hasOutFks || hasInFks || hasTriggers) && this.inTxn && this.bulkRows != null && this.bulkRows!.Count > 0) {
+        if ((hasOnConflict || hasPartialUnique || hasExprUnique || hasOutFks || hasInFks || hasTriggers) && this.inTxn && this.bulkRows != null && this.bulkRows!.Count > 0) {
             this.FlushBulkToActiveTxLocked();
         }
 
-        // 纯单表批量插入事务快路径：无 UNIQUE、无复合 UNIQUE、无部分 UNIQUE、无非稠密 PK、无外键、无触发器、无 OR REPLACE/IGNORE、无 ON CONFLICT/RETURNING
+        // 纯单表批量插入事务快路径：无 UNIQUE、无复合 UNIQUE、无部分/表达式 UNIQUE、无非稠密 PK、无外键、无触发器、无 OR REPLACE/IGNORE、无 ON CONFLICT/RETURNING
         bool canBufferBulk = this.inTxn && !this.activeTxHasOps && !plan.orReplace && !plan.orIgnore
             && !hasOnConflict && !hasReturning && !hasTriggers
-            && !hasAnyUnique && !hasCompUnique && !hasPartialUnique && !hasNonDensePk && !hasOutFks
+            && !hasAnyUnique && !hasCompUnique && !hasPartialUnique && !hasExprUnique && !hasNonDensePk && !hasOutFks
             && (this.bulkTable == null || this.bulkTableName == plan.tableName);
 
         bool canAutoBatch = !this.inTxn && vrows.Count > 1 && !plan.orReplace && !plan.orIgnore
             && !hasOnConflict && !hasReturning && !hasTriggers
-            && !hasAnyUnique && !hasCompUnique && !hasPartialUnique && !hasNonDensePk;
+            && !hasAnyUnique && !hasCompUnique && !hasPartialUnique && !hasExprUnique && !hasNonDensePk;
 
         int numSchemaCols = schema.columns.Count;
         bool[] provided = new bool[numSchemaCols];
@@ -126,6 +145,7 @@ public partial class CubeSqlConnection {
         Dict<string, int>? stmtUniqSeen = (hasAnyUnique && vrows.Count > 1) ? new Dict<string, int>() : null;
         Dict<string, int>? stmtCompUniqSeen = (hasCompUnique && vrows.Count > 1) ? new Dict<string, int>() : null;
         Dict<string, int>? stmtPartialUniqSeen = (hasPartialUnique && vrows.Count > 1) ? new Dict<string, int>() : null;
+        Dict<string, int>? stmtExprUniqSeen = (hasExprUnique && vrows.Count > 1) ? new Dict<string, int>() : null;
 
         List<RecordRow>? curBr0 = this.bulkRows;
         int curBufCnt = curBr0 != null ? curBr0.Count : 0;
@@ -165,11 +185,16 @@ public partial class CubeSqlConnection {
                     hasExplicitVirtualId = true;
                     valOff = 1;
                 }
-                for (int c = 0; c < numSchemaCols && (c + valOff) < vals.Count; c = c + 1) {
+                int vIdx = valOff;
+                for (int c = 0; c < numSchemaCols && vIdx < vals.Count; c = c + 1) {
                     RecordColumn rc = schema.columns[c];
-                    CubeSqlConnection.SetRowColumnVal(row, rc, vals[c + valOff], prms);
+                    if (hasGenCols && CubeSqlConnection.FindGenColMeta(metas, rc.name) != null) {
+                        continue;
+                    }
+                    CubeSqlConnection.SetRowColumnVal(row, rc, vals[vIdx], prms);
                     provided[c] = true;
                     if (row.IsNullCol(c)) { rowHasNull = true; }
+                    vIdx = vIdx + 1;
                 }
             }
 
@@ -198,13 +223,22 @@ public partial class CubeSqlConnection {
                 }
                 if (!provided[c]) {
                     CubeSqlColMeta? cm = metas.Count > 0 ? CubeSqlConnection.FindColMeta(metas, col.name) : null;
-                    if (cm != null && cm.hasDefault) {
+                    if (cm != null && cm.isGenerated) {
+                        row.SetNullCol(c, true);
+                    } else if (cm != null && cm.hasDefault) {
                         CubeSqlConnection.ApplyDefaultToRow(row, col, cm);
                         if (row.IsNullCol(c)) { rowHasNull = true; }
                     } else {
                         row.SetNullCol(c, true);
                         rowHasNull = true;
                     }
+                }
+            }
+            if (hasGenCols) {
+                int genRowId = hasAssignedIntPk ? (int)assignedIntPk : (int)expectedPhysId;
+                this.ComputeGeneratedColumnsForRowLocked(schema, row, genRowId, metas);
+                for (int c = 0; c < numSchemaCols; c = c + 1) {
+                    if (row.IsNullCol(c)) { rowHasNull = true; break; }
                 }
             }
             if (rowHasNull) { anyRowHasNull = true; }
@@ -616,6 +650,54 @@ public partial class CubeSqlConnection {
                 if (skipRow) { continue; }
             }
 
+            // 校验表达式 UNIQUE 索引（允许多个 NULL）
+            if (hasExprUnique && !upsertTriggered) {
+                DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+                for (int eii = 0; eii < exprIdxs.Count; eii = eii + 1) {
+                    CubeExprIndexMeta eidx = exprIdxs[eii];
+                    if (!eidx.isUnique) { continue; }
+                    if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, row, 0, schema, emptyPrms)) { continue; }
+                    bool eNull = false;
+                    string eKey = CubeSqlConnection.EvalExprIndexKey(schema, row, 0, eidx, out eNull);
+                    if (eNull) { continue; }
+                    bool eDup = false;
+                    if (stmtExprUniqSeen != null) {
+                        string ek = eidx.name + "\x1e" + eKey;
+                        int prevE = -1;
+                        if (stmtExprUniqSeen.TryGetValue(ek, out prevE) && !prepDeleted[prevE]) { eDup = true; }
+                    }
+                    if (!eDup && curStaged0 != null) {
+                        for (int si = 0; si < curStaged0.Count; si = si + 1) {
+                            bool stgRepByPrep = false;
+                            for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                                if (!prepDeleted[pi] && prepReplaceIds[pi] == -(si + 1)) { stgRepByPrep = true; break; }
+                            }
+                            if (stgRepByPrep) { continue; }
+                            if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, curStaged0[si], curStaged0[si].id, schema, emptyPrms)) { continue; }
+                            bool shn = false;
+                            string sk = CubeSqlConnection.EvalExprIndexKey(schema, curStaged0[si], curStaged0[si].id, eidx, out shn);
+                            if (!shn && sk == eKey) { eDup = true; break; }
+                        }
+                    }
+                    if (!eDup) {
+                        int eh = this.FindExistingRowByExprUniqueLocked(rt, plan.tableName, schema, row, 0, eidx, replaceHitId > 0 ? replaceHitId : 0, this.inTxn ? this.activeTx : null, extraDelPhysSet);
+                        if (eh > 0) {
+                            bool physRepByPrep = false;
+                            for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                                if (!prepDeleted[pi] && prepReplaceIds[pi] == eh) { physRepByPrep = true; break; }
+                            }
+                            if (!physRepByPrep) { eDup = true; }
+                        }
+                    }
+                    if (eDup) {
+                        if ((hasOnConflict && ocWildcardNothing) || plan.orIgnore) { skipRow = true; break; }
+                        this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + eidx.name;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+                if (skipRow) { continue; }
+            }
+
             // 非冲突新插入行执行 CHECK 约束校验（三值逻辑：仅 FALSE 抛出 Code=19）
             if (!upsertTriggered) {
                 this.ValidateCheckConstraintsLocked(plan.tableName, schema, row, 0);
@@ -655,6 +737,12 @@ public partial class CubeSqlConnection {
                 RecordRow updRow = CubeSqlConnection.CloneRow(origRow!, schema, rt);
                 if (CubeSqlConnection.ApplySetItemsWithExcluded(updRow, row, schema, rt, plan.onConflictSetItems!, prms)) {
                     anyRowHasNull = true;
+                }
+                if (hasGenCols) {
+                    this.ComputeGeneratedColumnsForRowLocked(schema, updRow, origRowId, metas);
+                    for (int gc = 0; gc < numSchemaCols; gc = gc + 1) {
+                        if (updRow.IsNullCol(gc)) { anyRowHasNull = true; break; }
+                    }
                 }
                 int selfPhys = upsertPhysId;
                 int selfStg = upsertStageIdx;
@@ -732,6 +820,17 @@ public partial class CubeSqlConnection {
                         }
                     }
                 }
+                if (stmtExprUniqSeen != null) {
+                    DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+                    for (int eii = 0; eii < exprIdxs.Count; eii = eii + 1) {
+                        CubeExprIndexMeta eidx = exprIdxs[eii];
+                        if (!eidx.isUnique) { continue; }
+                        if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, updRow, 0, schema, emptyPrms)) { continue; }
+                        bool eNull = false;
+                        string eKey = CubeSqlConnection.EvalExprIndexKey(schema, updRow, 0, eidx, out eNull);
+                        if (!eNull) { stmtExprUniqSeen[eidx.name + "\x1e" + eKey] = targetPrepIdx; }
+                    }
+                }
                 continue;
             }
 
@@ -802,6 +901,17 @@ public partial class CubeSqlConnection {
                     if (CubeSqlConnection.EvalPred(pidx.wherePred, row, 0, schema, emptyPrms) && !CubeSqlConnection.RowHasNullInCols(row, schema, pidx.cols)) {
                         stmtPartialUniqSeen[pidx.name + "\x1e" + CubeSqlConnection.PkValueKey(row, schema, pidx.cols)] = pIdx;
                     }
+                }
+            }
+            if (stmtExprUniqSeen != null) {
+                DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+                for (int eii = 0; eii < exprIdxs.Count; eii = eii + 1) {
+                    CubeExprIndexMeta eidx = exprIdxs[eii];
+                    if (!eidx.isUnique) { continue; }
+                    if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, row, 0, schema, emptyPrms)) { continue; }
+                    bool eNull = false;
+                    string eKey = CubeSqlConnection.EvalExprIndexKey(schema, row, 0, eidx, out eNull);
+                    if (!eNull) { stmtExprUniqSeen[eidx.name + "\x1e" + eKey] = pIdx; }
                 }
             }
         }
@@ -1137,14 +1247,20 @@ public partial class CubeSqlConnection {
 
         string intPkColName = this.GetTableIntPkColLocked(plan.tableName);
         RecordColumn? intPkCol = intPkColName.Length > 0 ? schema.FindColumn(intPkColName) : null;
+        List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(plan.tableName);
+        bool hasGenCols = CubeSqlConnection.HasGeneratedCols(metas);
 
-        // 严格校验 SET 目标列与 RHS 引用列存在
+        // 严格校验 SET 目标列与 RHS 引用列存在（且禁止直接 UPDATE 生成列）
         bool updatesIdCol = false;
         bool updatesIntPk = false;
         for (int i = 0; i < setItems.Count; i = i + 1) {
             RecordColumn? sc = schema.FindColumn(setItems[i].colName);
             if (sc == null) {
                 this.lastError = "no such column: " + setItems[i].colName;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            if (hasGenCols && CubeSqlConnection.FindGenColMeta(metas, sc.name) != null) {
+                this.lastError = "cannot UPDATE generated column \"" + sc.name + "\"";
                 throw new DbException(this.lastError!, 1, DbProvider.SQLite);
             }
             if (setItems[i].arithOp != CubeSqlSetItem.ARITH_NONE && schema.FindColumn(setItems[i].arithBaseCol) == null) {
@@ -1162,7 +1278,6 @@ public partial class CubeSqlConnection {
         if (this.inTxn) { this.EnsureActiveTxLocked(); }
         CubeDbTx? tx = this.activeTx;
         bool denseId = this.IsTableIdDenseLocked(plan.tableName);
-        List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(plan.tableName);
         List<string> pkCols = this.GetTablePkColsLocked(plan.tableName);
         bool hasCompUnique = false;
         if (rt.compositeIndexes != null && rt.compositeIndexes.Count > 0) {
@@ -1176,10 +1291,15 @@ public partial class CubeSqlConnection {
         for (int pii = 0; pii < partialIdxs.Count; pii = pii + 1) {
             if (partialIdxs[pii].isUnique) { hasPartialUnique = true; break; }
         }
+        List<CubeExprIndexMeta> exprIdxs = this.GetTableExprIndexesLocked(plan.tableName);
+        bool hasExprUnique = false;
+        for (int eii = 0; eii < exprIdxs.Count; eii = eii + 1) {
+            if (exprIdxs[eii].isUnique) { hasExprUnique = true; break; }
+        }
         bool hasOutFks = this.foreignKeysEnabled && this.HasOutgoingFksLocked(plan.tableName);
         bool hasInFks = this.foreignKeysEnabled && this.HasIncomingFksLocked(plan.tableName, holdingCommitLock);
         bool hasTriggers = this.HasTriggersForTableLocked(plan.tableName, CubeSqlTriggerDef.EVENT_UPDATE);
-        bool hasConstraints = metas.Count > 0 || hasCompUnique || hasChecks || hasPartialUnique || hasOutFks || ((updatesIdCol || updatesIntPk) && pkCols.Count > 0);
+        bool hasConstraints = metas.Count > 0 || hasCompUnique || hasChecks || hasPartialUnique || hasExprUnique || hasOutFks || ((updatesIdCol || updatesIntPk) && pkCols.Count > 0);
 
         // O(1) 主键更新快路径：仅限真正的稠密 id 主键且无父表入边外键、无触发器，纵深核验行内实际 id 列值
         if (plan.fastPkEq && plan.fastPkVal != null && !hasInFks && !hasTriggers && this.IsDenseIdFastPathLocked(plan.tableName, schema, plan.fastPkCol)) {
@@ -1205,6 +1325,12 @@ public partial class CubeSqlConnection {
                         if (hitStgIdx >= 0) {
                             RecordRow cand = CubeSqlConnection.CloneRow(stg[hitStgIdx], schema, rt);
                             bool wroteNull0 = CubeSqlConnection.ApplySetItems(cand, schema, rt, setItems, prms);
+                            if (hasGenCols) {
+                                this.ComputeGeneratedColumnsForRowLocked(schema, cand, id, metas);
+                                for (int gc = 0; gc < schema.columns.Count; gc = gc + 1) {
+                                    if (cand.IsNullCol(gc)) { wroteNull0 = true; break; }
+                                }
+                            }
                             if (hasConstraints) {
                                 this.ValidateRowConstraintsLocked(rt, plan.tableName, schema, cand, metas, pkCols, id, tx);
                             }
@@ -1235,6 +1361,12 @@ public partial class CubeSqlConnection {
                     }
                     RecordRow candRow = tx != null ? CubeSqlConnection.CloneRow(row, schema, rt) : row;
                     bool wroteNull1 = CubeSqlConnection.ApplySetItems(candRow, schema, rt, setItems, prms);
+                    if (hasGenCols) {
+                        this.ComputeGeneratedColumnsForRowLocked(schema, candRow, id, metas);
+                        for (int gc = 0; gc < schema.columns.Count; gc = gc + 1) {
+                            if (candRow.IsNullCol(gc)) { wroteNull1 = true; break; }
+                        }
+                    }
                     if (hasConstraints) {
                         this.ValidateRowConstraintsLocked(rt, plan.tableName, schema, candRow, metas, pkCols, id, tx);
                     }
@@ -1253,7 +1385,7 @@ public partial class CubeSqlConnection {
                     if (tx != null) {
                         tx.Update(plan.tableName, id, candRow);
                     } else {
-                        bool idxAffected = rt.uniqueIndexes.Count > 0 || rt.compositeIndexes.Count > 0;
+                        bool idxAffected = hasGenCols || hasExprUnique || rt.uniqueIndexes.Count > 0 || rt.compositeIndexes.Count > 0;
                         if (!idxAffected) {
                             for (int i = 0; i < setItems.Count; i = i + 1) {
                                 string cn = setItems[i].colName;
@@ -1302,6 +1434,10 @@ public partial class CubeSqlConnection {
                     if (ep.residualPreds.Count > 0 && !CubeSqlConnection.EvalResidualPreds(ep.residualPreds, row, id, schema, prms)) { continue; }
                     if (origUpdRows != null) { origUpdRows.Add(CubeSqlConnection.CloneRow(row, schema, rt)); }
                     if (CubeSqlConnection.ApplySetItems(row, schema, rt, setItems, prms)) { anyNullUpdated = true; }
+                    if (hasGenCols) {
+                        this.ComputeGeneratedColumnsForRowLocked(schema, row, id, metas);
+                        for (int gc = 0; gc < schema.columns.Count; gc = gc + 1) { if (row.IsNullCol(gc)) { anyNullUpdated = true; break; } }
+                    }
                     updIds.Add(id);
                     updRows.Add(row);
                 }
@@ -1319,6 +1455,10 @@ public partial class CubeSqlConnection {
                     if (row == null) { continue; }
                     if (origUpdRows != null) { origUpdRows.Add(CubeSqlConnection.CloneRow(row, schema, rt)); }
                     if (CubeSqlConnection.ApplySetItems(row, schema, rt, setItems, prms)) { anyNullUpdated = true; }
+                    if (hasGenCols) {
+                        this.ComputeGeneratedColumnsForRowLocked(schema, row, id, metas);
+                        for (int gc = 0; gc < schema.columns.Count; gc = gc + 1) { if (row.IsNullCol(gc)) { anyNullUpdated = true; break; } }
+                    }
                     updIds.Add(id);
                     updRows.Add(row);
                 }
@@ -1333,6 +1473,10 @@ public partial class CubeSqlConnection {
                     if (origUpdRows != null) { origUpdRows.Add(CubeSqlConnection.CloneRow(row, schema, rt)); }
                     RecordRow cand = CubeSqlConnection.CloneRow(row, schema, rt);
                     if (CubeSqlConnection.ApplySetItems(cand, schema, rt, setItems, prms)) { anyNullUpdated = true; }
+                    if (hasGenCols) {
+                        this.ComputeGeneratedColumnsForRowLocked(schema, cand, id, metas);
+                        for (int gc = 0; gc < schema.columns.Count; gc = gc + 1) { if (cand.IsNullCol(gc)) { anyNullUpdated = true; break; } }
+                    }
                     updIds.Add(id);
                     updRows.Add(cand);
                 }
@@ -1351,6 +1495,10 @@ public partial class CubeSqlConnection {
                     if (origUpdRows != null) { origUpdRows.Add(CubeSqlConnection.CloneRow(row, schema, rt)); }
                     RecordRow cand = CubeSqlConnection.CloneRow(row, schema, rt);
                     if (CubeSqlConnection.ApplySetItems(cand, schema, rt, setItems, prms)) { anyNullUpdated = true; }
+                    if (hasGenCols) {
+                        this.ComputeGeneratedColumnsForRowLocked(schema, cand, id, metas);
+                        for (int gc = 0; gc < schema.columns.Count; gc = gc + 1) { if (cand.IsNullCol(gc)) { anyNullUpdated = true; break; } }
+                    }
                     updIds.Add(id);
                     updRows.Add(cand);
                 }
@@ -1364,6 +1512,10 @@ public partial class CubeSqlConnection {
                         if (origUpdStgRows != null) { origUpdStgRows.Add(CubeSqlConnection.CloneRow(stg[si], schema, rt)); }
                         RecordRow cand = CubeSqlConnection.CloneRow(stg[si], schema, rt);
                         if (CubeSqlConnection.ApplySetItems(cand, schema, rt, setItems, prms)) { anyNullUpdated = true; }
+                        if (hasGenCols) {
+                            this.ComputeGeneratedColumnsForRowLocked(schema, cand, synId, metas);
+                            for (int gc = 0; gc < schema.columns.Count; gc = gc + 1) { if (cand.IsNullCol(gc)) { anyNullUpdated = true; break; } }
+                        }
                         updStgIdxs.Add(si);
                         updStgRows.Add(cand);
                     }
@@ -1383,6 +1535,7 @@ public partial class CubeSqlConnection {
             Dict<string, bool> batchPkSeen = new Dict<string, bool>();
             Dict<string, bool> batchCompUniqSeen = new Dict<string, bool>();
             Dict<string, bool> batchPartialUniqSeen = new Dict<string, bool>();
+            Dict<string, bool> batchExprUniqSeen = new Dict<string, bool>();
             List<RecordRow>? stgAll = tx != null ? tx.GetStagedInserts(plan.tableName) : null;
 
             List<RecordRow>? selfUpdRows = null;
@@ -1513,6 +1666,40 @@ public partial class CubeSqlConnection {
                         int pHit = this.FindExistingRowByPartialUniqueLocked(rt, plan.tableName, schema, cand, pidx, 0, tx, updatingIdSet);
                         if (pHit > 0) {
                             this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + pidx.name;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+                if (hasExprUnique) {
+                    DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+                    for (int eii = 0; eii < exprIdxs.Count; eii = eii + 1) {
+                        CubeExprIndexMeta eidx = exprIdxs[eii];
+                        if (!eidx.isUnique) { continue; }
+                        if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, cand, candRowId, schema, emptyPrms)) { continue; }
+                        bool eNull = false;
+                        string eKey = CubeSqlConnection.EvalExprIndexKey(schema, cand, candRowId, eidx, out eNull);
+                        if (eNull) { continue; }
+                        string ek = eidx.name + "\x1e" + eKey;
+                        if (batchExprUniqSeen.ContainsKey(ek)) {
+                            this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + eidx.name;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                        batchExprUniqSeen[ek] = true;
+                        if (stgAll != null) {
+                            for (int si = 0; si < stgAll.Count; si = si + 1) {
+                                if (updatingStgSet.ContainsKey(si)) { continue; }
+                                if (eidx.wherePred != null && !CubeSqlConnection.EvalPred(eidx.wherePred, stgAll[si], stgAll[si].id, schema, emptyPrms)) { continue; }
+                                bool shn = false;
+                                string sk = CubeSqlConnection.EvalExprIndexKey(schema, stgAll[si], stgAll[si].id, eidx, out shn);
+                                if (!shn && sk == eKey) {
+                                    this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + eidx.name;
+                                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                                }
+                            }
+                        }
+                        int eHit = this.FindExistingRowByExprUniqueLocked(rt, plan.tableName, schema, cand, candRowId, eidx, 0, tx, updatingIdSet);
+                        if (eHit > 0) {
+                            this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + eidx.name;
                             throw new DbException(this.lastError!, 19, DbProvider.SQLite);
                         }
                     }

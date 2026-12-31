@@ -13,6 +13,9 @@ public partial class CubeSqlConnection {
             if (plan.pragmaName == "table_info" && plan.pragmaVal.Length > 0) {
                 return this.QueryPragmaTableInfoLocked(plan.pragmaVal);
             }
+            if (plan.pragmaName == "table_xinfo" && plan.pragmaVal.Length > 0) {
+                return this.QueryPragmaTableXInfoLocked(plan.pragmaVal);
+            }
             if (plan.pragmaName == "integrity_check") {
                 return this.QueryPragmaIntegrityCheckLocked(false);
             }
@@ -480,6 +483,8 @@ public partial class CubeSqlConnection {
         List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(tableName);
         for (int i = 0; i < schema.columns.Count; i = i + 1) {
             RecordColumn col = schema.columns[i];
+            CubeSqlColMeta? cm = metas.Count > 0 ? CubeSqlConnection.FindColMeta(metas, col.name) : null;
+            if (cm != null && cm.isGenerated) { continue; }
             string tstr = "TEXT";
             if (col.dataType == RecordDataType.Int32 || col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Bool) { tstr = "INTEGER"; }
             else if (col.dataType == RecordDataType.Float32 || col.dataType == RecordDataType.Float64) { tstr = "REAL"; }
@@ -488,7 +493,6 @@ public partial class CubeSqlConnection {
             for (int p = 0; p < pkCols.Count; p = p + 1) {
                 if (CubeSqlParser.AsciiLower(pkCols[p]) == CubeSqlParser.AsciiLower(col.name)) { pkOrd = p + 1; break; }
             }
-            CubeSqlColMeta? cm = metas.Count > 0 ? CubeSqlConnection.FindColMeta(metas, col.name) : null;
             string nnStr = (cm != null && cm.notNull) ? "1" : "0";
             string dfStr = "";
             if (cm != null && cm.hasDefault) {
@@ -503,6 +507,64 @@ public partial class CubeSqlConnection {
             r.Add(nnStr);
             r.Add(dfStr);
             r.Add(Convert.ToString(pkOrd));
+            res.AddRow(r);
+            cid = cid + 1;
+        }
+        return res;
+    }
+
+    private DbResult QueryPragmaTableXInfoLocked(string tableName) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(7);
+        res.AddColumnName("cid");
+        res.AddColumnName("name");
+        res.AddColumnName("type");
+        res.AddColumnName("notnull");
+        res.AddColumnName("dflt_value");
+        res.AddColumnName("pk");
+        res.AddColumnName("hidden");
+        if (!this.TableExistsLocked(tableName)) { return res; }
+        RecordTable rt = this.RequireTableLocked(tableName);
+        RecordSchema schema = rt.Schema();
+        int cid = 0;
+        if (schema.FindColumn("id") == null && this.db!.kv!.Get("__sql_has_id:" + tableName) == "1") {
+            List<string> idRow = new List<string>(7);
+            idRow.Add("0"); idRow.Add("id"); idRow.Add("INTEGER"); idRow.Add("0"); idRow.Add(""); idRow.Add("1"); idRow.Add("0");
+            res.AddRow(idRow);
+            cid = 1;
+        }
+        List<string> pkCols = this.GetTablePkColsLocked(tableName);
+        List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(tableName);
+        for (int i = 0; i < schema.columns.Count; i = i + 1) {
+            RecordColumn col = schema.columns[i];
+            CubeSqlColMeta? cm = metas.Count > 0 ? CubeSqlConnection.FindColMeta(metas, col.name) : null;
+            string tstr = "TEXT";
+            if (col.dataType == RecordDataType.Int32 || col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Bool) { tstr = "INTEGER"; }
+            else if (col.dataType == RecordDataType.Float32 || col.dataType == RecordDataType.Float64) { tstr = "REAL"; }
+            else if (col.dataType == RecordDataType.Blob) { tstr = "BLOB"; }
+            int pkOrd = 0;
+            for (int p = 0; p < pkCols.Count; p = p + 1) {
+                if (CubeSqlParser.AsciiLower(pkCols[p]) == CubeSqlParser.AsciiLower(col.name)) { pkOrd = p + 1; break; }
+            }
+            string nnStr = (cm != null && cm.notNull) ? "1" : "0";
+            string dfStr = "";
+            if (cm != null && cm.hasDefault) {
+                if (cm.defaultKind == CubeSqlVal.KIND_INT) { dfStr = Convert.ToString(cm.defaultInt); }
+                else if (cm.defaultKind == CubeSqlVal.KIND_DOUBLE) { dfStr = Convert.ToString(cm.defaultDouble); }
+                else if (cm.defaultKind == CubeSqlVal.KIND_TEXT) { dfStr = cm.defaultText; }
+            }
+            string hidStr = "0";
+            if (cm != null && cm.isGenerated) {
+                hidStr = cm.isStoredGen ? "3" : "2";
+            }
+            List<string> r = new List<string>(7);
+            r.Add(Convert.ToString(cid));
+            r.Add(col.name);
+            r.Add(tstr);
+            r.Add(nnStr);
+            r.Add(dfStr);
+            r.Add(Convert.ToString(pkOrd));
+            r.Add(hidStr);
             res.AddRow(r);
             cid = cid + 1;
         }
@@ -616,6 +678,33 @@ public partial class CubeSqlConnection {
                     mNames.Add(td.name);
                     mTblNames.Add(td.tableName);
                     mSqls.Add(td.rawSql);
+                }
+            }
+
+            if (ftLow.Length == 0 || ftLow == "index") {
+                ZanDatabase? di = this.db;
+                CubeSharedDbEntry? se3 = this.sharedEntry;
+                if (di != null && di.kv != null) {
+                    List<KvEntry> ientries = new List<KvEntry>();
+                    int inCnt = di.kv!.ScanPrefix("__sql_idx_reg:", 0, ientries);
+                    string ipfx = "__sql_idx_reg:";
+                    for (int ii = 0; ii < inCnt && ii < ientries.Count; ii = ii + 1) {
+                        string ik = ientries[ii].key;
+                        if (ik.Length <= ipfx.Length) { continue; }
+                        List<string> f = ientries[ii].val.Split("\x1f");
+                        if (f.Count < 3) { continue; }
+                        string itbl = f[0];
+                        if (this.IsTableDroppedInTxLocked(itbl)) { continue; }
+                        if (se3 != null && se3.IsTableHiddenFromConn(itbl, this.connId)) { continue; }
+                        string iname = (f[1] == "expr" && f[2].Length > 0) ? f[2] : ik.Substring(ipfx.Length);
+                        if (fnLow.Length > 0 && CubeSqlParser.AsciiLower(iname) != fnLow) { continue; }
+                        if (ftbLow.Length > 0 && CubeSqlParser.AsciiLower(itbl) != ftbLow) { continue; }
+                        string isql = f.Count >= 4 ? f[3] : "";
+                        mTypes.Add("index");
+                        mNames.Add(iname);
+                        mTblNames.Add(itbl);
+                        mSqls.Add(isql);
+                    }
                 }
             }
 

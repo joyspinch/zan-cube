@@ -558,6 +558,11 @@ internal static class CubeSqlAdvanced {
                 if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
                 return CubeSqlAdvanced.AsciiUpper(av);
             }
+            if (fn == "TRIM" && args.Count >= 1) {
+                string av = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+                return av.Trim();
+            }
             if (fn == "LENGTH" && args.Count >= 1) {
                 string av = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
                 if (CubeSqlAdvanced.IsNullVal(av)) { return CubeSqlAdvanced.NULL_SENTINEL; }
@@ -902,7 +907,7 @@ internal static class CubeSqlAdvanced {
         if (u.IndexOf("EXISTS(") >= 0 || u.IndexOf("EXISTS (") >= 0) { return true; }
         if (u.IndexOf("(SELECT ") >= 0 || u.IndexOf("( SELECT ") >= 0) { return true; }
         if (u.IndexOf("COALESCE(") >= 0 || u.IndexOf("IFNULL(") >= 0 || u.IndexOf("ABS(") >= 0
-            || u.IndexOf("LOWER(") >= 0 || u.IndexOf("UPPER(") >= 0 || u.IndexOf("LENGTH(") >= 0
+            || u.IndexOf("LOWER(") >= 0 || u.IndexOf("UPPER(") >= 0 || u.IndexOf("TRIM(") >= 0 || u.IndexOf("LENGTH(") >= 0
             || u.IndexOf("SUBSTR(") >= 0 || u.IndexOf("ROUND(") >= 0 || u.IndexOf("||") >= 0) { return true; }
         int gb = u.IndexOf("GROUP BY ");
         if (gb >= 0) {

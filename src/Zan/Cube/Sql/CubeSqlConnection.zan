@@ -95,6 +95,9 @@ internal class CubeSqlColMeta {
     public long defaultInt;
     public double defaultDouble;
     public string defaultText;
+    public bool isGenerated;
+    public bool isStoredGen;
+    public string genExpr;
 
     public CubeSqlColMeta(string name) {
         this.name = name != null ? name : "";
@@ -105,6 +108,9 @@ internal class CubeSqlColMeta {
         this.defaultInt = 0L;
         this.defaultDouble = 0.0;
         this.defaultText = "";
+        this.isGenerated = false;
+        this.isStoredGen = false;
+        this.genExpr = "";
     }
 }
 
@@ -136,6 +142,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private Dict<string, Dict<string, CubeColStats>> colStatsCache;
     private Dict<string, List<CubeSqlPred>> checkPredsCache;
     private Dict<string, List<CubePartialIndexMeta>> partialIdxCache;
+    private Dict<string, List<CubeExprIndexMeta>> exprIdxCache;
+    private Dict<string, CubeExprIndexLookup> exprIdxLookupCache;
     private bool foreignKeysEnabled;
     private Dict<string, List<CubeSqlFkDef>> fkOutCache;
     private Dict<string, List<CubeSqlFkRef>> fkInCache;
@@ -184,6 +192,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.colStatsCache = new Dict<string, Dict<string, CubeColStats>>();
         this.checkPredsCache = new Dict<string, List<CubeSqlPred>>();
         this.partialIdxCache = new Dict<string, List<CubePartialIndexMeta>>();
+        this.exprIdxCache = new Dict<string, List<CubeExprIndexMeta>>();
+        this.exprIdxLookupCache = new Dict<string, CubeExprIndexLookup>();
         this.foreignKeysEnabled = false;
         this.fkOutCache = new Dict<string, List<CubeSqlFkDef>>();
         this.fkInCache = new Dict<string, List<CubeSqlFkRef>>();
@@ -327,6 +337,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             d.kv!.Delete("__sql_stat1:" + tname);
             d.kv!.Delete("__sql_checks:" + tname);
             d.kv!.Delete("__sql_pidx:" + tname);
+            d.kv!.Delete("__sql_eidx:" + tname);
             d.kv!.Delete("__sql_fks:" + tname);
             CubeSqlConnection.CleanupTriggersForTableStatic(d, tname);
             CubeSqlConnection.CleanupIndexRegistryForTableStatic(d, tname);
@@ -496,6 +507,10 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         lock (this.syncLock) {
             this.EnsureConnectedLocked();
             if (sql == null) { throw new DbException("sql is null", 1, DbProvider.SQLite); }
+            DbResult? expRes = this.TryExplainExprIndexQueryLocked(sql, prms);
+            if (expRes != null) { return expRes; }
+            DbResult? idxRes = this.TryQueryViaExprIndexLocked(sql, prms);
+            if (idxRes != null) { return idxRes; }
             CubeSqlPlan cached;
             if (this.planCache.TryGetValue(sql, out cached)) {
                 return this.QueryPlanLocked(cached, prms);
@@ -594,6 +609,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.colStatsCache.Clear();
             this.checkPredsCache.Clear();
             this.partialIdxCache.Clear();
+            this.exprIdxCache.Clear();
+            this.exprIdxLookupCache.Clear();
             this.fkOutCache.Clear();
             this.fkInCache.Clear();
             this.triggerCache.Clear();
@@ -700,6 +717,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.colStatsCache.Clear();
         this.checkPredsCache.Clear();
         this.partialIdxCache.Clear();
+        this.exprIdxCache.Clear();
+        this.exprIdxLookupCache.Clear();
         this.fkOutCache.Clear();
         this.fkInCache.Clear();
         this.triggerCache.Clear();
@@ -762,6 +781,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.db!.kv!.Delete("__sql_stat1:" + name);
             this.db!.kv!.Delete("__sql_checks:" + name);
             this.db!.kv!.Delete("__sql_pidx:" + name);
+            this.db!.kv!.Delete("__sql_eidx:" + name);
             this.db!.kv!.Delete("__sql_fks:" + name);
             CubeSqlConnection.CleanupTriggersForTableStatic(this.db!, name);
             this.CleanupTempTriggersForTableLocked(name);
@@ -815,10 +835,12 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         }
         this.partialIdxCache.Remove(tableName);
         bool hasPartialUniq = this.HasAnyPartialUniqueLocked(tableName);
+        this.exprIdxCache.Remove(tableName);
+        bool hasExprUniq = this.HasAnyExprUniqueLocked(tableName);
         this.fkOutCache.Remove(tableName);
         List<CubeSqlFkDef> outFks = this.foreignKeysEnabled ? this.GetTableFksLocked(tableName) : new List<CubeSqlFkDef>();
         bool hasOutFk = outFks.Count > 0;
-        if (pkCols.Count == 0 && !hasAnyUnique && !hasCompUnique && !hasPartialUniq && !hasOutFk) { return; }
+        if (pkCols.Count == 0 && !hasAnyUnique && !hasCompUnique && !hasPartialUniq && !hasExprUniq && !hasOutFk) { return; }
 
         for (int r = 0; r < candRows.Count; r = r + 1) {
             RecordRow row = candRows[r];
@@ -847,6 +869,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             }
             if (hasPartialUniq) {
                 this.ValidatePartialUniqueForRowLocked(rt, tableName, schema, row, 0, 0, null, excludeSet);
+            }
+            if (hasExprUniq) {
+                this.ValidateExprUniqueForRowLocked(rt, tableName, schema, row, 0, 0, null, excludeSet);
             }
             if (hasOutFk) {
                 this.ValidateChildRowAgainstCommittedParentLocked(tableName, schema, row, outFks, commitTx);
@@ -1004,7 +1029,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         if (this.activeTx != null && this.activeTx!.stages != null) {
             foreach (string stn in this.activeTx!.stages) {
                 if (this.activeTx!.stages[stn].OpCount() > 0) {
-                    if (this.HasAnyPartialUniqueLocked(stn)) { anyStagedPartialUniq = true; }
+                    if (this.HasAnyPartialUniqueLocked(stn) || this.HasAnyExprUniqueLocked(stn)) { anyStagedPartialUniq = true; }
                     if (this.foreignKeysEnabled && (this.HasOutgoingFksLocked(stn) || this.HasIncomingFksLocked(stn))) {
                         anyStagedFk = true;
                     }
@@ -1224,6 +1249,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.colStatsCache.Remove(name);
         this.checkPredsCache.Remove(name);
         this.partialIdxCache.Remove(name);
+        this.exprIdxCache.Remove(name);
+        this.exprIdxLookupCache.Clear();
         this.fkOutCache.Remove(name);
         this.fkInCache.Clear();
         this.triggerCache.Remove(name);
