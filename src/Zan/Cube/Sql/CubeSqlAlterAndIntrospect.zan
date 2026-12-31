@@ -1,0 +1,1000 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// SQLite 兼容 ALTER TABLE 模式演进（RENAME TO / RENAME COLUMN / DROP COLUMN）
+// 与模式自省 PRAGMA（table_list / index_list / index_info / index_xinfo）
+public partial class CubeSqlConnection {
+
+    // 拦截 ALTER TABLE <tbl> RENAME TO <new> / RENAME [COLUMN] <old> TO <new> / DROP [COLUMN] <col>
+    // ALTER TABLE <tbl> ADD [COLUMN] 仍交由既有 ExecAlterAddColumnLocked 路径执行
+    internal bool TryExecuteAlterEvolutionLocked(string stmt) {
+        string s = CubeSqlAdvanced.TrimSql(stmt);
+        if (s.Length < 11) { return false; }
+        string up = CubeSqlAdvanced.AsciiUpper(s);
+        if (!up.StartsWith("ALTER ") && !up.StartsWith("ALTER\t") && !up.StartsWith("ALTER\n")) {
+            return false;
+        }
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(s);
+        if (toks.Count < 5 || toks[0].upper != "ALTER" || toks[1].upper != "TABLE") {
+            return false;
+        }
+        string tableName = CubeSqlAdvanced.UnquoteIdent(toks[2].text);
+        string action = toks[3].upper;
+        if (action == "ADD") {
+            return false;
+        }
+        if (action == "RENAME") {
+            if (toks.Count >= 5 && !toks[4].isString && toks[4].upper == "TO") {
+                if (toks.Count < 6 || toks[5].isString) {
+                    this.lastError = "syntax error in ALTER TABLE RENAME TO";
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+                string newTableName = CubeSqlAdvanced.UnquoteIdent(toks[5].text);
+                this.ExecAlterRenameTableLocked(tableName, newTableName);
+                return true;
+            }
+            int idx = 4;
+            if (idx < toks.Count && !toks[idx].isString && toks[idx].upper == "COLUMN") {
+                idx = idx + 1;
+            }
+            if (idx + 2 >= toks.Count || toks[idx].isString || toks[idx + 1].isString || toks[idx + 1].upper != "TO" || toks[idx + 2].isString) {
+                this.lastError = "syntax error in ALTER TABLE RENAME COLUMN";
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            string oldCol = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+            string newCol = CubeSqlAdvanced.UnquoteIdent(toks[idx + 2].text);
+            this.ExecAlterRenameColumnLocked(tableName, oldCol, newCol);
+            return true;
+        }
+        if (action == "DROP") {
+            int idx = 4;
+            if (idx < toks.Count && !toks[idx].isString && toks[idx].upper == "COLUMN") {
+                idx = idx + 1;
+            }
+            if (idx >= toks.Count || toks[idx].isString) {
+                this.lastError = "syntax error in ALTER TABLE DROP COLUMN";
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            string dropCol = CubeSqlAdvanced.UnquoteIdent(toks[idx].text);
+            this.ExecAlterDropColumnLocked(tableName, dropCol);
+            return true;
+        }
+        return false;
+    }
+
+    private static RecordSchema BuildMappedSchema(
+        RecordSchema oldSchema, string dropColLow, string renameOldLow, string renameNew, List<int> srcColIdx) {
+        RecordSchema newSchema = new RecordSchema();
+        for (int i = 0; i < oldSchema.columns.Count; i = i + 1) {
+            RecordColumn col = oldSchema.columns[i];
+            string low = CubeSqlParser.AsciiLower(col.name);
+            if (dropColLow.Length > 0 && low == dropColLow) {
+                continue;
+            }
+            string dstName = (renameOldLow.Length > 0 && low == renameOldLow) ? renameNew : col.name;
+            if (col.dataType == RecordDataType.Int32) { newSchema.AddInt32(dstName); }
+            else if (col.dataType == RecordDataType.Int64) { newSchema.AddInt64(dstName); }
+            else if (col.dataType == RecordDataType.Float32) { newSchema.AddFloat32(dstName); }
+            else if (col.dataType == RecordDataType.Float64) { newSchema.AddFloat64(dstName); }
+            else if (col.dataType == RecordDataType.Bool) { newSchema.AddBool(dstName); }
+            else if (col.dataType == RecordDataType.FixedStr && col.fixedLen > 0) { newSchema.AddFixedStr(dstName, col.fixedLen); }
+            else if (col.dataType == RecordDataType.Blob) { newSchema.AddBlob(dstName); }
+            else { newSchema.AddVarStr(dstName); }
+            srcColIdx.Add(i);
+        }
+        return newSchema;
+    }
+
+    private static RecordRow CopyRowBySchemaMap(
+        RecordRow srcRow, RecordSchema srcSchema, RecordSchema dstSchema, List<int> srcColIdx, ref bool anyNull) {
+        RecordRow dstRow = new RecordRow(dstSchema);
+        for (int dc = 0; dc < dstSchema.columns.Count; dc = dc + 1) {
+            RecordColumn sc = srcSchema.columns[srcColIdx[dc]];
+            RecordColumn dstCol = dstSchema.columns[dc];
+            if (srcRow.IsNullCol(sc.colIndex)) {
+                dstRow.SetNullCol(dstCol.colIndex, true);
+                anyNull = true;
+            } else {
+                dstRow.SetNullCol(dstCol.colIndex, false);
+                int dt = sc.dataType;
+                if (dt == RecordDataType.Int64) { dstRow.SetInt64Fast(dstCol, srcRow.GetInt64Fast(sc)); }
+                else if (dt == RecordDataType.Int32) { dstRow.SetInt32Fast(dstCol, srcRow.GetInt32Fast(sc)); }
+                else if (dt == RecordDataType.Float64) { dstRow.SetFloat64(dstCol.name, srcRow.GetFloat64(sc.name)); }
+                else if (dt == RecordDataType.Float32) { dstRow.SetFloat32(dstCol.name, srcRow.GetFloat32(sc.name)); }
+                else if (dt == RecordDataType.Bool) { dstRow.SetBool(dstCol.name, srcRow.GetBool(sc.name)); }
+                else if (dt == RecordDataType.Blob) { dstRow.SetBlob(dstCol.name, srcRow.GetBlob(sc.name)); }
+                else if (dt == RecordDataType.VarStr) { dstRow.SetVarStrFast(dstCol, srcRow.GetStr(sc.name)); }
+                else { dstRow.SetStrFast(dstCol, srcRow.GetStr(sc.name)); }
+            }
+        }
+        return dstRow;
+    }
+
+    private static void MigrateKvKey(ZanDatabase d, string oldKey, string newKey) {
+        if (d.kv == null) { return; }
+        string val = d.kv!.Get(oldKey);
+        if (val != null && val.Length > 0) {
+            d.kv!.Put(newKey, val);
+        } else {
+            d.kv!.Delete(newKey);
+        }
+        d.kv!.Delete(oldKey);
+    }
+
+    private void ReconcileDenseIdAfterRebuildLocked(RecordTable rt, string tableName, RecordSchema schema) {
+        ZanDatabase d = this.db!;
+        if (d.kv == null) { return; }
+        string denseRaw = d.kv!.Get("__sql_id_dense:" + tableName);
+        if (denseRaw != "1") { return; }
+        RecordColumn? idc = schema.FindColumn("id");
+        if (idc == null || (idc.dataType != RecordDataType.Int64 && idc.dataType != RecordDataType.Int32)) {
+            this.idDenseCache[tableName] = false;
+            d.kv!.Put("__sql_id_dense:" + tableName, "0");
+            return;
+        }
+        bool stillDense = true;
+        rt.ScanZeroAlloc((int physId, RecordRow row) => {
+            if (row.IsNullCol(idc.colIndex)) {
+                stillDense = false;
+                return false;
+            }
+            long act = idc.dataType == RecordDataType.Int64 ? row.GetInt64Fast(idc) : (long)row.GetInt32Fast(idc);
+            if (act != (long)physId) {
+                stillDense = false;
+                return false;
+            }
+            return true;
+        });
+        if (!stillDense) {
+            this.idDenseCache[tableName] = false;
+            d.kv!.Put("__sql_id_dense:" + tableName, "0");
+            rt.EnsurePagedIndex(idc.name, 8L * 1024L * 1024L);
+        }
+    }
+
+    private void RebuildTableIndexesFromMetaLocked(RecordTable rt, string tableName, RecordSchema schema) {
+        ZanDatabase d = this.db!;
+        if (d.kv == null) { return; }
+        bool isDense = d.kv!.Get("__sql_id_dense:" + tableName) == "1";
+
+        // 1. 主键首列索引（非 dense id 主键表）
+        string pkRaw = d.kv!.Get("__sql_pk:" + tableName);
+        if (pkRaw != null && pkRaw.Length > 0 && !isDense) {
+            List<string> pks = CubeSqlConnection.SplitCommaNonEmpty(pkRaw);
+            if (pks.Count > 0) {
+                RecordColumn? pk0 = schema.FindColumn(pks[0]);
+                if (pk0 != null) {
+                    if (pk0.dataType == RecordDataType.Int64 || pk0.dataType == RecordDataType.Int32) {
+                        rt.EnsurePagedIndex(pk0.name, 8L * 1024L * 1024L);
+                    } else if (pk0.dataType == RecordDataType.VarStr || pk0.dataType == RecordDataType.FixedStr) {
+                        rt.EnsureIndex(pk0.name);
+                    }
+                }
+            }
+        }
+
+        // 2. 列级 UNIQUE 索引
+        this.colMetaCache.Remove(tableName);
+        List<CubeSqlColMeta> metas = this.GetTableColMetaLocked(tableName);
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (!metas[i].isUnique) { continue; }
+            RecordColumn? uc = schema.FindColumn(metas[i].name);
+            if (uc != null) {
+                if (uc.dataType == RecordDataType.Int64 || uc.dataType == RecordDataType.Int32) {
+                    rt.EnsurePagedIndex(uc.name, 8L * 1024L * 1024L);
+                } else if (uc.dataType == RecordDataType.VarStr || uc.dataType == RecordDataType.FixedStr) {
+                    rt.EnsureIndex(uc.name);
+                }
+            }
+        }
+
+        // 3. 已注册的全表二级/复合索引（__sql_idx_reg:）
+        List<KvEntry> entries = new List<KvEntry>();
+        int n = d.kv!.ScanPrefix("__sql_idx_reg:", 0, entries);
+        string tblLow = CubeSqlParser.AsciiLower(tableName);
+        for (int i = 0; i < n && i < entries.Count; i = i + 1) {
+            List<string> f = entries[i].val.Split("\x1f");
+            if (f.Count < 3) { continue; }
+            if (CubeSqlParser.AsciiLower(f[0]) != tblLow) { continue; }
+            string kind = f[1];
+            if (kind != "full" && kind != "full_uniq") { continue; }
+            List<string> cols = CubeSqlConnection.SplitCommaNonEmpty(f[2]);
+            if (cols.Count >= 2) {
+                bool allOk = true;
+                string[] colArr = new string[cols.Count];
+                for (int ci = 0; ci < cols.Count; ci = ci + 1) {
+                    RecordColumn? rc = schema.FindColumn(cols[ci]);
+                    if (rc == null) { allOk = false; break; }
+                    colArr[ci] = rc.name;
+                }
+                if (allOk) {
+                    if (kind == "full_uniq") {
+                        rt.EnsureUniqueCompositeIndex(colArr);
+                    } else {
+                        rt.EnsureCompositeIndex(colArr);
+                    }
+                }
+            } else if (cols.Count == 1) {
+                RecordColumn? rc = schema.FindColumn(cols[0]);
+                if (rc != null) {
+                    if (rc.dataType == RecordDataType.Int64 || rc.dataType == RecordDataType.Int32) {
+                        rt.EnsurePagedIndex(rc.name, 8L * 1024L * 1024L);
+                    } else {
+                        rt.EnsureIndex(rc.name);
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== ALTER TABLE <old> RENAME TO <new> ====================
+
+    private void ExecAlterRenameTableLocked(string oldTable, string newTable) {
+        if (this.inTxn) {
+            this.lastError = "cannot ALTER TABLE from within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecAlterRenameTableCoreLocked(oldTable, newTable, true);
+            }
+        } else {
+            this.ExecAlterRenameTableCoreLocked(oldTable, newTable, false);
+        }
+    }
+
+    private void ExecAlterRenameTableCoreLocked(string oldTable, string newTable, bool holdingCommitLock) {
+        ZanDatabase d = this.db!;
+        d.CheckpointDbTxWalLocked();
+
+        if (!this.TableExistsInternalLocked(oldTable, holdingCommitLock)) {
+            this.lastError = "no such table: " + oldTable;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (newTable.Length == 0) {
+            this.lastError = "invalid target table name in ALTER TABLE RENAME TO";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (CubeSqlParser.AsciiLower(oldTable) == CubeSqlParser.AsciiLower(newTable) || this.TableExistsInternalLocked(newTable, holdingCommitLock)) {
+            this.lastError = "there is already another table or index with this name: " + newTable;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        RecordTable oldRt = this.RequireTableInternalLocked(oldTable, holdingCommitLock);
+        RecordSchema oldSchema = oldRt.Schema();
+        List<int> srcColIdx = new List<int>(oldSchema.columns.Count);
+        RecordSchema newSchema = CubeSqlConnection.BuildMappedSchema(oldSchema, "", "", "", srcColIdx);
+
+        List<RecordRow> newRows = new List<RecordRow>(oldRt.Count());
+        bool anyNull = false;
+        oldRt.ScanZeroAlloc((int _id, RecordRow row) => {
+            newRows.Add(CubeSqlConnection.CopyRowBySchemaMap(row, oldSchema, newSchema, srcColIdx, ref anyNull));
+            return true;
+        });
+
+        int effDur = this.GetEffectiveSharedDurModeLocked();
+        RecordTable newRt = d.GetRecordTableInternal(newTable, newSchema, effDur != RecordTable.DUR_SYNC);
+        newRt.SetDurability(effDur, 1024);
+        if (newRows.Count > 0) {
+            int _added = newRt.AddBulk(newRows);
+        }
+
+        if (d.kv != null) {
+            CubeSqlConnection.MigrateKvKey(d, "__sql_pk:" + oldTable, "__sql_pk:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_has_id:" + oldTable, "__sql_has_id:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_int_pk:" + oldTable, "__sql_int_pk:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_id_dense:" + oldTable, "__sql_id_dense:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_id_max:" + oldTable, "__sql_id_max:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_meta:" + oldTable, "__sql_meta:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_has_nulls:" + oldTable, "__sql_has_nulls:" + newTable);
+            if (anyNull) { d.kv!.Put("__sql_has_nulls:" + newTable, "1"); }
+            CubeSqlConnection.MigrateKvKey(d, "__sql_checks:" + oldTable, "__sql_checks:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_pidx:" + oldTable, "__sql_pidx:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_eidx:" + oldTable, "__sql_eidx:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_fks:" + oldTable, "__sql_fks:" + newTable);
+            CubeSqlConnection.MigrateKvKey(d, "__sql_fts5:" + CubeSqlParser.AsciiLower(oldTable), "__sql_fts5:" + CubeSqlParser.AsciiLower(newTable));
+            d.kv!.Delete("__sql_stat1:" + oldTable);
+            d.kv!.Delete("__sql_stat1:" + newTable);
+
+            string oldLow = CubeSqlParser.AsciiLower(oldTable);
+
+            // 更新索引注册表中指向 oldTable 的表名引用
+            List<KvEntry> idxEntries = new List<KvEntry>();
+            int idxCnt = d.kv!.ScanPrefix("__sql_idx_reg:", 0, idxEntries);
+            for (int i = 0; i < idxCnt && i < idxEntries.Count; i = i + 1) {
+                List<string> f = idxEntries[i].val.Split("\x1f");
+                if (f.Count >= 3 && CubeSqlParser.AsciiLower(f[0]) == oldLow) {
+                    string rebuilt = newTable;
+                    for (int j = 1; j < f.Count; j = j + 1) {
+                        rebuilt = rebuilt + "\x1f" + f[j];
+                    }
+                    d.kv!.Put(idxEntries[i].key, rebuilt);
+                }
+            }
+
+            // 更新其他表外键中引用 oldTable 的父表名
+            List<KvEntry> fkEntries = new List<KvEntry>();
+            int fkCnt = d.kv!.ScanPrefix("__sql_fks:", 0, fkEntries);
+            for (int i = 0; i < fkCnt && i < fkEntries.Count; i = i + 1) {
+                List<CubeSqlFkDef> fks = CubeSqlConnection.DecodeTableFks(fkEntries[i].val);
+                bool changed = false;
+                for (int j = 0; j < fks.Count; j = j + 1) {
+                    if (CubeSqlParser.AsciiLower(fks[j].parentTable) == oldLow) {
+                        fks[j].parentTable = newTable;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    d.kv!.Put(fkEntries[i].key, CubeSqlConnection.EncodeTableFks(fks));
+                }
+            }
+        }
+
+        this.ReconcileDenseIdAfterRebuildLocked(newRt, newTable, newSchema);
+        this.RebuildTableIndexesFromMetaLocked(newRt, newTable, newSchema);
+
+        d.DropRecordTable(oldTable);
+        this.ClearTableMetaCachesLocked(oldTable);
+        this.ClearTableMetaCachesLocked(newTable);
+        this.fkOutCache.Clear();
+        this.tableCache[newTable] = newRt;
+        this.planCache.Clear();
+        if (d.kv != null) {
+            d.kv!.Checkpoint();
+        }
+        this.BumpSharedWriteVersionLocked();
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    // ==================== ALTER TABLE <tbl> RENAME [COLUMN] <old> TO <new> ====================
+
+    private void ExecAlterRenameColumnLocked(string tableName, string oldCol, string newCol) {
+        if (this.inTxn) {
+            this.lastError = "cannot ALTER TABLE from within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecAlterRenameColumnCoreLocked(tableName, oldCol, newCol, true);
+            }
+        } else {
+            this.ExecAlterRenameColumnCoreLocked(tableName, oldCol, newCol, false);
+        }
+    }
+
+    private void ExecAlterRenameColumnCoreLocked(string tableName, string oldCol, string newCol, bool holdingCommitLock) {
+        ZanDatabase d = this.db!;
+        d.CheckpointDbTxWalLocked();
+
+        RecordTable oldRt = this.RequireTableInternalLocked(tableName, holdingCommitLock);
+        RecordSchema oldSchema = oldRt.Schema();
+        RecordColumn? srcCol = oldSchema.FindColumn(oldCol);
+        if (srcCol == null) {
+            this.lastError = "no such column: \"" + oldCol + "\"";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (newCol.Length == 0) {
+            this.lastError = "invalid new column name";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string oldColLow = CubeSqlParser.AsciiLower(srcCol.name);
+        string newColLow = CubeSqlParser.AsciiLower(newCol);
+        if (oldColLow != newColLow && oldSchema.FindColumn(newCol) != null) {
+            this.lastError = "duplicate column name: " + newCol;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        List<int> srcColIdx = new List<int>(oldSchema.columns.Count);
+        RecordSchema newSchema = CubeSqlConnection.BuildMappedSchema(oldSchema, "", oldColLow, newCol, srcColIdx);
+
+        List<RecordRow> newRows = new List<RecordRow>(oldRt.Count());
+        bool anyNull = false;
+        oldRt.ScanZeroAlloc((int _id, RecordRow row) => {
+            newRows.Add(CubeSqlConnection.CopyRowBySchemaMap(row, oldSchema, newSchema, srcColIdx, ref anyNull));
+            return true;
+        });
+
+        d.DropRecordTable(tableName);
+        int effDur = this.GetEffectiveSharedDurModeLocked();
+        RecordTable newRt = d.GetRecordTableInternal(tableName, newSchema, effDur != RecordTable.DUR_SYNC);
+        newRt.SetDurability(effDur, 1024);
+        if (newRows.Count > 0) {
+            int _added = newRt.AddBulk(newRows);
+        }
+
+        if (d.kv != null) {
+            // 1. 更新主键列列表 __sql_pk:
+            string pkRaw = d.kv!.Get("__sql_pk:" + tableName);
+            if (pkRaw != null && pkRaw.Length > 0) {
+                List<string> pks = CubeSqlConnection.SplitCommaNonEmpty(pkRaw);
+                bool pkChanged = false;
+                for (int i = 0; i < pks.Count; i = i + 1) {
+                    if (CubeSqlParser.AsciiLower(pks[i]) == oldColLow) {
+                        pks[i] = newCol;
+                        pkChanged = true;
+                    }
+                }
+                if (pkChanged) {
+                    d.kv!.Put("__sql_pk:" + tableName, CubeSqlConnection.JoinStringListComma(pks));
+                }
+            }
+
+            // 2. 更新单整数主键 __sql_int_pk: 与 idDense
+            string intPk = d.kv!.Get("__sql_int_pk:" + tableName);
+            if (intPk != null && intPk.Length > 0 && CubeSqlParser.AsciiLower(intPk) == oldColLow) {
+                d.kv!.Put("__sql_int_pk:" + tableName, newCol);
+                if (oldColLow == "id" && newColLow != "id") {
+                    d.kv!.Put("__sql_id_dense:" + tableName, "0");
+                }
+            }
+
+            // 3. 更新列元数据 __sql_meta:
+            List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(tableName);
+            bool metaChanged = false;
+            for (int i = 0; i < metas.Count; i = i + 1) {
+                if (CubeSqlParser.AsciiLower(metas[i].name) == oldColLow) {
+                    metas[i].name = newCol;
+                    metaChanged = true;
+                }
+            }
+            if (metaChanged) {
+                this.SaveTableColMetaLocked(tableName, metas);
+            }
+
+            // 4. 更新索引注册表 __sql_idx_reg:
+            string tblLow = CubeSqlParser.AsciiLower(tableName);
+            List<KvEntry> idxEntries = new List<KvEntry>();
+            int idxCnt = d.kv!.ScanPrefix("__sql_idx_reg:", 0, idxEntries);
+            for (int i = 0; i < idxCnt && i < idxEntries.Count; i = i + 1) {
+                List<string> f = idxEntries[i].val.Split("\x1f");
+                if (f.Count < 3 || CubeSqlParser.AsciiLower(f[0]) != tblLow) { continue; }
+                string kind = f[1];
+                if (kind == "full" || kind == "full_uniq") {
+                    List<string> icols = CubeSqlConnection.SplitCommaNonEmpty(f[2]);
+                    bool icChanged = false;
+                    for (int ci = 0; ci < icols.Count; ci = ci + 1) {
+                        if (CubeSqlParser.AsciiLower(icols[ci]) == oldColLow) {
+                            icols[ci] = newCol;
+                            icChanged = true;
+                        }
+                    }
+                    if (icChanged) {
+                        string rebuilt = f[0] + "\x1f" + kind + "\x1f" + CubeSqlConnection.JoinStringListComma(icols);
+                        for (int j = 3; j < f.Count; j = j + 1) { rebuilt = rebuilt + "\x1f" + f[j]; }
+                        d.kv!.Put(idxEntries[i].key, rebuilt);
+                    }
+                }
+            }
+
+            // 5. 更新部分索引列 __sql_pidx:
+            this.partialIdxCache.Remove(tableName);
+            List<CubePartialIndexMeta> pidxs = this.GetTablePartialIndexesLocked(tableName);
+            bool pidxChanged = false;
+            for (int i = 0; i < pidxs.Count; i = i + 1) {
+                for (int ci = 0; ci < pidxs[i].cols.Count; ci = ci + 1) {
+                    if (CubeSqlParser.AsciiLower(pidxs[i].cols[ci]) == oldColLow) {
+                        pidxs[i].cols[ci] = newCol;
+                        pidxChanged = true;
+                    }
+                }
+            }
+            if (pidxChanged) {
+                this.SaveTablePartialIndexesLocked(tableName, pidxs);
+            }
+
+            // 6. 更新本表与引用本表的外键列名 __sql_fks:
+            List<KvEntry> fkEntries = new List<KvEntry>();
+            int fkCnt = d.kv!.ScanPrefix("__sql_fks:", 0, fkEntries);
+            string fkPfx = "__sql_fks:";
+            for (int i = 0; i < fkCnt && i < fkEntries.Count; i = i + 1) {
+                string fkKey = fkEntries[i].key;
+                if (fkKey.Length <= fkPfx.Length) { continue; }
+                string fkTbl = fkKey.Substring(fkPfx.Length);
+                bool isSelf = CubeSqlParser.AsciiLower(fkTbl) == tblLow;
+                List<CubeSqlFkDef> fks = CubeSqlConnection.DecodeTableFks(fkEntries[i].val);
+                bool fkChanged = false;
+                for (int j = 0; j < fks.Count; j = j + 1) {
+                    if (isSelf) {
+                        for (int c = 0; c < fks[j].childCols.Count; c = c + 1) {
+                            if (CubeSqlParser.AsciiLower(fks[j].childCols[c]) == oldColLow) {
+                                fks[j].childCols[c] = newCol;
+                                fkChanged = true;
+                            }
+                        }
+                    }
+                    if (CubeSqlParser.AsciiLower(fks[j].parentTable) == tblLow) {
+                        for (int c = 0; c < fks[j].parentCols.Count; c = c + 1) {
+                            if (CubeSqlParser.AsciiLower(fks[j].parentCols[c]) == oldColLow) {
+                                fks[j].parentCols[c] = newCol;
+                                fkChanged = true;
+                            }
+                        }
+                    }
+                }
+                if (fkChanged) {
+                    d.kv!.Put(fkKey, CubeSqlConnection.EncodeTableFks(fks));
+                }
+            }
+
+            if (anyNull) { d.kv!.Put("__sql_has_nulls:" + tableName, "1"); }
+            d.kv!.Delete("__sql_stat1:" + tableName);
+        }
+
+        this.ReconcileDenseIdAfterRebuildLocked(newRt, tableName, newSchema);
+        this.RebuildTableIndexesFromMetaLocked(newRt, tableName, newSchema);
+
+        this.ClearTableMetaCachesLocked(tableName);
+        this.fkOutCache.Clear();
+        this.tableCache[tableName] = newRt;
+        this.planCache.Clear();
+        if (d.kv != null) {
+            d.kv!.Checkpoint();
+        }
+        this.BumpSharedWriteVersionLocked();
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    // ==================== ALTER TABLE <tbl> DROP [COLUMN] <col> ====================
+
+    private void ExecAlterDropColumnLocked(string tableName, string colName) {
+        if (this.inTxn) {
+            this.lastError = "cannot ALTER TABLE from within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecAlterDropColumnCoreLocked(tableName, colName, true);
+            }
+        } else {
+            this.ExecAlterDropColumnCoreLocked(tableName, colName, false);
+        }
+    }
+
+    private void ExecAlterDropColumnCoreLocked(string tableName, string colName, bool holdingCommitLock) {
+        ZanDatabase d = this.db!;
+        d.CheckpointDbTxWalLocked();
+
+        RecordTable oldRt = this.RequireTableInternalLocked(tableName, holdingCommitLock);
+        RecordSchema oldSchema = oldRt.Schema();
+        RecordColumn? targetCol = oldSchema.FindColumn(colName);
+        if (targetCol == null) {
+            this.lastError = "no such column: \"" + colName + "\"";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (oldSchema.columns.Count <= 1) {
+            this.lastError = "cannot drop column \"" + targetCol.name + "\": table must have at least one column";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        string colLow = CubeSqlParser.AsciiLower(targetCol.name);
+        string tblLow = CubeSqlParser.AsciiLower(tableName);
+
+        // 1. 禁止删除主键列
+        List<string> pkCols = this.GetTablePkColsLocked(tableName);
+        for (int i = 0; i < pkCols.Count; i = i + 1) {
+            if (CubeSqlParser.AsciiLower(pkCols[i]) == colLow) {
+                this.lastError = "cannot drop PRIMARY KEY column: " + targetCol.name;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+        }
+
+        // 2. 禁止删除 UNIQUE 列或被其他生成列引用的列
+        List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(tableName);
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (CubeSqlParser.AsciiLower(metas[i].name) == colLow && metas[i].isUnique) {
+                this.lastError = "cannot drop UNIQUE column: " + targetCol.name;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            if (metas[i].isGenerated && CubeSqlParser.AsciiLower(metas[i].name) != colLow) {
+                List<string> grefs = CubeSqlConnection.ExtractExprReferencedCols(metas[i].genExpr);
+                for (int r = 0; r < grefs.Count; r = r + 1) {
+                    if (grefs[r] == colLow) {
+                        this.lastError = "cannot drop column \"" + targetCol.name + "\": referenced by generated column " + metas[i].name;
+                        throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                    }
+                }
+            }
+        }
+
+        // 3. 禁止删除被索引引用的列（全表索引 / 复合索引 / 部分索引 / 表达式索引）
+        if (d.kv != null) {
+            List<KvEntry> idxEntries = new List<KvEntry>();
+            int idxCnt = d.kv!.ScanPrefix("__sql_idx_reg:", 0, idxEntries);
+            string ipfx = "__sql_idx_reg:";
+            for (int i = 0; i < idxCnt && i < idxEntries.Count; i = i + 1) {
+                List<string> f = idxEntries[i].val.Split("\x1f");
+                if (f.Count < 3 || CubeSqlParser.AsciiLower(f[0]) != tblLow) { continue; }
+                string kind = f[1];
+                string idxName = idxEntries[i].key.Length > ipfx.Length ? idxEntries[i].key.Substring(ipfx.Length) : "";
+                if (kind == "full" || kind == "full_uniq") {
+                    List<string> icols = CubeSqlConnection.SplitCommaNonEmpty(f[2]);
+                    for (int ci = 0; ci < icols.Count; ci = ci + 1) {
+                        if (CubeSqlParser.AsciiLower(icols[ci]) == colLow) {
+                            this.lastError = "cannot drop column \"" + targetCol.name + "\": indexed by " + idxName;
+                            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                        }
+                    }
+                }
+            }
+        }
+        List<CubePartialIndexMeta> pidxs = this.GetTablePartialIndexesLocked(tableName);
+        for (int i = 0; i < pidxs.Count; i = i + 1) {
+            for (int ci = 0; ci < pidxs[i].cols.Count; ci = ci + 1) {
+                if (CubeSqlParser.AsciiLower(pidxs[i].cols[ci]) == colLow) {
+                    this.lastError = "cannot drop column \"" + targetCol.name + "\": referenced by index " + pidxs[i].name;
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+            List<string> wrefs = CubeSqlConnection.ExtractExprReferencedCols(pidxs[i].whereSql);
+            for (int r = 0; r < wrefs.Count; r = r + 1) {
+                if (wrefs[r] == colLow) {
+                    this.lastError = "cannot drop column \"" + targetCol.name + "\": referenced by index " + pidxs[i].name;
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+        }
+        List<CubeExprIndexMeta> eidxs = this.GetTableExprIndexesLocked(tableName);
+        for (int i = 0; i < eidxs.Count; i = i + 1) {
+            for (int e = 0; e < eidxs[i].exprs.Count; e = e + 1) {
+                List<string> erefs = CubeSqlConnection.ExtractExprReferencedCols(eidxs[i].exprs[e]);
+                for (int r = 0; r < erefs.Count; r = r + 1) {
+                    if (erefs[r] == colLow) {
+                        this.lastError = "cannot drop column \"" + targetCol.name + "\": referenced by index " + eidxs[i].name;
+                        throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                    }
+                }
+            }
+            List<string> ewrefs = CubeSqlConnection.ExtractExprReferencedCols(eidxs[i].whereSql);
+            for (int r = 0; r < ewrefs.Count; r = r + 1) {
+                if (ewrefs[r] == colLow) {
+                    this.lastError = "cannot drop column \"" + targetCol.name + "\": referenced by index " + eidxs[i].name;
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+        }
+
+        // 4. 禁止删除被外键引用的列（出边或入边）
+        List<CubeSqlFkDef> outFks = this.GetTableFksLocked(tableName);
+        for (int i = 0; i < outFks.Count; i = i + 1) {
+            for (int c = 0; c < outFks[i].childCols.Count; c = c + 1) {
+                if (CubeSqlParser.AsciiLower(outFks[i].childCols[c]) == colLow) {
+                    this.lastError = "cannot drop column \"" + targetCol.name + "\": referenced by FOREIGN KEY";
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+        }
+        List<CubeSqlFkRef> inFks = this.GetIncomingFksLocked(tableName, holdingCommitLock);
+        for (int i = 0; i < inFks.Count; i = i + 1) {
+            List<string> pCols = inFks[i].fk.parentCols;
+            for (int c = 0; c < pCols.Count; c = c + 1) {
+                if (CubeSqlParser.AsciiLower(pCols[c]) == colLow) {
+                    this.lastError = "cannot drop column \"" + targetCol.name + "\": referenced by FOREIGN KEY";
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+        }
+
+        List<int> srcColIdx = new List<int>(oldSchema.columns.Count - 1);
+        RecordSchema newSchema = CubeSqlConnection.BuildMappedSchema(oldSchema, colLow, "", "", srcColIdx);
+
+        List<RecordRow> newRows = new List<RecordRow>(oldRt.Count());
+        bool anyNull = false;
+        oldRt.ScanZeroAlloc((int _id, RecordRow row) => {
+            newRows.Add(CubeSqlConnection.CopyRowBySchemaMap(row, oldSchema, newSchema, srcColIdx, ref anyNull));
+            return true;
+        });
+
+        d.DropRecordTable(tableName);
+        int effDur = this.GetEffectiveSharedDurModeLocked();
+        RecordTable newRt = d.GetRecordTableInternal(tableName, newSchema, effDur != RecordTable.DUR_SYNC);
+        newRt.SetDurability(effDur, 1024);
+        if (newRows.Count > 0) {
+            int _added = newRt.AddBulk(newRows);
+        }
+
+        // 从 __sql_meta: 移除已删除列
+        List<CubeSqlColMeta> keptMetas = new List<CubeSqlColMeta>(metas.Count);
+        bool anyInteresting = false;
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            if (CubeSqlParser.AsciiLower(metas[i].name) == colLow) { continue; }
+            keptMetas.Add(metas[i]);
+            if (metas[i].notNull || metas[i].isUnique || metas[i].hasDefault || metas[i].isGenerated) {
+                anyInteresting = true;
+            }
+        }
+        if (d.kv != null) {
+            if (anyInteresting) {
+                this.SaveTableColMetaLocked(tableName, keptMetas);
+            } else {
+                d.kv!.Delete("__sql_meta:" + tableName);
+            }
+            if (anyNull) {
+                d.kv!.Put("__sql_has_nulls:" + tableName, "1");
+            }
+            d.kv!.Delete("__sql_stat1:" + tableName);
+        }
+
+        this.ReconcileDenseIdAfterRebuildLocked(newRt, tableName, newSchema);
+        this.RebuildTableIndexesFromMetaLocked(newRt, tableName, newSchema);
+
+        this.ClearTableMetaCachesLocked(tableName);
+        this.tableCache[tableName] = newRt;
+        this.planCache.Clear();
+        if (d.kv != null) {
+            d.kv!.Checkpoint();
+        }
+        this.BumpSharedWriteVersionLocked();
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    // ==================== 模式自省 PRAGMAs ====================
+
+    private void AppendTableListFromConnLocked(CubeSqlConnection conn, string schemaName, string filterLow, DbResult res) {
+        ZanDatabase? d = conn.db;
+        if (d == null) { return; }
+        List<string> allTables = d.ListRecordTables();
+        CubeSharedDbEntry? se = conn.sharedEntry;
+        for (int i = 0; i < allTables.Count; i = i + 1) {
+            string tn = allTables[i];
+            if (conn.IsTableDroppedInTxLocked(tn)) { continue; }
+            if (se != null && se.IsTableHiddenFromConn(tn, conn.connId)) { continue; }
+            string tnLow = CubeSqlParser.AsciiLower(tn);
+            if (filterLow.Length > 0 && tnLow != filterLow) { continue; }
+
+            bool isFts5 = d.kv != null && d.kv!.Get("__sql_fts5:" + tnLow) != null && d.kv!.Get("__sql_fts5:" + tnLow).Length > 0;
+            string ttype = isFts5 ? "virtual" : "table";
+            int ncol = 0;
+            if (conn.TableExistsLocked(tn)) {
+                RecordTable rt = conn.RequireTableLocked(tn);
+                RecordSchema sc = rt.Schema();
+                ncol = sc.columns.Count;
+                if (sc.FindColumn("id") == null && d.kv != null && d.kv!.Get("__sql_has_id:" + tn) == "1") {
+                    ncol = ncol + 1;
+                }
+            }
+            List<DbCell> cells = new List<DbCell>(6);
+            List<string> texts = new List<string>(6);
+            DbCell c0 = new DbCell(); c0.kind = 2; cells.Add(c0); texts.Add(schemaName);
+            DbCell c1 = new DbCell(); c1.kind = 2; cells.Add(c1); texts.Add(tn);
+            DbCell c2 = new DbCell(); c2.kind = 2; cells.Add(c2); texts.Add(ttype);
+            DbCell c3 = new DbCell(); c3.kind = 1; c3.ival = (long)ncol; cells.Add(c3); texts.Add("");
+            DbCell c4 = new DbCell(); c4.kind = 1; c4.ival = 0L; cells.Add(c4); texts.Add("");
+            DbCell c5 = new DbCell(); c5.kind = 1; c5.ival = 0L; cells.Add(c5); texts.Add("");
+            res.AddRowCells(cells, texts);
+        }
+
+        // 视图（持久化视图 + 会话临时视图）
+        Dict<string, bool> seenViews = new Dict<string, bool>();
+        if (d.kv != null) {
+            List<KvEntry> ventries = new List<KvEntry>();
+            int vn = d.kv!.ScanPrefix("__sql_view:", 0, ventries);
+            string vpfx = "__sql_view:";
+            for (int vi = 0; vi < vn && vi < ventries.Count; vi = vi + 1) {
+                string vk = ventries[vi].key;
+                if (vk.Length <= vpfx.Length) { continue; }
+                string vname = vk.Substring(vpfx.Length);
+                string vnLow = CubeSqlParser.AsciiLower(vname);
+                seenViews[vnLow] = true;
+                if (filterLow.Length > 0 && vnLow != filterLow) { continue; }
+                List<DbCell> cells = new List<DbCell>(6);
+                List<string> texts = new List<string>(6);
+                DbCell c0 = new DbCell(); c0.kind = 2; cells.Add(c0); texts.Add(schemaName);
+                DbCell c1 = new DbCell(); c1.kind = 2; cells.Add(c1); texts.Add(vname);
+                DbCell c2 = new DbCell(); c2.kind = 2; cells.Add(c2); texts.Add("view");
+                DbCell c3 = new DbCell(); c3.kind = 1; c3.ival = 0L; cells.Add(c3); texts.Add("");
+                DbCell c4 = new DbCell(); c4.kind = 1; c4.ival = 0L; cells.Add(c4); texts.Add("");
+                DbCell c5 = new DbCell(); c5.kind = 1; c5.ival = 0L; cells.Add(c5); texts.Add("");
+                res.AddRowCells(cells, texts);
+            }
+        }
+        Dict<string, string>? tvm = conn.tempViews;
+        if (tvm != null && tvm.Count > 0) {
+            foreach (string vname in tvm) {
+                string vnLow = CubeSqlParser.AsciiLower(vname);
+                if (seenViews.ContainsKey(vnLow)) { continue; }
+                if (filterLow.Length > 0 && vnLow != filterLow) { continue; }
+                List<DbCell> cells = new List<DbCell>(6);
+                List<string> texts = new List<string>(6);
+                DbCell c0 = new DbCell(); c0.kind = 2; cells.Add(c0); texts.Add("temp");
+                DbCell c1 = new DbCell(); c1.kind = 2; cells.Add(c1); texts.Add(vname);
+                DbCell c2 = new DbCell(); c2.kind = 2; cells.Add(c2); texts.Add("view");
+                DbCell c3 = new DbCell(); c3.kind = 1; c3.ival = 0L; cells.Add(c3); texts.Add("");
+                DbCell c4 = new DbCell(); c4.kind = 1; c4.ival = 0L; cells.Add(c4); texts.Add("");
+                DbCell c5 = new DbCell(); c5.kind = 1; c5.ival = 0L; cells.Add(c5); texts.Add("");
+                res.AddRowCells(cells, texts);
+            }
+        }
+    }
+
+    internal DbResult QueryPragmaTableListLocked(string filterTbl) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(6);
+        res.AddColumnName("schema");
+        res.AddColumnName("name");
+        res.AddColumnName("type");
+        res.AddColumnName("ncol");
+        res.AddColumnName("wr");
+        res.AddColumnName("strict");
+
+        string filterLow = filterTbl != null ? CubeSqlParser.AsciiLower(filterTbl) : "";
+        this.AppendTableListFromConnLocked(this, "main", filterLow, res);
+
+        List<string>? order = this.attachedOrder;
+        Dict<string, CubeSqlConnection>? map = this.attachedDbs;
+        if (order != null && map != null) {
+            for (int i = 0; i < order.Count; i = i + 1) {
+                string sname = order[i];
+                string slow = CubeSqlParser.AsciiLower(sname);
+                CubeSqlConnection child;
+                if (map.TryGetValue(slow, out child)) {
+                    this.AppendTableListFromConnLocked(child, sname, filterLow, res);
+                }
+            }
+        }
+        return res;
+    }
+
+    internal DbResult QueryPragmaIndexListLocked(string tableName) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(5);
+        res.AddColumnName("seq");
+        res.AddColumnName("name");
+        res.AddColumnName("unique");
+        res.AddColumnName("origin");
+        res.AddColumnName("partial");
+
+        if (tableName == null || tableName.Length == 0 || this.db == null || this.db!.kv == null) {
+            return res;
+        }
+        string tblLow = CubeSqlParser.AsciiLower(tableName);
+        List<KvEntry> entries = new List<KvEntry>();
+        int n = this.db!.kv!.ScanPrefix("__sql_idx_reg:", 0, entries);
+        string ipfx = "__sql_idx_reg:";
+        List<CubePartialIndexMeta> pidxs = this.GetTablePartialIndexesLocked(tableName);
+        List<CubeExprIndexMeta> eidxs = this.GetTableExprIndexesLocked(tableName);
+
+        int seq = 0;
+        for (int i = 0; i < n && i < entries.Count; i = i + 1) {
+            string k = entries[i].key;
+            if (k.Length <= ipfx.Length) { continue; }
+            List<string> f = entries[i].val.Split("\x1f");
+            if (f.Count < 3) { continue; }
+            if (CubeSqlParser.AsciiLower(f[0]) != tblLow) { continue; }
+            string kind = f[1];
+            string regLow = k.Substring(ipfx.Length);
+            string idxName = regLow;
+            long isUniq = 0L;
+            long isPartial = 0L;
+            if (kind == "full") {
+                isUniq = 0L;
+                isPartial = 0L;
+            } else if (kind == "full_uniq") {
+                isUniq = 1L;
+                isPartial = 0L;
+            } else if (kind == "partial") {
+                idxName = f[2].Length > 0 ? f[2] : regLow;
+                isPartial = 1L;
+                for (int pi = 0; pi < pidxs.Count; pi = pi + 1) {
+                    if (CubeSqlParser.AsciiLower(pidxs[pi].name) == regLow) {
+                        isUniq = pidxs[pi].isUnique ? 1L : 0L;
+                        idxName = pidxs[pi].name;
+                        break;
+                    }
+                }
+            } else if (kind == "expr") {
+                idxName = f[2].Length > 0 ? f[2] : regLow;
+                for (int ei = 0; ei < eidxs.Count; ei = ei + 1) {
+                    if (CubeSqlParser.AsciiLower(eidxs[ei].name) == regLow) {
+                        isUniq = eidxs[ei].isUnique ? 1L : 0L;
+                        isPartial = eidxs[ei].whereSql.Length > 0 ? 1L : 0L;
+                        idxName = eidxs[ei].name;
+                        break;
+                    }
+                }
+            }
+            List<DbCell> cells = new List<DbCell>(5);
+            List<string> texts = new List<string>(5);
+            DbCell c0 = new DbCell(); c0.kind = 1; c0.ival = (long)seq; cells.Add(c0); texts.Add("");
+            DbCell c1 = new DbCell(); c1.kind = 2; cells.Add(c1); texts.Add(idxName);
+            DbCell c2 = new DbCell(); c2.kind = 1; c2.ival = isUniq; cells.Add(c2); texts.Add("");
+            DbCell c3 = new DbCell(); c3.kind = 2; cells.Add(c3); texts.Add("c");
+            DbCell c4 = new DbCell(); c4.kind = 1; c4.ival = isPartial; cells.Add(c4); texts.Add("");
+            res.AddRowCells(cells, texts);
+            seq = seq + 1;
+        }
+        return res;
+    }
+
+    private static void AppendIndexInfoRow(DbResult res, bool extended, int seqno, int cid, string colName) {
+        int ncols = extended ? 6 : 3;
+        List<DbCell> cells = new List<DbCell>(ncols);
+        List<string> texts = new List<string>(ncols);
+        DbCell c0 = new DbCell(); c0.kind = 1; c0.ival = (long)seqno; cells.Add(c0); texts.Add("");
+        DbCell c1 = new DbCell(); c1.kind = 1; c1.ival = (long)cid; cells.Add(c1); texts.Add("");
+        DbCell c2 = new DbCell(); c2.kind = 2; cells.Add(c2); texts.Add(colName);
+        if (extended) {
+            DbCell c3 = new DbCell(); c3.kind = 1; c3.ival = 0L; cells.Add(c3); texts.Add("");
+            DbCell c4 = new DbCell(); c4.kind = 2; cells.Add(c4); texts.Add("BINARY");
+            DbCell c5 = new DbCell(); c5.kind = 1; c5.ival = 1L; cells.Add(c5); texts.Add("");
+        }
+        res.AddRowCells(cells, texts);
+    }
+
+    internal DbResult QueryPragmaIndexInfoLocked(string indexName, bool extended) {
+        DbResult res = new DbResult();
+        if (extended) {
+            res.SetColumnCount(6);
+            res.AddColumnName("seqno");
+            res.AddColumnName("cid");
+            res.AddColumnName("name");
+            res.AddColumnName("desc");
+            res.AddColumnName("coll");
+            res.AddColumnName("key");
+        } else {
+            res.SetColumnCount(3);
+            res.AddColumnName("seqno");
+            res.AddColumnName("cid");
+            res.AddColumnName("name");
+        }
+        if (indexName == null || indexName.Length == 0 || this.db == null || this.db!.kv == null) {
+            return res;
+        }
+        string idxLow = CubeSqlParser.AsciiLower(indexName);
+        string reg = this.db!.kv!.Get("__sql_idx_reg:" + idxLow);
+        if (reg == null || reg.Length == 0) {
+            return res;
+        }
+        List<string> f = reg.Split("\x1f");
+        if (f.Count < 3) { return res; }
+        string tname = f[0];
+        string kind = f[1];
+        if (!this.TableExistsLocked(tname)) { return res; }
+        RecordTable rt = this.RequireTableLocked(tname);
+        RecordSchema schema = rt.Schema();
+        int cidBase = (schema.FindColumn("id") == null && this.db!.kv!.Get("__sql_has_id:" + tname) == "1") ? 1 : 0;
+
+        if (kind == "full" || kind == "full_uniq") {
+            List<string> cols = CubeSqlConnection.SplitCommaNonEmpty(f[2]);
+            for (int i = 0; i < cols.Count; i = i + 1) {
+                RecordColumn? rc = schema.FindColumn(cols[i]);
+                int cid = rc != null ? (rc.colIndex + cidBase) : -1;
+                string cname = rc != null ? rc.name : cols[i];
+                CubeSqlConnection.AppendIndexInfoRow(res, extended, i, cid, cname);
+            }
+            return res;
+        }
+        if (kind == "partial") {
+            List<CubePartialIndexMeta> pidxs = this.GetTablePartialIndexesLocked(tname);
+            for (int pi = 0; pi < pidxs.Count; pi = pi + 1) {
+                if (CubeSqlParser.AsciiLower(pidxs[pi].name) == idxLow) {
+                    for (int i = 0; i < pidxs[pi].cols.Count; i = i + 1) {
+                        RecordColumn? rc = schema.FindColumn(pidxs[pi].cols[i]);
+                        int cid = rc != null ? (rc.colIndex + cidBase) : -1;
+                        string cname = rc != null ? rc.name : pidxs[pi].cols[i];
+                        CubeSqlConnection.AppendIndexInfoRow(res, extended, i, cid, cname);
+                    }
+                    return res;
+                }
+            }
+            return res;
+        }
+        if (kind == "expr") {
+            List<CubeExprIndexMeta> eidxs = this.GetTableExprIndexesLocked(tname);
+            for (int ei = 0; ei < eidxs.Count; ei = ei + 1) {
+                if (CubeSqlParser.AsciiLower(eidxs[ei].name) == idxLow) {
+                    for (int i = 0; i < eidxs[ei].exprs.Count; i = i + 1) {
+                        CubeSqlConnection.AppendIndexInfoRow(res, extended, i, -2, "");
+                    }
+                    return res;
+                }
+            }
+        }
+        return res;
+    }
+}

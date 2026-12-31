@@ -462,6 +462,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 this.lastReturningResult = null;
                 return attachAff0;
             }
+            if (this.TryExecuteAlterEvolutionLocked(stmts[0])) { return 0; }
             if (this.TryExecuteFts5DdlLocked(stmts[0])) { return 0; }
             if (this.TryExecuteTriggerDdlLocked(stmts[0])) { return 0; }
             if (this.TryExecuteAdvancedDdlLocked(stmts[0])) { return 0; }
@@ -478,6 +479,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 affected = attachAff;
                 continue;
             }
+            if (this.TryExecuteAlterEvolutionLocked(stmts[i])) { continue; }
             if (this.TryExecuteFts5DdlLocked(stmts[i])) { continue; }
             if (this.TryExecuteTriggerDdlLocked(stmts[i])) { continue; }
             if (this.TryExecuteAdvancedDdlLocked(stmts[i])) { continue; }

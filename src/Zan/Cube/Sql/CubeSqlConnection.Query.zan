@@ -52,6 +52,18 @@ public partial class CubeSqlConnection {
             if (plan.pragmaName == "database_list") {
                 return this.QueryPragmaDatabaseListLocked();
             }
+            if (plan.pragmaName == "table_list") {
+                return this.QueryPragmaTableListLocked(plan.pragmaVal);
+            }
+            if (plan.pragmaName == "index_list") {
+                return this.QueryPragmaIndexListLocked(plan.pragmaVal);
+            }
+            if (plan.pragmaName == "index_info") {
+                return this.QueryPragmaIndexInfoLocked(plan.pragmaVal, false);
+            }
+            if (plan.pragmaName == "index_xinfo") {
+                return this.QueryPragmaIndexInfoLocked(plan.pragmaVal, true);
+            }
             this.ExecPragmaLocked(plan);
             DbResult pr = new DbResult();
             pr.SetColumnCount(1);

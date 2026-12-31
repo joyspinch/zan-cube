@@ -1,0 +1,228 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeAlterIntrospectTest;
+
+public class Program {
+    private static int passed = 0;
+    private static int failed = 0;
+
+    private static void Assert(bool cond, string msg) {
+        if (cond) {
+            Program.passed = Program.passed + 1;
+        } else {
+            Program.failed = Program.failed + 1;
+            Console.WriteLine("[FAIL] " + msg);
+        }
+    }
+
+    private static void AssertThrows(Action act, string msg) {
+        bool threw = false;
+        try {
+            act();
+        } catch (Exception _ex) {
+            threw = true;
+        }
+        Program.Assert(threw, msg);
+    }
+
+    public static int Main(string[] args) {
+        string dir = "/tmp/cube_r24_alter_introspect_" + Guid.New();
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/main.db";
+        string auxPath = dir + "/aux.db";
+
+        try {
+            // ===== 1. 建表、索引、视图、FTS5 虚表、外键并制造墓碑空洞 =====
+            CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+            try {
+                conn.Execute("PRAGMA foreign_keys = ON");
+                conn.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT NOT NULL, score REAL, temp_note TEXT, extra_tag TEXT)");
+                conn.Execute("CREATE TABLE orders (oid INTEGER PRIMARY KEY, uid INTEGER REFERENCES users(id), amount INTEGER)");
+                conn.Execute("CREATE TABLE solo (only_col INTEGER)");
+                conn.Execute("CREATE VIEW v_users AS SELECT id, name FROM users");
+                conn.Execute("CREATE VIRTUAL TABLE docs_fts USING fts5(title, body)");
+
+                conn.Execute("CREATE INDEX idx_users_name ON users(name)");
+                conn.Execute("CREATE UNIQUE INDEX idx_users_comp ON users(name, score)");
+                conn.Execute("CREATE INDEX idx_users_part ON users(score) WHERE score > 50");
+                conn.Execute("CREATE INDEX idx_users_expr ON users(LOWER(email))");
+
+                conn.Execute("INSERT INTO users (id, email, name, score, temp_note, extra_tag) VALUES (1, 'a@ex.com', 'Alice', 95.5, 'n1', 't1')");
+                conn.Execute("INSERT INTO users (id, email, name, score, temp_note, extra_tag) VALUES (2, 'b@ex.com', 'Bob', 60.0, NULL, 't2')");
+                conn.Execute("INSERT INTO users (id, email, name, score, temp_note, extra_tag) VALUES (3, 'c@ex.com', 'Carol', 88.0, 'n3', NULL)");
+                conn.Execute("DELETE FROM users WHERE id = 2");
+                conn.Execute("INSERT INTO orders (oid, uid, amount) VALUES (10, 1, 500), (11, 3, 700)");
+                conn.Execute("INSERT INTO solo (only_col) VALUES (42)");
+                conn.Execute("INSERT INTO docs_fts (title, body) VALUES ('hello', 'world')");
+
+                // ===== 2. PRAGMA table_list / index_list / index_info / index_xinfo =====
+                DbResult tlAll = conn.Query("PRAGMA table_list");
+                bool sawUsers = false;
+                bool sawView = false;
+                bool sawFts = false;
+                for (int r = 0; r < tlAll.RowCount(); r = r + 1) {
+                    string sc = tlAll.GetString(r, 0);
+                    string nm = tlAll.GetString(r, 1);
+                    string tp = tlAll.GetString(r, 2);
+                    long nc = tlAll.GetInt(r, 3);
+                    if (sc == "main" && nm == "users" && tp == "table" && nc == 6L) { sawUsers = true; }
+                    if (sc == "main" && nm == "v_users" && tp == "view") { sawView = true; }
+                    if (sc == "main" && nm == "docs_fts" && tp == "virtual") { sawFts = true; }
+                }
+                Program.Assert(sawUsers, "PRAGMA table_list should include users table with ncol=6");
+                Program.Assert(sawView, "PRAGMA table_list should include v_users view");
+                Program.Assert(sawFts, "PRAGMA table_list should include docs_fts virtual table");
+
+                DbResult tlOne = conn.Query("PRAGMA table_list(users)");
+                Program.Assert(tlOne.RowCount() == 1 && tlOne.GetString(0, 1) == "users" && tlOne.GetInt(0, 3) == 6L, "PRAGMA table_list(users) filtered");
+
+                DbResult il = conn.Query("PRAGMA index_list(users)");
+                Program.Assert(il.RowCount() == 4, "PRAGMA index_list(users) should list 4 indexes, got " + Convert.ToString(il.RowCount()));
+                bool seenIdxName = false;
+                bool seenIdxComp = false;
+                bool seenIdxPart = false;
+                bool seenIdxExpr = false;
+                for (int r = 0; r < il.RowCount(); r = r + 1) {
+                    string iname = il.GetString(r, 1);
+                    long uniq = il.GetInt(r, 2);
+                    string orig = il.GetString(r, 3);
+                    long part = il.GetInt(r, 4);
+                    if (iname == "idx_users_name" && uniq == 0L && orig == "c" && part == 0L) { seenIdxName = true; }
+                    if (iname == "idx_users_comp" && uniq == 1L && orig == "c" && part == 0L) { seenIdxComp = true; }
+                    if (iname == "idx_users_part" && uniq == 0L && orig == "c" && part == 1L) { seenIdxPart = true; }
+                    if (iname == "idx_users_expr" && uniq == 0L && orig == "c" && part == 0L) { seenIdxExpr = true; }
+                }
+                Program.Assert(seenIdxName, "index_list should report single non-unique index");
+                Program.Assert(seenIdxComp, "index_list should report composite unique index");
+                Program.Assert(seenIdxPart, "index_list should report partial index");
+                Program.Assert(seenIdxExpr, "index_list should report expression index");
+
+                DbResult iiComp = conn.Query("PRAGMA index_info(idx_users_comp)");
+                Program.Assert(iiComp.RowCount() == 2, "index_info(idx_users_comp) should have 2 columns");
+                Program.Assert(iiComp.GetInt(0, 0) == 0L && iiComp.GetInt(0, 1) == 2L && iiComp.GetString(0, 2) == "name", "index_info comp col0");
+                Program.Assert(iiComp.GetInt(1, 0) == 1L && iiComp.GetInt(1, 1) == 3L && iiComp.GetString(1, 2) == "score", "index_info comp col1");
+
+                DbResult ixComp = conn.Query("PRAGMA index_xinfo(idx_users_comp)");
+                Program.Assert(ixComp.RowCount() == 2 && ixComp.ColumnCount() == 6, "index_xinfo(idx_users_comp) shape");
+                Program.Assert(ixComp.GetInt(0, 3) == 0L && ixComp.GetString(0, 4) == "BINARY" && ixComp.GetInt(0, 5) == 1L, "index_xinfo comp metadata");
+
+                DbResult iiExpr = conn.Query("PRAGMA index_info(idx_users_expr)");
+                Program.Assert(iiExpr.RowCount() == 1 && iiExpr.GetInt(0, 1) == -2L && iiExpr.GetString(0, 2) == "", "index_info(expr) cid=-2");
+
+                DbResult iiPart = conn.Query("PRAGMA index_info(idx_users_part)");
+                Program.Assert(iiPart.RowCount() == 1 && iiPart.GetString(0, 2) == "score", "index_info(partial) col=score");
+
+                // ===== 3. 错误守卫测试 =====
+                conn.Execute("BEGIN");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users RENAME TO members"); }, "ALTER RENAME TO inside txn must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users RENAME COLUMN name TO full_name"); }, "ALTER RENAME COLUMN inside txn must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users DROP COLUMN temp_note"); }, "ALTER DROP COLUMN inside txn must fail");
+                conn.Execute("ROLLBACK");
+
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE missing_tbl RENAME TO x"); }, "RENAME TO missing table must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users RENAME TO orders"); }, "RENAME TO existing table must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users RENAME COLUMN nope TO y"); }, "RENAME missing column must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users RENAME COLUMN name TO email"); }, "RENAME to duplicate column must fail");
+
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users DROP COLUMN id"); }, "DROP PK column must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users DROP COLUMN email"); }, "DROP UNIQUE/expr-indexed column must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users DROP COLUMN name"); }, "DROP indexed column must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE users DROP COLUMN score"); }, "DROP composite/partial-indexed column must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE orders DROP COLUMN uid"); }, "DROP FK child column must fail");
+                Program.AssertThrows(() => { conn.Execute("ALTER TABLE solo DROP COLUMN only_col"); }, "DROP last remaining column must fail");
+
+                // ===== 4. ALTER TABLE users RENAME TO members =====
+                conn.Execute("ALTER TABLE users RENAME TO members");
+                Program.AssertThrows(() => { conn.Query("SELECT * FROM users"); }, "old table name users should no longer exist");
+                DbResult mRows = conn.Query("SELECT id, name, temp_note FROM members ORDER BY id");
+                Program.Assert(mRows.RowCount() == 2, "members should have 2 active rows after RENAME TO");
+                Program.Assert(mRows.GetInt(0, 0) == 1L && mRows.GetString(0, 1) == "Alice" && mRows.GetString(0, 2) == "n1", "members row 1 preserved");
+                Program.Assert(mRows.GetInt(1, 0) == 3L && mRows.GetString(1, 1) == "Carol" && mRows.GetString(1, 2) == "n3", "members row 3 preserved");
+
+                // 墓碑压缩后 id=3 的点查仍必须精确命中（idDense 正确降级并重建主键索引）
+                Program.Assert(conn.ExecuteScalar("SELECT name FROM members WHERE id = 3") == "Carol", "PK lookup id=3 after tombstone compaction");
+                Program.Assert(conn.ExecuteScalar("SELECT id FROM members WHERE name = 'Carol'") == "3", "secondary index lookup after RENAME TO");
+                Program.AssertThrows(() => {
+                    conn.Execute("INSERT INTO members (id, email, name, score, temp_note, extra_tag) VALUES (4, 'a@ex.com', 'Dup', 10.0, NULL, NULL)");
+                }, "UNIQUE constraint preserved after RENAME TO");
+
+                DbResult fkList = conn.Query("PRAGMA foreign_key_list(orders)");
+                Program.Assert(fkList.RowCount() == 1 && fkList.GetString(0, 2) == "members", "FK parent table updated to members");
+
+                DbResult ilMembers = conn.Query("PRAGMA index_list(members)");
+                Program.Assert(ilMembers.RowCount() == 4, "all 4 indexes migrated to members");
+
+                // ===== 5. ALTER TABLE members RENAME [COLUMN] =====
+                conn.Execute("ALTER TABLE members RENAME COLUMN name TO full_name");
+                conn.Execute("ALTER TABLE members RENAME score TO rating");
+                Program.Assert(conn.ExecuteScalar("SELECT full_name FROM members WHERE id = 1") == "Alice", "RENAME COLUMN data readable");
+                Program.Assert(conn.ExecuteScalar("SELECT id FROM members WHERE full_name = 'Carol'") == "3", "index on renamed column works");
+                Program.Assert(conn.ExecuteScalar("SELECT rating FROM members WHERE id = 3") == "88", "RENAME without COLUMN keyword works");
+
+                DbResult iiRenamed = conn.Query("PRAGMA index_info(idx_users_name)");
+                Program.Assert(iiRenamed.RowCount() == 1 && iiRenamed.GetString(0, 2) == "full_name", "index_info reflects renamed column");
+                DbResult iiCompRen = conn.Query("PRAGMA index_info(idx_users_comp)");
+                Program.Assert(iiCompRen.RowCount() == 2 && iiCompRen.GetString(0, 2) == "full_name" && iiCompRen.GetString(1, 2) == "rating", "composite index_info reflects renamed columns");
+
+                // ===== 6. ALTER TABLE members DROP [COLUMN] =====
+                conn.Execute("ALTER TABLE members DROP COLUMN temp_note");
+                conn.Execute("ALTER TABLE members DROP extra_tag");
+                DbResult tiAfterDrop = conn.Query("PRAGMA table_info(members)");
+                Program.Assert(tiAfterDrop.RowCount() == 4, "members should have 4 columns after 2 drops");
+                Program.Assert(tiAfterDrop.GetString(0, 1) == "id" && tiAfterDrop.GetString(1, 1) == "email" && tiAfterDrop.GetString(2, 1) == "full_name" && tiAfterDrop.GetString(3, 1) == "rating", "remaining column order preserved");
+                Program.Assert(conn.ExecuteScalar("SELECT full_name FROM members WHERE id = 3") == "Carol", "data intact after DROP COLUMN");
+
+                // ===== 7. ATTACH 库上的 ALTER TABLE + PRAGMA table_list 跨库自省 =====
+                conn.Execute("ATTACH DATABASE '" + auxPath + "' AS aux");
+                conn.Execute("CREATE TABLE aux.logs (id INTEGER PRIMARY KEY, msg TEXT, scratch TEXT)");
+                conn.Execute("INSERT INTO aux.logs (id, msg, scratch) VALUES (1, 'boot', 'tmp')");
+                conn.Execute("ALTER TABLE aux.logs RENAME COLUMN msg TO message");
+                conn.Execute("ALTER TABLE aux.logs DROP COLUMN scratch");
+                conn.Execute("ALTER TABLE aux.logs RENAME TO events");
+                Program.Assert(conn.ExecuteScalar("SELECT message FROM aux.events WHERE id = 1") == "boot", "ALTER TABLE on attached DB works");
+
+                DbResult tlWithAux = conn.Query("PRAGMA table_list");
+                bool sawAuxEvents = false;
+                for (int r = 0; r < tlWithAux.RowCount(); r = r + 1) {
+                    if (tlWithAux.GetString(r, 0) == "aux" && tlWithAux.GetString(r, 1) == "events" && tlWithAux.GetInt(r, 3) == 2L) {
+                        sawAuxEvents = true;
+                    }
+                }
+                Program.Assert(sawAuxEvents, "PRAGMA table_list includes attached DB table");
+                conn.Execute("DETACH DATABASE aux");
+
+                DbResult ic = conn.Query("PRAGMA integrity_check");
+                Program.Assert(ic.RowCount() == 1 && ic.GetString(0, 0) == "ok", "PRAGMA integrity_check ok before reopen");
+            } finally {
+                conn.Close();
+            }
+
+            // ===== 8. 冷重启持久化验证 =====
+            CubeSqlConnection conn2 = CubeSqlConnection.Open(dbPath);
+            try {
+                Program.Assert(conn2.ExecuteScalar("SELECT COUNT(*) FROM members") == "2", "reopen: members row count = 2");
+                Program.Assert(conn2.ExecuteScalar("SELECT full_name FROM members WHERE id = 3") == "Carol", "reopen: id=3 lookup works");
+                DbResult ti2 = conn2.Query("PRAGMA table_info(members)");
+                Program.Assert(ti2.RowCount() == 4 && ti2.GetString(2, 1) == "full_name" && ti2.GetString(3, 1) == "rating", "reopen: schema persisted");
+                DbResult il2 = conn2.Query("PRAGMA index_list(members)");
+                Program.Assert(il2.RowCount() == 4, "reopen: 4 indexes persisted");
+                DbResult ii2 = conn2.Query("PRAGMA index_info(idx_users_comp)");
+                Program.Assert(ii2.RowCount() == 2 && ii2.GetString(0, 2) == "full_name" && ii2.GetString(1, 2) == "rating", "reopen: composite index columns persisted");
+                DbResult ic2 = conn2.Query("PRAGMA integrity_check");
+                Program.Assert(ic2.RowCount() == 1 && ic2.GetString(0, 0) == "ok", "reopen: PRAGMA integrity_check ok");
+            } finally {
+                conn2.Close();
+            }
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+
+        Console.WriteLine("cube_alter_introspect: passed=" + Convert.ToString(Program.passed) + " failed=" + Convert.ToString(Program.failed));
+        return Program.failed == 0 ? 0 : 1;
+    }
+}
