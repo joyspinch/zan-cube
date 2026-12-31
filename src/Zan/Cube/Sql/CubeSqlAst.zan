@@ -8,6 +8,9 @@ public class CubeSqlVal {
     public static const int KIND_DOUBLE = 2;
     public static const int KIND_TEXT = 3;
     public static const int KIND_PARAM = 4;
+    public static const int KIND_CURRENT_DATE = 5;
+    public static const int KIND_CURRENT_TIME = 6;
+    public static const int KIND_CURRENT_TIMESTAMP = 7;
 
     public int kind;
     public long ival;
@@ -54,6 +57,22 @@ public class CubeSqlVal {
         x.paramIdx = idx;
         return x;
     }
+
+    public static CubeSqlVal CurrentDateVal() {
+        CubeSqlVal x = new CubeSqlVal();
+        x.kind = CubeSqlVal.KIND_CURRENT_DATE;
+        return x;
+    }
+
+    public static CubeSqlVal CurrentTimeVal() {
+        CubeSqlVal x = new CubeSqlVal();
+        x.kind = CubeSqlVal.KIND_CURRENT_TIME;
+        return x;
+    }
+
+    public static CubeSqlVal CurrentTimestampVal() {
+        CubeSqlVal x = new CubeSqlVal();
+        x.kind = CubeSqlVal.KIND_CURRENT_TIMESTAMP;
+        return x;
+    }
 }
-
-

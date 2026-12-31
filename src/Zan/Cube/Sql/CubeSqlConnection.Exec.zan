@@ -50,6 +50,9 @@ public partial class CubeSqlConnection {
         if (v!.kind == CubeSqlVal.KIND_TEXT) { return v!.sval; }
         if (v!.kind == CubeSqlVal.KIND_INT) { return Convert.ToString(v!.ival); }
         if (v!.kind == CubeSqlVal.KIND_DOUBLE) { return Convert.ToString(v!.dval); }
+        if (v!.kind == CubeSqlVal.KIND_CURRENT_DATE) { return CubeSqlDateTime.CurrentDateUtc(); }
+        if (v!.kind == CubeSqlVal.KIND_CURRENT_TIME) { return CubeSqlDateTime.CurrentTimeUtc(); }
+        if (v!.kind == CubeSqlVal.KIND_CURRENT_TIMESTAMP) { return CubeSqlDateTime.CurrentTimestampUtc(); }
         return "";
     }
 
@@ -759,10 +762,16 @@ public partial class CubeSqlConnection {
             long bv = m.defaultKind == CubeSqlVal.KIND_INT ? m.defaultInt : 0L;
             row.SetBoolFast(col, bv != 0L);
         } else if (dt == RecordDataType.VarStr) {
-            string sv = m.defaultKind == CubeSqlVal.KIND_TEXT ? m.defaultText : (m.defaultKind == CubeSqlVal.KIND_INT ? Convert.ToString(m.defaultInt) : Convert.ToString(m.defaultDouble));
+            string sv = m.defaultKind == CubeSqlVal.KIND_CURRENT_TIMESTAMP ? CubeSqlDateTime.CurrentTimestampUtc()
+                : (m.defaultKind == CubeSqlVal.KIND_CURRENT_DATE ? CubeSqlDateTime.CurrentDateUtc()
+                : (m.defaultKind == CubeSqlVal.KIND_CURRENT_TIME ? CubeSqlDateTime.CurrentTimeUtc()
+                : (m.defaultKind == CubeSqlVal.KIND_TEXT ? m.defaultText : (m.defaultKind == CubeSqlVal.KIND_INT ? Convert.ToString(m.defaultInt) : Convert.ToString(m.defaultDouble)))));
             row.SetVarStrFast(col, sv);
         } else {
-            string sv = m.defaultKind == CubeSqlVal.KIND_TEXT ? m.defaultText : (m.defaultKind == CubeSqlVal.KIND_INT ? Convert.ToString(m.defaultInt) : Convert.ToString(m.defaultDouble));
+            string sv = m.defaultKind == CubeSqlVal.KIND_CURRENT_TIMESTAMP ? CubeSqlDateTime.CurrentTimestampUtc()
+                : (m.defaultKind == CubeSqlVal.KIND_CURRENT_DATE ? CubeSqlDateTime.CurrentDateUtc()
+                : (m.defaultKind == CubeSqlVal.KIND_CURRENT_TIME ? CubeSqlDateTime.CurrentTimeUtc()
+                : (m.defaultKind == CubeSqlVal.KIND_TEXT ? m.defaultText : (m.defaultKind == CubeSqlVal.KIND_INT ? Convert.ToString(m.defaultInt) : Convert.ToString(m.defaultDouble)))));
             row.SetStrFast(col, sv);
         }
     }

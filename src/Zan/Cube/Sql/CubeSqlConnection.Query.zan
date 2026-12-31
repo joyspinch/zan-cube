@@ -499,6 +499,9 @@ public partial class CubeSqlConnection {
                 if (cm.defaultKind == CubeSqlVal.KIND_INT) { dfStr = Convert.ToString(cm.defaultInt); }
                 else if (cm.defaultKind == CubeSqlVal.KIND_DOUBLE) { dfStr = Convert.ToString(cm.defaultDouble); }
                 else if (cm.defaultKind == CubeSqlVal.KIND_TEXT) { dfStr = cm.defaultText; }
+                else if (cm.defaultKind == CubeSqlVal.KIND_CURRENT_DATE) { dfStr = "CURRENT_DATE"; }
+                else if (cm.defaultKind == CubeSqlVal.KIND_CURRENT_TIME) { dfStr = "CURRENT_TIME"; }
+                else if (cm.defaultKind == CubeSqlVal.KIND_CURRENT_TIMESTAMP) { dfStr = "CURRENT_TIMESTAMP"; }
             }
             List<string> r = new List<string>(6);
             r.Add(Convert.ToString(cid));
@@ -552,6 +555,9 @@ public partial class CubeSqlConnection {
                 if (cm.defaultKind == CubeSqlVal.KIND_INT) { dfStr = Convert.ToString(cm.defaultInt); }
                 else if (cm.defaultKind == CubeSqlVal.KIND_DOUBLE) { dfStr = Convert.ToString(cm.defaultDouble); }
                 else if (cm.defaultKind == CubeSqlVal.KIND_TEXT) { dfStr = cm.defaultText; }
+                else if (cm.defaultKind == CubeSqlVal.KIND_CURRENT_DATE) { dfStr = "CURRENT_DATE"; }
+                else if (cm.defaultKind == CubeSqlVal.KIND_CURRENT_TIME) { dfStr = "CURRENT_TIME"; }
+                else if (cm.defaultKind == CubeSqlVal.KIND_CURRENT_TIMESTAMP) { dfStr = "CURRENT_TIMESTAMP"; }
             }
             string hidStr = "0";
             if (cm != null && cm.isGenerated) {

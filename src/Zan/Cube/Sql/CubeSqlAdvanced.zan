@@ -442,6 +442,9 @@ internal static class CubeSqlAdvanced {
             if (tk.upper == "NULL") { return CubeSqlAdvanced.NULL_SENTINEL; }
             if (tk.upper == "TRUE") { return "1"; }
             if (tk.upper == "FALSE") { return "0"; }
+            if (tk.upper == "CURRENT_DATE") { return CubeSqlDateTime.CurrentDateUtc(); }
+            if (tk.upper == "CURRENT_TIME") { return CubeSqlDateTime.CurrentTimeUtc(); }
+            if (tk.upper == "CURRENT_TIMESTAMP") { return CubeSqlDateTime.CurrentTimestampUtc(); }
             double d = 0.0;
             if (CubeSqlAdvanced.TryParseDouble(tk.text, out d)) { return tk.text; }
             int ci = tbl.FindCol(tk.text);
@@ -634,6 +637,10 @@ internal static class CubeSqlAdvanced {
             string jsonOut = "";
             if (CubeSqlJson.TryEvalScalarFunc(fn, args, tbl, row, out jsonOut)) {
                 return jsonOut;
+            }
+            string dtOut = "";
+            if (CubeSqlDateTime.TryEvalScalarFunc(fn, args, tbl, row, out dtOut)) {
+                return dtOut;
             }
         }
 
@@ -936,7 +943,11 @@ internal static class CubeSqlAdvanced {
         if (u.IndexOf("COALESCE(") >= 0 || u.IndexOf("IFNULL(") >= 0 || u.IndexOf("ABS(") >= 0
             || u.IndexOf("LOWER(") >= 0 || u.IndexOf("UPPER(") >= 0 || u.IndexOf("TRIM(") >= 0 || u.IndexOf("LENGTH(") >= 0
             || u.IndexOf("SUBSTR(") >= 0 || u.IndexOf("ROUND(") >= 0 || u.IndexOf("||") >= 0
-            || u.IndexOf("JSON(") >= 0 || u.IndexOf("JSON_") >= 0 || u.IndexOf("->") >= 0) { return true; }
+            || u.IndexOf("JSON(") >= 0 || u.IndexOf("JSON_") >= 0 || u.IndexOf("->") >= 0
+            || u.IndexOf("DATE(") >= 0 || u.IndexOf("TIME(") >= 0 || u.IndexOf("DATETIME(") >= 0
+            || u.IndexOf("JULIANDAY(") >= 0 || u.IndexOf("UNIXEPOCH(") >= 0
+            || u.IndexOf("STRFTIME(") >= 0 || u.IndexOf("TIMEDIFF(") >= 0
+            || u.IndexOf("CURRENT_DATE") >= 0 || u.IndexOf("CURRENT_TIME") >= 0) { return true; }
         int gb = u.IndexOf("GROUP BY ");
         if (gb >= 0) {
             // 多列 GROUP BY 检测

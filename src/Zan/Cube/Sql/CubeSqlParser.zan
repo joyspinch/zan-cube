@@ -1452,6 +1452,15 @@ public class CubeSqlParser {
         if (this.MatchKw("NULL")) {
             return CubeSqlVal.NullVal();
         }
+        if (this.MatchKw("CURRENT_DATE")) {
+            return CubeSqlVal.CurrentDateVal();
+        }
+        if (this.MatchKw("CURRENT_TIME")) {
+            return CubeSqlVal.CurrentTimeVal();
+        }
+        if (this.MatchKw("CURRENT_TIMESTAMP")) {
+            return CubeSqlVal.CurrentTimestampVal();
+        }
         if (this.MatchKw("TRUE")) {
             return CubeSqlVal.IntVal(1L);
         }

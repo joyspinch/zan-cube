@@ -1,0 +1,175 @@
+using System;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeDateTimeTest;
+
+class Program {
+    static int failures = 0;
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + label);
+            Program.failures = Program.failures + 1;
+        }
+    }
+
+    static void CheckEq(string actual, string expected, string label) {
+        if (actual != expected) {
+            Console.WriteLine("FAIL: " + label + " (got='" + actual + "', expected='" + expected + "')");
+            Program.failures = Program.failures + 1;
+        }
+    }
+
+    static string QueryStr(CubeSqlConnection conn, string sql) {
+        DbResult r = conn.Query(sql);
+        if (r.RowCount() == 0 || r.ColumnCount() == 0) { return "<EMPTY>"; }
+        if (r.IsNull(0, 0)) { return "<NULL>"; }
+        return r.GetString(0, 0);
+    }
+
+    static void Main(string[] args) {
+        string dir = "/tmp/cube_r21_datetime_test";
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/datetime.cube";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            // 1. Basic date / time / datetime parsing (ISO-8601, T separator, timezone offset, time-only)
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-02-29 14:30:45')"), "2024-02-29", "date leap year");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT time('2024-02-29 14:30:45')"), "14:30:45", "time basic");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-02-29T14:30:45Z')"), "2024-02-29 14:30:45", "datetime T Z");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-03-01T02:30:00+08:00')"), "2024-02-29 18:30:00", "datetime tz +08:00");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-02-29T22:00:00-05:00')"), "2024-03-01 03:00:00", "datetime tz -05:00");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('12:34:56')"), "2000-01-01 12:34:56", "time-only defaults to 2000-01-01");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT time('12:34:56.789', 'subsec')"), "12:34:56.789", "time subsec");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-06-15 08:09:10.05', 'subsec')"), "2024-06-15 08:09:10.050", "datetime subsec");
+
+            // Invalid inputs & NULL propagation -> SQL NULL
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2023-02-29')"), "<NULL>", "invalid non-leap Feb 29 -> NULL");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('not-a-date')"), "<NULL>", "invalid text -> NULL");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime(NULL)"), "<NULL>", "NULL input -> NULL");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-01-01', 'bad modifier')"), "<NULL>", "unknown modifier -> NULL");
+
+            // 2. julianday() & unixepoch() & auto modifier
+            Program.CheckEq(Program.QueryStr(conn, "SELECT julianday('2000-01-01 12:00:00')"), "2451545", "julianday J2000");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT julianday('2000-01-01')"), "2451544.5", "julianday midnight");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime(2451545.0)"), "2000-01-01 12:00:00", "datetime from julianday");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT unixepoch('1970-01-01 00:00:00')"), "0", "unixepoch 1970");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT unixepoch('2024-01-01 00:00:00')"), "1704067200", "unixepoch 2024");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT unixepoch('2024-01-01 00:00:00.250', 'subsec')"), "1704067200.25", "unixepoch subsec");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime(1704067200, 'unixepoch')"), "2024-01-01 00:00:00", "datetime from unixepoch");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime(1704067200, 'auto')"), "2024-01-01 00:00:00", "datetime auto unixepoch");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime(2451545.0, 'auto')"), "2000-01-01 12:00:00", "datetime auto julianday");
+
+            // 3. Modifiers: arithmetic, start of *, weekday, ceiling/floor, shift modifiers, localtime/utc roundtrip
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-01-15', 'start of month', '+1 month', '-1 day')"), "2024-01-31", "last day of month");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-02-15', 'start of month', '+1 month', '-1 day')"), "2024-02-29", "last day of leap Feb");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-07-20 15:45:30', 'start of year')"), "2024-01-01 00:00:00", "start of year");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-07-20 15:45:30', 'start of day', '+2 hours', '+30 minutes')"), "2024-07-20 02:30:00", "start of day +2h30m");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-01-01', 'weekday 0')"), "2024-01-07", "weekday 0 (next Sunday from Mon)");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-01-01', 'weekday 1')"), "2024-01-01", "weekday 1 (same day Mon)");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-01-31', '+1 month')"), "2024-03-02", "default ceiling month overflow");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT date('2024-01-31', 'floor', '+1 month')"), "2024-02-29", "floor month clamp");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-01-01 10:00:00', '+02:30:15')"), "2024-01-01 12:30:15", "shift +HH:MM:SS");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-01-15 10:00:00', '-0001-02-05 01:00:00')"), "2022-11-10 09:00:00", "shift -YYYY-MM-DD HH:MM:SS");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT datetime('2024-06-15 12:00:00', 'localtime', 'utc')"), "2024-06-15 12:00:00", "localtime/utc roundtrip");
+
+            // 4. strftime() specifiers
+            Program.CheckEq(Program.QueryStr(conn, "SELECT strftime('%Y-%m-%d %H:%M:%S', '2024-07-04 15:08:09')"), "2024-07-04 15:08:09", "strftime basic");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT strftime('%F %T %R %I:%M %p %P %%', '2024-07-04 15:08:09')"), "2024-07-04 15:08:09 15:08 03:08 PM pm %", "strftime composites & 12h");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT strftime('%w %u %j %W %s', '2024-01-07 00:00:00')"), "0 7 007 01 1704585600", "strftime w u j W s");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT strftime('%f', '2024-01-01 00:00:05.125')"), "05.125", "strftime %f");
+
+            // 5. timediff()
+            Program.CheckEq(Program.QueryStr(conn, "SELECT timediff('2024-03-15 14:30:00', '2024-01-10 10:15:00')"), "+0000-02-05 04:15:00.000", "timediff positive");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT timediff('2024-01-10 10:15:00', '2024-03-15 14:30:00')"), "-0000-02-05 04:15:00.000", "timediff negative");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT timediff('2024-01-01 00:00:00', '2024-01-01 00:00:00')"), "+0000-00-00 00:00:00.000", "timediff zero");
+
+            // 6. CURRENT_DATE / CURRENT_TIME / CURRENT_TIMESTAMP + DEFAULT + PRAGMA table_info
+            string curD = Program.QueryStr(conn, "SELECT CURRENT_DATE");
+            string curT = Program.QueryStr(conn, "SELECT CURRENT_TIME");
+            string curTs = Program.QueryStr(conn, "SELECT CURRENT_TIMESTAMP");
+            Program.Check(curD.Length == 10 && curD[4] == '-' && curD[7] == '-', "CURRENT_DATE format YYYY-MM-DD");
+            Program.Check(curT.Length == 8 && curT[2] == ':' && curT[5] == ':', "CURRENT_TIME format HH:MM:SS");
+            Program.Check(curTs.Length == 19 && curTs[4] == '-' && curTs[10] == ' ' && curTs[13] == ':', "CURRENT_TIMESTAMP format");
+
+            conn.Execute(
+                "CREATE TABLE audit_logs ("
+                + "id INTEGER PRIMARY KEY, "
+                + "msg TEXT, "
+                + "created_date TEXT DEFAULT CURRENT_DATE, "
+                + "created_time TEXT DEFAULT CURRENT_TIME, "
+                + "created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+            );
+            conn.Execute("INSERT INTO audit_logs (id, msg) VALUES (1, 'hello')");
+            DbResult logRow = conn.Query("SELECT created_date, created_time, created_at FROM audit_logs WHERE id = 1");
+            Program.Check(logRow.RowCount() == 1, "audit_logs row count == 1");
+            Program.Check(logRow.GetString(0, 0).Length == 10 && logRow.GetString(0, 0)[4] == '-', "DEFAULT CURRENT_DATE populated");
+            Program.Check(logRow.GetString(0, 1).Length == 8 && logRow.GetString(0, 1)[2] == ':', "DEFAULT CURRENT_TIME populated");
+            Program.Check(logRow.GetString(0, 2).Length == 19 && logRow.GetString(0, 2)[10] == ' ', "DEFAULT CURRENT_TIMESTAMP populated");
+
+            DbResult ti = conn.Query("PRAGMA table_info(audit_logs)");
+            Program.CheckEq(ti.GetString(2, 4), "CURRENT_DATE", "table_info dflt_value CURRENT_DATE");
+            Program.CheckEq(ti.GetString(3, 4), "CURRENT_TIME", "table_info dflt_value CURRENT_TIME");
+            Program.CheckEq(ti.GetString(4, 4), "CURRENT_TIMESTAMP", "table_info dflt_value CURRENT_TIMESTAMP");
+
+            // 7. Synergy with Generated Columns + Expression Indexes + GROUP BY strftime()
+            conn.Execute(
+                "CREATE TABLE events ("
+                + "id INTEGER PRIMARY KEY, "
+                + "ts TEXT, "
+                + "ym TEXT GENERATED ALWAYS AS (strftime('%Y-%m', ts)) STORED, "
+                + "epoch_s INTEGER AS (unixepoch(ts)) VIRTUAL)"
+            );
+            conn.Execute("CREATE INDEX idx_events_ym ON events (strftime('%Y-%m', ts))");
+            conn.Execute("INSERT INTO events (id, ts) VALUES (1, '2024-01-10 09:00:00')");
+            conn.Execute("INSERT INTO events (id, ts) VALUES (2, '2024-01-25 18:30:00')");
+            conn.Execute("INSERT INTO events (id, ts) VALUES (3, '2024-02-05 12:00:00')");
+
+            DbResult evCheck = conn.Query("SELECT id, ym, epoch_s FROM events ORDER BY id");
+            Program.Check(evCheck.RowCount() == 3, "events count == 3");
+            Program.CheckEq(evCheck.GetString(0, 1), "2024-01", "events[0].ym");
+            Program.CheckEq(evCheck.GetString(0, 2), "1704877200", "events[0].epoch_s");
+            Program.CheckEq(evCheck.GetString(2, 1), "2024-02", "events[2].ym");
+
+            DbResult eqp = conn.Query("EXPLAIN QUERY PLAN SELECT id FROM events WHERE strftime('%Y-%m', ts) = '2024-01'");
+            Program.Check(eqp.RowCount() == 1 && eqp.GetString(0, 3).IndexOf("USING INDEX idx_events_ym") >= 0, "EXPLAIN uses idx_events_ym");
+
+            DbResult hit = conn.Query("SELECT id FROM events WHERE strftime('%Y-%m', ts) = '2024-01' ORDER BY id");
+            Program.Check(hit.RowCount() == 2 && hit.GetString(0, 0) == "1" && hit.GetString(1, 0) == "2", "expr index strftime lookup");
+
+            DbResult grp = conn.Query("SELECT strftime('%Y-%m', ts) AS m, COUNT(*) AS cnt FROM events GROUP BY strftime('%Y-%m', ts) ORDER BY m");
+            Program.Check(grp.RowCount() == 2, "GROUP BY strftime count == 2");
+            Program.CheckEq(grp.GetString(0, 0), "2024-01", "grp[0].m");
+            Program.CheckEq(grp.GetString(0, 1), "2", "grp[0].cnt");
+            Program.CheckEq(grp.GetString(1, 0), "2024-02", "grp[1].m");
+            Program.CheckEq(grp.GetString(1, 1), "1", "grp[1].cnt");
+        } finally {
+            conn.Close();
+        }
+
+        // 8. Cold reopen persistence + PRAGMA integrity_check
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(dbPath);
+        try {
+            Program.CheckEq(Program.QueryStr(conn2, "PRAGMA integrity_check"), "ok", "integrity_check after reopen");
+            conn2.Execute("INSERT INTO audit_logs (id, msg) VALUES (2, 'reopened')");
+            DbResult log2 = conn2.Query("SELECT created_at FROM audit_logs WHERE id = 2");
+            Program.Check(log2.RowCount() == 1 && log2.GetString(0, 0).Length == 19, "reopened DEFAULT CURRENT_TIMESTAMP works");
+            DbResult hit2 = conn2.Query("SELECT id FROM events WHERE strftime('%Y-%m', ts) = '2024-02'");
+            Program.Check(hit2.RowCount() == 1 && hit2.GetString(0, 0) == "3", "reopened strftime expr index works");
+        } finally {
+            conn2.Close();
+        }
+
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+
+        if (Program.failures > 0) {
+            Console.WriteLine("cube_datetime FAILED with " + Convert.ToString(Program.failures) + " failures");
+            Environment.Exit(1);
+        }
+        Console.WriteLine("cube_datetime OK");
+    }
+}

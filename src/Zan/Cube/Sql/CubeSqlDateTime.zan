@@ -1,0 +1,746 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// SQLite 兼容日期时间内部值表示（与 SQLite 3.46+ iJD 毫秒精度模型一致）
+internal class CubeDateTimeVal {
+    public static const long EPOCH_JD_MS = 210866760000000L; // 1970-01-01 00:00:00.000 UTC = JD 2440587.5
+
+    public long iJD;
+    public int year;
+    public int month;
+    public int day;
+    public int hour;
+    public int minute;
+    public int second;
+    public int ms;
+    public bool validYMD;
+    public bool validHMS;
+    public bool rawNum;
+    public double rawNumVal;
+    public bool subsec;
+    public bool floorMonth;
+
+    public CubeDateTimeVal() {
+        this.iJD = 0L;
+        this.year = 2000;
+        this.month = 1;
+        this.day = 1;
+        this.hour = 0;
+        this.minute = 0;
+        this.second = 0;
+        this.ms = 0;
+        this.validYMD = false;
+        this.validHMS = false;
+        this.rawNum = false;
+        this.rawNumVal = 0.0;
+        this.subsec = false;
+        this.floorMonth = false;
+    }
+
+    public void SyncYmdHmsFromJD() {
+        if (this.validYMD && this.validHMS) { return; }
+        long unixMs = this.iJD - CubeDateTimeVal.EPOCH_JD_MS;
+        long totalSec = DateTime.FloorDivL(unixMs, 1000L);
+        int remMs = (int)(unixMs - totalSec * 1000L);
+        if (remMs < 0) { remMs = remMs + 1000; totalSec = totalSec - 1L; }
+        long daysL = DateTime.FloorDivL(totalSec, 86400L);
+        int sod = (int)(totalSec - daysL * 86400L);
+        if (sod < 0) { sod = sod + 86400; daysL = daysL - 1L; }
+        int y = 0;
+        int m = 0;
+        int d = 0;
+        DateTime.CivilFromDays((int)daysL, out y, out m, out d);
+        this.year = y;
+        this.month = m;
+        this.day = d;
+        this.hour = sod / 3600;
+        int rem = sod - this.hour * 3600;
+        this.minute = rem / 60;
+        this.second = rem - this.minute * 60;
+        this.ms = remMs;
+        this.validYMD = true;
+        this.validHMS = true;
+    }
+
+    public void SyncJDFromYmdHms() {
+        int days = DateTime.DaysFromCivil(this.year, this.month, this.day);
+        long sodMs = (long)(this.hour * 3600 + this.minute * 60 + this.second) * 1000L + (long)this.ms;
+        this.iJD = CubeDateTimeVal.EPOCH_JD_MS + (long)days * 86400000L + sodMs;
+        this.validYMD = false;
+        this.validHMS = false;
+    }
+
+    public int DayOfWeek() {
+        this.SyncYmdHmsFromJD();
+        int days = DateTime.DaysFromCivil(this.year, this.month, this.day);
+        return DateTime.FloorMod(days + 4, 7);
+    }
+
+    public int DayOfYear() {
+        this.SyncYmdHmsFromJD();
+        int d0 = DateTime.DaysFromCivil(this.year, 1, 1);
+        int d1 = DateTime.DaysFromCivil(this.year, this.month, this.day);
+        return (d1 - d0) + 1;
+    }
+}
+
+// SQLite 兼容日期时间函数库（date / time / datetime / julianday / unixepoch / strftime / timediff）
+internal static class CubeSqlDateTime {
+    public static string CurrentDateUtc() {
+        return DateTime.UtcNow().ToDateString();
+    }
+
+    public static string CurrentTimeUtc() {
+        return DateTime.UtcNow().ToTimeString();
+    }
+
+    public static string CurrentTimestampUtc() {
+        return DateTime.UtcNow().ToString();
+    }
+
+    private static long RoundDoubleToLong(double v) {
+        if (v >= 0.0) { return (long)Math.Floor(v + 0.5); }
+        return -(long)Math.Floor(-v + 0.5);
+    }
+
+    private static string Pad2(int v) {
+        int x = v < 0 ? -v : v;
+        if (x < 10) { return "0" + Convert.ToString(x); }
+        return Convert.ToString(x);
+    }
+
+    private static string Pad3(int v) {
+        int x = v < 0 ? -v : v;
+        if (x < 10) { return "00" + Convert.ToString(x); }
+        if (x < 100) { return "0" + Convert.ToString(x); }
+        return Convert.ToString(x);
+    }
+
+    private static string Pad4(int v) {
+        bool neg = v < 0;
+        int x = neg ? -v : v;
+        string s = Convert.ToString(x);
+        while (s.Length < 4) { s = "0" + s; }
+        return neg ? ("-" + s) : s;
+    }
+
+    private static string SpacePad2(int v) {
+        if (v >= 0 && v < 10) { return " " + Convert.ToString(v); }
+        return Convert.ToString(v);
+    }
+
+    private static bool ParseFixedDigits(string s, int pos, int count, out int val) {
+        val = 0;
+        if (pos < 0 || pos + count > s.Length) { return false; }
+        int acc = 0;
+        for (int i = 0; i < count; i = i + 1) {
+            int ch = (int)s[pos + i];
+            if (ch < 48 || ch > 57) { return false; }
+            acc = acc * 10 + (ch - 48);
+        }
+        val = acc;
+        return true;
+    }
+
+    private static bool ParseTimeTail(
+        string s, int start, out int hour, out int minute, out int second, out int ms, out int tzOffSec) {
+        hour = 0; minute = 0; second = 0; ms = 0; tzOffSec = 0;
+        int n = s.Length;
+        int i = start;
+        if (i + 5 > n || s[i + 2] != ':') { return false; }
+        if (!CubeSqlDateTime.ParseFixedDigits(s, i, 2, out hour)) { return false; }
+        if (!CubeSqlDateTime.ParseFixedDigits(s, i + 3, 2, out minute)) { return false; }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) { return false; }
+        i = i + 5;
+        if (i < n && s[i] == ':') {
+            if (i + 3 > n) { return false; }
+            if (!CubeSqlDateTime.ParseFixedDigits(s, i + 1, 2, out second)) { return false; }
+            if (second < 0 || second > 59) { return false; }
+            i = i + 3;
+            if (i < n && s[i] == '.') {
+                i = i + 1;
+                int fd = 0;
+                int fval = 0;
+                while (i < n) {
+                    int ch = (int)s[i];
+                    if (ch < 48 || ch > 57) { break; }
+                    if (fd < 3) { fval = fval * 10 + (ch - 48); }
+                    fd = fd + 1;
+                    i = i + 1;
+                }
+                if (fd == 0) { return false; }
+                if (fd == 1) { ms = fval * 100; }
+                else if (fd == 2) { ms = fval * 10; }
+                else { ms = fval; }
+            }
+        }
+        while (i < n && (int)s[i] <= 32) { i = i + 1; }
+        if (i < n) {
+            char tz = s[i];
+            if (tz == 'Z' || tz == 'z') {
+                i = i + 1;
+            } else if (tz == '+' || tz == '-') {
+                int sign = tz == '+' ? 1 : -1;
+                i = i + 1;
+                int oh = 0;
+                int om = 0;
+                if (!CubeSqlDateTime.ParseFixedDigits(s, i, 2, out oh)) { return false; }
+                i = i + 2;
+                if (i < n && s[i] == ':') { i = i + 1; }
+                if (!CubeSqlDateTime.ParseFixedDigits(s, i, 2, out om)) { return false; }
+                i = i + 2;
+                if (oh < 0 || oh > 23 || om < 0 || om > 59) { return false; }
+                tzOffSec = sign * (oh * 3600 + om * 60);
+            } else {
+                return false;
+            }
+        }
+        while (i < n && (int)s[i] <= 32) { i = i + 1; }
+        return i == n;
+    }
+
+    private static bool TryParseTimeValue(string raw, out CubeDateTimeVal dt) {
+        dt = new CubeDateTimeVal();
+        if (CubeSqlAdvanced.IsNullVal(raw)) { return false; }
+        string s = raw.Trim();
+        if (s.Length == 0) { return false; }
+        string low = CubeSqlParser.AsciiLower(s);
+
+        if (low == "now") {
+            dt.iJD = DateTime.GetCurrentUnixMilliseconds() + CubeDateTimeVal.EPOCH_JD_MS;
+            return true;
+        }
+
+        // 纯数值：默认按 Julian Day，若后续有 unixepoch / auto 修饰符则改按 Unix 秒
+        double numV = 0.0;
+        if (CubeSqlAdvanced.TryParseDouble(s, out numV)) {
+            dt.rawNum = true;
+            dt.rawNumVal = numV;
+            dt.iJD = CubeSqlDateTime.RoundDoubleToLong(numV * 86400000.0);
+            return true;
+        }
+
+        // YYYY-MM-DD[T|t| HH:MM[:SS[.fff]]][Z|±HH:MM]
+        if (s.Length >= 10 && s[4] == '-' && s[7] == '-') {
+            int y = 0; int mo = 0; int d = 0;
+            if (!CubeSqlDateTime.ParseFixedDigits(s, 0, 4, out y)) { return false; }
+            if (!CubeSqlDateTime.ParseFixedDigits(s, 5, 2, out mo)) { return false; }
+            if (!CubeSqlDateTime.ParseFixedDigits(s, 8, 2, out d)) { return false; }
+            if (mo < 1 || mo > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo)) { return false; }
+            int h = 0; int mi = 0; int sec = 0; int ms = 0; int tzOff = 0;
+            if (s.Length > 10) {
+                char sep = s[10];
+                if (sep != ' ' && sep != 'T' && sep != 't') { return false; }
+                int tStart = 11;
+                while (tStart < s.Length && s[tStart] == ' ') { tStart = tStart + 1; }
+                if (!CubeSqlDateTime.ParseTimeTail(s, tStart, out h, out mi, out sec, out ms, out tzOff)) {
+                    return false;
+                }
+            }
+            dt.year = y; dt.month = mo; dt.day = d;
+            dt.hour = h; dt.minute = mi; dt.second = sec; dt.ms = ms;
+            dt.SyncJDFromYmdHms();
+            if (tzOff != 0) {
+                dt.iJD = dt.iJD - (long)tzOff * 1000L;
+                dt.validYMD = false;
+                dt.validHMS = false;
+            }
+            return true;
+        }
+
+        // 仅时间 HH:MM[:SS[.fff]][Z|±HH:MM]（SQLite 规范默认日期为 2000-01-01）
+        if (s.Length >= 5 && s[2] == ':') {
+            int h = 0; int mi = 0; int sec = 0; int ms = 0; int tzOff = 0;
+            if (!CubeSqlDateTime.ParseTimeTail(s, 0, out h, out mi, out sec, out ms, out tzOff)) {
+                return false;
+            }
+            dt.year = 2000; dt.month = 1; dt.day = 1;
+            dt.hour = h; dt.minute = mi; dt.second = sec; dt.ms = ms;
+            dt.SyncJDFromYmdHms();
+            if (tzOff != 0) {
+                dt.iJD = dt.iJD - (long)tzOff * 1000L;
+                dt.validYMD = false;
+                dt.validHMS = false;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void AddMonthsCalendar(CubeDateTimeVal dt, int deltaMonths) {
+        dt.SyncYmdHmsFromJD();
+        int totalM = (dt.year * 12) + (dt.month - 1) + deltaMonths;
+        int newY = DateTime.FloorDiv(totalM, 12);
+        int newM = DateTime.FloorMod(totalM, 12) + 1;
+        int origD = dt.day;
+        int maxD = DateTime.DaysInMonth(newY, newM);
+        if (dt.floorMonth) {
+            dt.year = newY;
+            dt.month = newM;
+            dt.day = origD > maxD ? maxD : origD;
+            dt.SyncJDFromYmdHms();
+        } else {
+            // SQLite 默认 ceiling 行为：溢出天数顺延进入下月
+            int baseDays = DateTime.DaysFromCivil(newY, newM, 1) + (origD - 1);
+            long sodMs = (long)(dt.hour * 3600 + dt.minute * 60 + dt.second) * 1000L + (long)dt.ms;
+            dt.iJD = CubeDateTimeVal.EPOCH_JD_MS + (long)baseDays * 86400000L + sodMs;
+            dt.validYMD = false;
+            dt.validHMS = false;
+        }
+    }
+
+    private static bool TryApplyShiftModifier(CubeDateTimeVal dt, string mod) {
+        // SQLite 3.46+ 时间偏移修饰符：±HH:MM[:SS[.SSS]] 或 ±YYYY-MM-DD[ HH:MM[:SS[.SSS]]]
+        if (mod.Length < 6) { return false; }
+        char c0 = mod[0];
+        if (c0 != '+' && c0 != '-') { return false; }
+        int sign = c0 == '+' ? 1 : -1;
+        string body = mod.Substring(1);
+        // ±HH:MM[:SS[.SSS]]
+        if (body.Length >= 5 && body[2] == ':') {
+            int h = 0; int mi = 0; int sec = 0; int ms = 0; int tzOff = 0;
+            if (!CubeSqlDateTime.ParseTimeTail(body, 0, out h, out mi, out sec, out ms, out tzOff) || tzOff != 0) {
+                return false;
+            }
+            long deltaMs = ((long)(h * 3600 + mi * 60 + sec) * 1000L + (long)ms) * (long)sign;
+            dt.iJD = dt.iJD + deltaMs;
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        // ±YYYY-MM-DD[ HH:MM[:SS[.SSS]]]
+        if (body.Length >= 10 && body[4] == '-' && body[7] == '-') {
+            int dy = 0; int dmo = 0; int dd = 0;
+            if (!CubeSqlDateTime.ParseFixedDigits(body, 0, 4, out dy)) { return false; }
+            if (!CubeSqlDateTime.ParseFixedDigits(body, 5, 2, out dmo)) { return false; }
+            if (!CubeSqlDateTime.ParseFixedDigits(body, 8, 2, out dd)) { return false; }
+            int dh = 0; int dmi = 0; int dsec = 0; int dms = 0; int tzOff = 0;
+            if (body.Length > 10) {
+                if (body[10] != ' ' && body[10] != 'T' && body[10] != 't') { return false; }
+                if (!CubeSqlDateTime.ParseTimeTail(body, 11, out dh, out dmi, out dsec, out dms, out tzOff) || tzOff != 0) {
+                    return false;
+                }
+            }
+            if (dy != 0 || dmo != 0) {
+                CubeSqlDateTime.AddMonthsCalendar(dt, sign * (dy * 12 + dmo));
+            }
+            long deltaMs = ((long)dd * 86400000L + (long)(dh * 3600 + dmi * 60 + dsec) * 1000L + (long)dms) * (long)sign;
+            dt.iJD = dt.iJD + deltaMs;
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool ApplyModifier(CubeDateTimeVal dt, string modRaw, int modIndex) {
+        if (CubeSqlAdvanced.IsNullVal(modRaw)) { return false; }
+        string mod = CubeSqlParser.AsciiLower(modRaw.Trim());
+        if (mod.Length == 0) { return false; }
+
+        if (mod == "unixepoch") {
+            if (modIndex != 0 || !dt.rawNum) { return false; }
+            dt.iJD = CubeSqlDateTime.RoundDoubleToLong(dt.rawNumVal * 1000.0) + CubeDateTimeVal.EPOCH_JD_MS;
+            dt.rawNum = false;
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (mod == "julianday") {
+            if (modIndex != 0 || !dt.rawNum) { return false; }
+            dt.iJD = CubeSqlDateTime.RoundDoubleToLong(dt.rawNumVal * 86400000.0);
+            dt.rawNum = false;
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (mod == "auto") {
+            if (modIndex != 0) { return false; }
+            if (dt.rawNum) {
+                if (dt.rawNumVal >= 0.0 && dt.rawNumVal < 5373484.5) {
+                    dt.iJD = CubeSqlDateTime.RoundDoubleToLong(dt.rawNumVal * 86400000.0);
+                } else {
+                    dt.iJD = CubeSqlDateTime.RoundDoubleToLong(dt.rawNumVal * 1000.0) + CubeDateTimeVal.EPOCH_JD_MS;
+                }
+                dt.rawNum = false;
+                dt.validYMD = false;
+                dt.validHMS = false;
+            }
+            return true;
+        }
+        dt.rawNum = false;
+
+        if (mod == "subsec" || mod == "subsecond") {
+            dt.subsec = true;
+            return true;
+        }
+        if (mod == "ceiling") {
+            dt.floorMonth = false;
+            return true;
+        }
+        if (mod == "floor") {
+            dt.floorMonth = true;
+            return true;
+        }
+        if (mod == "localtime") {
+            long unixSec = DateTime.FloorDivL(dt.iJD - CubeDateTimeVal.EPOCH_JD_MS, 1000L);
+            int offMin = DateTime.LocalOffsetMinutesAt(unixSec);
+            dt.iJD = dt.iJD + (long)offMin * 60000L;
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (mod == "utc") {
+            long localSec = DateTime.FloorDivL(dt.iJD - CubeDateTimeVal.EPOCH_JD_MS, 1000L);
+            int off1 = DateTime.LocalOffsetMinutesAt(localSec);
+            long guessUtc = localSec - (long)off1 * 60L;
+            int off2 = DateTime.LocalOffsetMinutesAt(guessUtc);
+            dt.iJD = dt.iJD - (long)off2 * 60000L;
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (mod == "start of year") {
+            dt.SyncYmdHmsFromJD();
+            dt.month = 1; dt.day = 1; dt.hour = 0; dt.minute = 0; dt.second = 0; dt.ms = 0;
+            dt.SyncJDFromYmdHms();
+            return true;
+        }
+        if (mod == "start of month") {
+            dt.SyncYmdHmsFromJD();
+            dt.day = 1; dt.hour = 0; dt.minute = 0; dt.second = 0; dt.ms = 0;
+            dt.SyncJDFromYmdHms();
+            return true;
+        }
+        if (mod == "start of day") {
+            dt.SyncYmdHmsFromJD();
+            dt.hour = 0; dt.minute = 0; dt.second = 0; dt.ms = 0;
+            dt.SyncJDFromYmdHms();
+            return true;
+        }
+        if (mod.StartsWith("weekday ")) {
+            string numS = mod.Substring(8).Trim();
+            double wdD = 0.0;
+            if (!CubeSqlAdvanced.TryParseDouble(numS, out wdD)) { return false; }
+            int target = (int)wdD;
+            if (target < 0 || target > 6 || (double)target != wdD) { return false; }
+            int cur = dt.DayOfWeek();
+            int delta = (target - cur + 7) % 7;
+            dt.iJD = dt.iJD + (long)delta * 86400000L;
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (CubeSqlDateTime.TryApplyShiftModifier(dt, mod)) {
+            return true;
+        }
+
+        // NNN unit（如 '+1 day', '-3 hours', '+2 months', '-1 year', '+1.5 hours'）
+        int n = mod.Length;
+        int pos = 0;
+        if (pos < n && (mod[pos] == '+' || mod[pos] == '-')) { pos = pos + 1; }
+        int numStart = 0;
+        bool hasDigit = false;
+        while (pos < n) {
+            int ch = (int)mod[pos];
+            if ((ch >= 48 && ch <= 57) || ch == 46) {
+                if (ch >= 48 && ch <= 57) { hasDigit = true; }
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        if (!hasDigit || pos >= n) { return false; }
+        string numPart = mod.Substring(numStart, pos - numStart);
+        double amt = 0.0;
+        if (!CubeSqlAdvanced.TryParseDouble(numPart, out amt)) { return false; }
+        string unit = mod.Substring(pos).Trim();
+        if (unit == "second" || unit == "seconds") {
+            dt.iJD = dt.iJD + CubeSqlDateTime.RoundDoubleToLong(amt * 1000.0);
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (unit == "minute" || unit == "minutes") {
+            dt.iJD = dt.iJD + CubeSqlDateTime.RoundDoubleToLong(amt * 60000.0);
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (unit == "hour" || unit == "hours") {
+            dt.iJD = dt.iJD + CubeSqlDateTime.RoundDoubleToLong(amt * 3600000.0);
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (unit == "day" || unit == "days") {
+            dt.iJD = dt.iJD + CubeSqlDateTime.RoundDoubleToLong(amt * 86400000.0);
+            dt.validYMD = false;
+            dt.validHMS = false;
+            return true;
+        }
+        if (unit == "month" || unit == "months") {
+            int whole = (int)amt;
+            double frac = amt - (double)whole;
+            if (whole != 0) {
+                CubeSqlDateTime.AddMonthsCalendar(dt, whole);
+            }
+            if (frac != 0.0) {
+                dt.iJD = dt.iJD + CubeSqlDateTime.RoundDoubleToLong(frac * 30.0 * 86400000.0);
+                dt.validYMD = false;
+                dt.validHMS = false;
+            }
+            return true;
+        }
+        if (unit == "year" || unit == "years") {
+            int whole = (int)amt;
+            double frac = amt - (double)whole;
+            if (whole != 0) {
+                CubeSqlDateTime.AddMonthsCalendar(dt, whole * 12);
+            }
+            if (frac != 0.0) {
+                dt.iJD = dt.iJD + CubeSqlDateTime.RoundDoubleToLong(frac * 365.0 * 86400000.0);
+                dt.validYMD = false;
+                dt.validHMS = false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static bool EvalDateTimeArgs(
+        List<string> args, int startIdx, CubeSqlMemTable tbl, List<string> row, out CubeDateTimeVal dt) {
+        dt = new CubeDateTimeVal();
+        if (startIdx >= args.Count) {
+            // 无参调用等价于 'now'
+            dt.iJD = DateTime.GetCurrentUnixMilliseconds() + CubeDateTimeVal.EPOCH_JD_MS;
+            return true;
+        }
+        string tv = CubeSqlAdvanced.EvalExpr(args[startIdx], tbl, row);
+        if (!CubeSqlDateTime.TryParseTimeValue(tv, out dt)) { return false; }
+        for (int i = startIdx + 1; i < args.Count; i = i + 1) {
+            string mv = CubeSqlAdvanced.EvalExpr(args[i], tbl, row);
+            if (!CubeSqlDateTime.ApplyModifier(dt, mv, i - startIdx - 1)) { return false; }
+        }
+        return true;
+    }
+
+    private static string FormatDate(CubeDateTimeVal dt) {
+        dt.SyncYmdHmsFromJD();
+        return CubeSqlDateTime.Pad4(dt.year) + "-" + CubeSqlDateTime.Pad2(dt.month) + "-" + CubeSqlDateTime.Pad2(dt.day);
+    }
+
+    private static string FormatTime(CubeDateTimeVal dt) {
+        dt.SyncYmdHmsFromJD();
+        string baseS = CubeSqlDateTime.Pad2(dt.hour) + ":" + CubeSqlDateTime.Pad2(dt.minute) + ":" + CubeSqlDateTime.Pad2(dt.second);
+        if (dt.subsec) {
+            return baseS + "." + CubeSqlDateTime.Pad3(dt.ms);
+        }
+        return baseS;
+    }
+
+    private static string FormatDateTime(CubeDateTimeVal dt) {
+        return CubeSqlDateTime.FormatDate(dt) + " " + CubeSqlDateTime.FormatTime(dt);
+    }
+
+    private static string FormatStrftime(string fmt, CubeDateTimeVal dt) {
+        dt.SyncYmdHmsFromJD();
+        StringBuilder sb = new StringBuilder();
+        int n = fmt.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            if (fmt[i] != '%' || i + 1 >= n) {
+                sb.Append(fmt.Substring(i, 1));
+                continue;
+            }
+            i = i + 1;
+            char spec = fmt[i];
+            if (spec == '%') { sb.Append("%"); }
+            else if (spec == 'Y') { sb.Append(CubeSqlDateTime.Pad4(dt.year)); }
+            else if (spec == 'm') { sb.Append(CubeSqlDateTime.Pad2(dt.month)); }
+            else if (spec == 'd') { sb.Append(CubeSqlDateTime.Pad2(dt.day)); }
+            else if (spec == 'e') { sb.Append(CubeSqlDateTime.SpacePad2(dt.day)); }
+            else if (spec == 'H') { sb.Append(CubeSqlDateTime.Pad2(dt.hour)); }
+            else if (spec == 'k') { sb.Append(CubeSqlDateTime.SpacePad2(dt.hour)); }
+            else if (spec == 'I') {
+                int h12 = dt.hour % 12;
+                if (h12 == 0) { h12 = 12; }
+                sb.Append(CubeSqlDateTime.Pad2(h12));
+            } else if (spec == 'l') {
+                int h12 = dt.hour % 12;
+                if (h12 == 0) { h12 = 12; }
+                sb.Append(CubeSqlDateTime.SpacePad2(h12));
+            } else if (spec == 'M') { sb.Append(CubeSqlDateTime.Pad2(dt.minute)); }
+            else if (spec == 'S') { sb.Append(CubeSqlDateTime.Pad2(dt.second)); }
+            else if (spec == 'f') {
+                sb.Append(CubeSqlDateTime.Pad2(dt.second) + "." + CubeSqlDateTime.Pad3(dt.ms));
+            } else if (spec == 'F') {
+                sb.Append(CubeSqlDateTime.FormatDate(dt));
+            } else if (spec == 'T') {
+                sb.Append(CubeSqlDateTime.Pad2(dt.hour) + ":" + CubeSqlDateTime.Pad2(dt.minute) + ":" + CubeSqlDateTime.Pad2(dt.second));
+            } else if (spec == 'R') {
+                sb.Append(CubeSqlDateTime.Pad2(dt.hour) + ":" + CubeSqlDateTime.Pad2(dt.minute));
+            } else if (spec == 'p') {
+                sb.Append(dt.hour < 12 ? "AM" : "PM");
+            } else if (spec == 'P') {
+                sb.Append(dt.hour < 12 ? "am" : "pm");
+            } else if (spec == 'w') {
+                sb.Append(Convert.ToString(dt.DayOfWeek()));
+            } else if (spec == 'u') {
+                int dow = dt.DayOfWeek();
+                sb.Append(Convert.ToString(dow == 0 ? 7 : dow));
+            } else if (spec == 'j') {
+                sb.Append(CubeSqlDateTime.Pad3(dt.DayOfYear()));
+            } else if (spec == 'W') {
+                // SQLite %W：一年中第几周（00-53，首个周一之前为 00）
+                int doy = dt.DayOfYear();
+                int dow = dt.DayOfWeek();
+                int monDow = dow == 0 ? 6 : (dow - 1);
+                int wk = (doy + 6 - monDow) / 7;
+                sb.Append(CubeSqlDateTime.Pad2(wk));
+            } else if (spec == 's') {
+                long uSec = DateTime.FloorDivL(dt.iJD - CubeDateTimeVal.EPOCH_JD_MS, 1000L);
+                sb.Append(Convert.ToString(uSec));
+            } else if (spec == 'J') {
+                double jd = (double)dt.iJD / 86400000.0;
+                sb.Append(CubeSqlAdvanced.FormatNumber(jd));
+            } else {
+                sb.Append("%");
+                sb.Append(fmt.Substring(i, 1));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string EvalTimeDiff(string aRaw, string bRaw) {
+        CubeDateTimeVal a = new CubeDateTimeVal();
+        CubeDateTimeVal b = new CubeDateTimeVal();
+        if (!CubeSqlDateTime.TryParseTimeValue(aRaw, out a)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+        if (!CubeSqlDateTime.TryParseTimeValue(bRaw, out b)) { return CubeSqlAdvanced.NULL_SENTINEL; }
+        string sign = "+";
+        CubeDateTimeVal hi = a;
+        CubeDateTimeVal lo = b;
+        if (a.iJD < b.iJD) {
+            sign = "-";
+            hi = b;
+            lo = a;
+        }
+        hi.SyncYmdHmsFromJD();
+        lo.SyncYmdHmsFromJD();
+        int dMs = hi.ms - lo.ms;
+        int dSec = hi.second - lo.second;
+        int dMin = hi.minute - lo.minute;
+        int dHour = hi.hour - lo.hour;
+        int dDay = hi.day - lo.day;
+        int dMon = hi.month - lo.month;
+        int dYear = hi.year - lo.year;
+        if (dMs < 0) { dMs = dMs + 1000; dSec = dSec - 1; }
+        if (dSec < 0) { dSec = dSec + 60; dMin = dMin - 1; }
+        if (dMin < 0) { dMin = dMin + 60; dHour = dHour - 1; }
+        if (dHour < 0) { dHour = dHour + 24; dDay = dDay - 1; }
+        if (dDay < 0) {
+            int prevM = hi.month - 1;
+            int prevY = hi.year;
+            if (prevM < 1) { prevM = 12; prevY = prevY - 1; }
+            int dim = DateTime.DaysInMonth(prevY, prevM);
+            int baseD = lo.day > dim ? dim : lo.day;
+            dDay = hi.day + (dim - baseD);
+            if (dDay >= dim) { dDay = dDay - dim; }
+            else { dMon = dMon - 1; }
+        }
+        if (dMon < 0) { dMon = dMon + 12; dYear = dYear - 1; }
+        return sign + CubeSqlDateTime.Pad4(dYear) + "-" + CubeSqlDateTime.Pad2(dMon) + "-" + CubeSqlDateTime.Pad2(dDay)
+            + " " + CubeSqlDateTime.Pad2(dHour) + ":" + CubeSqlDateTime.Pad2(dMin) + ":" + CubeSqlDateTime.Pad2(dSec)
+            + "." + CubeSqlDateTime.Pad3(dMs);
+    }
+
+    public static bool TryEvalScalarFunc(
+        string fnUpper, List<string> args, CubeSqlMemTable tbl, List<string> row, out string result) {
+        result = CubeSqlAdvanced.NULL_SENTINEL;
+        if (fnUpper == "DATE") {
+            CubeDateTimeVal dt = new CubeDateTimeVal();
+            if (!CubeSqlDateTime.EvalDateTimeArgs(args, 0, tbl, row, out dt)) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            result = CubeSqlDateTime.FormatDate(dt);
+            return true;
+        }
+        if (fnUpper == "TIME") {
+            CubeDateTimeVal dt = new CubeDateTimeVal();
+            if (!CubeSqlDateTime.EvalDateTimeArgs(args, 0, tbl, row, out dt)) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            result = CubeSqlDateTime.FormatTime(dt);
+            return true;
+        }
+        if (fnUpper == "DATETIME") {
+            CubeDateTimeVal dt = new CubeDateTimeVal();
+            if (!CubeSqlDateTime.EvalDateTimeArgs(args, 0, tbl, row, out dt)) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            result = CubeSqlDateTime.FormatDateTime(dt);
+            return true;
+        }
+        if (fnUpper == "JULIANDAY") {
+            CubeDateTimeVal dt = new CubeDateTimeVal();
+            if (!CubeSqlDateTime.EvalDateTimeArgs(args, 0, tbl, row, out dt)) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            double jd = (double)dt.iJD / 86400000.0;
+            result = CubeSqlAdvanced.FormatNumber(jd);
+            return true;
+        }
+        if (fnUpper == "UNIXEPOCH") {
+            CubeDateTimeVal dt = new CubeDateTimeVal();
+            if (!CubeSqlDateTime.EvalDateTimeArgs(args, 0, tbl, row, out dt)) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            long unixMs = dt.iJD - CubeDateTimeVal.EPOCH_JD_MS;
+            if (dt.subsec) {
+                double secF = (double)unixMs / 1000.0;
+                result = CubeSqlAdvanced.FormatNumber(secF);
+            } else {
+                long secI = DateTime.FloorDivL(unixMs, 1000L);
+                result = Convert.ToString(secI);
+            }
+            return true;
+        }
+        if (fnUpper == "STRFTIME") {
+            if (args.Count < 1) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            string fmt = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(fmt)) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            CubeDateTimeVal dt = new CubeDateTimeVal();
+            if (!CubeSqlDateTime.EvalDateTimeArgs(args, 1, tbl, row, out dt)) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            result = CubeSqlDateTime.FormatStrftime(fmt, dt);
+            return true;
+        }
+        if (fnUpper == "TIMEDIFF") {
+            if (args.Count != 2) {
+                result = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            string aRaw = CubeSqlAdvanced.EvalExpr(args[0], tbl, row);
+            string bRaw = CubeSqlAdvanced.EvalExpr(args[1], tbl, row);
+            result = CubeSqlDateTime.EvalTimeDiff(aRaw, bRaw);
+            return true;
+        }
+        return false;
+    }
+}
