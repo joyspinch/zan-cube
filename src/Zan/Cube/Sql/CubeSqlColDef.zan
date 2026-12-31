@@ -14,6 +14,7 @@ public class CubeSqlColDef {
     public bool hasDefault;
     public CubeSqlVal? defaultVal;
     public List<string>? checkExprs;
+    public CubeSqlFkDef? fkDef;
 
     public CubeSqlColDef(string name, int dataType, int fixedLen, bool isPrimaryKey, bool autoIncrement) {
         this.name = name != null ? name : "";
@@ -26,5 +27,6 @@ public class CubeSqlColDef {
         this.hasDefault = false;
         this.defaultVal = null;
         this.checkExprs = null;
+        this.fkDef = null;
     }
 }

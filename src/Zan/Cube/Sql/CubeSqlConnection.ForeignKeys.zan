@@ -1,0 +1,895 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+internal class CubeSqlFkRef {
+    public string childTable;
+    public CubeSqlFkDef fk;
+
+    public CubeSqlFkRef(string childTable, CubeSqlFkDef fk) {
+        this.childTable = childTable;
+        this.fk = fk;
+    }
+}
+
+// SQLite 兼容外键约束执行引擎：
+// 1. PRAGMA foreign_keys [= ON|OFF|1|0|TRUE|FALSE] 与 PRAGMA foreign_key_list(table)
+// 2. 外键元数据持久化（__sql_fks:<table>）与出边/入边缓存
+// 3. 子表 INSERT / UPDATE / UPSERT / ALTER ADD COLUMN / 并发 COMMIT 参照完整性校验（MATCH SIMPLE NULL 语义）
+// 4. 父表 DELETE / UPDATE 级联参照动作（NO ACTION / RESTRICT / CASCADE / SET NULL / SET DEFAULT），多层级联原子回滚
+public partial class CubeSqlConnection {
+    private static const int MAX_FK_CASCADE_DEPTH = 32;
+
+    private static string JoinStringListComma(List<string> cols) {
+        string s = "";
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            if (i > 0) { s = s + ","; }
+            s = s + cols[i];
+        }
+        return s;
+    }
+
+    private static List<string> SplitCommaNonEmpty(string raw) {
+        List<string> res = new List<string>();
+        if (raw == null || raw.Length == 0) { return res; }
+        List<string> parts = raw.Split(",");
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string p = parts[i].Trim();
+            if (p.Length > 0) { res.Add(p); }
+        }
+        return res;
+    }
+
+    private static List<CubeSqlFkDef> DecodeTableFks(string raw) {
+        List<CubeSqlFkDef> list = new List<CubeSqlFkDef>();
+        if (raw == null || raw.Length == 0) { return list; }
+        List<string> lines = raw.Split("\x1e");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i];
+            if (ln.Length == 0) { continue; }
+            List<string> f = ln.Split("\x1f");
+            if (f.Count < 5) { continue; }
+            string pTbl = f[0];
+            List<string> cCols = CubeSqlConnection.SplitCommaNonEmpty(f[1]);
+            List<string> pCols = CubeSqlConnection.SplitCommaNonEmpty(f[2]);
+            int onDel = (int)Convert.ToInt64(f[3]);
+            int onUpd = (int)Convert.ToInt64(f[4]);
+            if (pTbl.Length > 0 && cCols.Count > 0) {
+                list.Add(new CubeSqlFkDef(cCols, pTbl, pCols, onDel, onUpd));
+            }
+        }
+        return list;
+    }
+
+    private static string EncodeTableFks(List<CubeSqlFkDef> fks) {
+        string enc = "";
+        for (int i = 0; i < fks.Count; i = i + 1) {
+            CubeSqlFkDef fk = fks[i];
+            if (i > 0) { enc = enc + "\x1e"; }
+            enc = enc + fk.parentTable
+                + "\x1f" + CubeSqlConnection.JoinStringListComma(fk.childCols)
+                + "\x1f" + CubeSqlConnection.JoinStringListComma(fk.parentCols)
+                + "\x1f" + Convert.ToString(fk.onDelete)
+                + "\x1f" + Convert.ToString(fk.onUpdate);
+        }
+        return enc;
+    }
+
+    private List<CubeSqlFkDef> GetTableFksLocked(string tableName) {
+        List<CubeSqlFkDef> cached;
+        if (this.fkOutCache.TryGetValue(tableName, out cached)) { return cached; }
+        string raw = this.db!.kv!.Get("__sql_fks:" + tableName);
+        List<CubeSqlFkDef> fks = CubeSqlConnection.DecodeTableFks(raw);
+        this.fkOutCache[tableName] = fks;
+        return fks;
+    }
+
+    private bool HasOutgoingFksLocked(string tableName) {
+        return this.GetTableFksLocked(tableName).Count > 0;
+    }
+
+    private void SaveTableFksLocked(string tableName, List<CubeSqlFkDef> fks) {
+        this.fkOutCache[tableName] = fks;
+        this.fkInCache.Clear();
+        if (fks.Count == 0) {
+            this.db!.kv!.Delete("__sql_fks:" + tableName);
+        } else {
+            this.db!.kv!.Put("__sql_fks:" + tableName, CubeSqlConnection.EncodeTableFks(fks));
+        }
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private void AppendTableFkLocked(string tableName, CubeSqlFkDef fk) {
+        this.fkOutCache.Remove(tableName);
+        List<CubeSqlFkDef> fks = this.GetTableFksLocked(tableName);
+        List<CubeSqlFkDef> copy = new List<CubeSqlFkDef>(fks.Count + 1);
+        for (int i = 0; i < fks.Count; i = i + 1) { copy.Add(fks[i]); }
+        copy.Add(fk);
+        this.SaveTableFksLocked(tableName, copy);
+    }
+
+    private List<CubeSqlFkRef> GetIncomingFksLocked(string parentTable, bool holdingCommitLock = false) {
+        string pLow = CubeSqlParser.AsciiLower(parentTable);
+        List<CubeSqlFkRef> cached;
+        if (this.fkInCache.TryGetValue(pLow, out cached)) { return cached; }
+        List<CubeSqlFkRef> list = new List<CubeSqlFkRef>();
+        if (this.db != null && this.db!.kv != null) {
+            List<KvEntry> entries = new List<KvEntry>();
+            string prefix = "__sql_fks:";
+            this.db!.kv!.ScanPrefix(prefix, 0, entries);
+            CubeSharedDbEntry? se = this.sharedEntry;
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                string k = entries[i].key;
+                if (k.Length <= prefix.Length) { continue; }
+                string childTbl = k.Substring(prefix.Length);
+                if (this.IsTableDroppedInTxLocked(childTbl)) { continue; }
+                if (se != null && (holdingCommitLock ? se.IsTableHiddenFromConnNoLock(childTbl, this.connId) : se.IsTableHiddenFromConn(childTbl, this.connId))) {
+                    continue;
+                }
+                List<CubeSqlFkDef> cfks = CubeSqlConnection.DecodeTableFks(entries[i].val);
+                for (int fi = 0; fi < cfks.Count; fi = fi + 1) {
+                    if (CubeSqlParser.AsciiLower(cfks[fi].parentTable) == pLow) {
+                        list.Add(new CubeSqlFkRef(childTbl, cfks[fi]));
+                    }
+                }
+            }
+        }
+        this.fkInCache[pLow] = list;
+        return list;
+    }
+
+    private bool HasIncomingFksLocked(string parentTable, bool holdingCommitLock = false) {
+        return this.GetIncomingFksLocked(parentTable, holdingCommitLock).Count > 0;
+    }
+
+    private List<string> ResolveFkParentColsLocked(CubeSqlFkDef fk, RecordSchema parentSchema) {
+        if (fk.parentCols.Count > 0) { return fk.parentCols; }
+        List<string> pks = this.GetTablePkColsLocked(fk.parentTable);
+        if (pks.Count > 0) { return pks; }
+        if (parentSchema.FindColumn("id") != null) {
+            List<string> fb = new List<string>(1);
+            fb.Add("id");
+            return fb;
+        }
+        return pks;
+    }
+
+    private void ValidateFkDefsForCreateLocked(string tableName, RecordSchema schema, List<CubeSqlFkDef> fks) {
+        for (int i = 0; i < fks.Count; i = i + 1) {
+            CubeSqlFkDef fk = fks[i];
+            if (fk.childCols.Count == 0) {
+                this.lastError = "FOREIGN KEY constraint has no child columns";
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            if (fk.parentCols.Count > 0 && fk.parentCols.Count != fk.childCols.Count) {
+                this.lastError = "number of columns in foreign key does not match the number of columns in the referenced table";
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            for (int c = 0; c < fk.childCols.Count; c = c + 1) {
+                if (schema.FindColumn(fk.childCols[c]) == null) {
+                    this.lastError = "unknown column \"" + fk.childCols[c] + "\" in foreign key definition";
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+            }
+        }
+    }
+
+    private DbResult QueryPragmaForeignKeysLocked() {
+        DbResult res = new DbResult();
+        res.SetColumnCount(1);
+        res.AddColumnName("foreign_keys");
+        List<DbCell> cells = new List<DbCell>(1);
+        List<string> texts = new List<string>(1);
+        DbCell c = new DbCell();
+        c.kind = 1;
+        c.ival = this.foreignKeysEnabled ? 1L : 0L;
+        cells.Add(c);
+        texts.Add("");
+        res.AddRowCells(cells, texts);
+        return res;
+    }
+
+    private DbResult QueryPragmaForeignKeyListLocked(string tableName) {
+        DbResult res = new DbResult();
+        res.SetColumnCount(8);
+        res.AddColumnName("id");
+        res.AddColumnName("seq");
+        res.AddColumnName("table");
+        res.AddColumnName("from");
+        res.AddColumnName("to");
+        res.AddColumnName("on_update");
+        res.AddColumnName("on_delete");
+        res.AddColumnName("match");
+        if (tableName == null || tableName.Length == 0 || !this.TableExistsLocked(tableName)) {
+            return res;
+        }
+        List<CubeSqlFkDef> fks = this.GetTableFksLocked(tableName);
+        for (int i = 0; i < fks.Count; i = i + 1) {
+            CubeSqlFkDef fk = fks[i];
+            List<string> pCols = fk.parentCols;
+            if (pCols.Count == 0 && this.TableExistsLocked(fk.parentTable)) {
+                RecordTable prt = this.RequireTableLocked(fk.parentTable);
+                pCols = this.ResolveFkParentColsLocked(fk, prt.Schema());
+            }
+            string updName = CubeSqlFkDef.ActionName(fk.onUpdate);
+            string delName = CubeSqlFkDef.ActionName(fk.onDelete);
+            for (int seq = 0; seq < fk.childCols.Count; seq = seq + 1) {
+                List<string> row = new List<string>(8);
+                row.Add(Convert.ToString(i));
+                row.Add(Convert.ToString(seq));
+                row.Add(fk.parentTable);
+                row.Add(fk.childCols[seq]);
+                row.Add(seq < pCols.Count ? pCols[seq] : "");
+                row.Add(updName);
+                row.Add(delName);
+                row.Add("NONE");
+                res.AddRow(row);
+            }
+        }
+        return res;
+    }
+
+    private static bool IsIntLikeType(int dt) {
+        return dt == RecordDataType.Int64 || dt == RecordDataType.Int32 || dt == RecordDataType.Bool;
+    }
+
+    private static bool IsFloatLikeType(int dt) {
+        return dt == RecordDataType.Float64 || dt == RecordDataType.Float32;
+    }
+
+    private static long ReadIntLikeVal(RecordRow row, RecordColumn col) {
+        int dt = col.dataType;
+        if (dt == RecordDataType.Int64) { return row.GetInt64Fast(col); }
+        if (dt == RecordDataType.Int32) { return (long)row.GetInt32Fast(col); }
+        return row.GetBool(col.name) ? 1L : 0L;
+    }
+
+    private static double ReadFloatLikeVal(RecordRow row, RecordColumn col) {
+        int dt = col.dataType;
+        if (dt == RecordDataType.Float64) { return row.GetFloat64(col.name); }
+        if (dt == RecordDataType.Float32) { return (double)row.GetFloat32(col.name); }
+        return (double)CubeSqlConnection.ReadIntLikeVal(row, col);
+    }
+
+    private static bool RowColEqualsCross(RecordRow a, RecordColumn ca, RecordRow b, RecordColumn cb) {
+        bool na = a.IsNullCol(ca.colIndex);
+        bool nb = b.IsNullCol(cb.colIndex);
+        if (na || nb) { return na && nb; }
+        int da = ca.dataType;
+        int db = cb.dataType;
+        if (CubeSqlConnection.IsIntLikeType(da) && CubeSqlConnection.IsIntLikeType(db)) {
+            return CubeSqlConnection.ReadIntLikeVal(a, ca) == CubeSqlConnection.ReadIntLikeVal(b, cb);
+        }
+        if ((CubeSqlConnection.IsFloatLikeType(da) || CubeSqlConnection.IsIntLikeType(da))
+            && (CubeSqlConnection.IsFloatLikeType(db) || CubeSqlConnection.IsIntLikeType(db))) {
+            return CubeSqlConnection.ReadFloatLikeVal(a, ca) == CubeSqlConnection.ReadFloatLikeVal(b, cb);
+        }
+        return CubeSqlConnection.ColValueKey(a, ca) == CubeSqlConnection.ColValueKey(b, cb);
+    }
+
+    private static bool RowMatchesCrossCols(
+        RecordRow childRow, RecordSchema childSchema, List<string> childCols,
+        RecordRow parentRow, RecordSchema parentSchema, List<string> parentCols) {
+        if (childCols.Count == 0 || childCols.Count != parentCols.Count) { return false; }
+        for (int i = 0; i < childCols.Count; i = i + 1) {
+            RecordColumn? cc = childSchema.FindColumn(childCols[i]);
+            RecordColumn? pc = parentSchema.FindColumn(parentCols[i]);
+            if (cc == null || pc == null) { return false; }
+            if (childRow.IsNullCol(cc.colIndex) || parentRow.IsNullCol(pc.colIndex)) { return false; }
+            if (!CubeSqlConnection.RowColEqualsCross(childRow, cc, parentRow, pc)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool CopyCrossColVal(RecordRow dst, RecordColumn dstCol, RecordRow src, RecordColumn srcCol) {
+        if (src.IsNullCol(srcCol.colIndex)) {
+            dst.SetNullCol(dstCol.colIndex, true);
+            return true;
+        }
+        dst.SetNullCol(dstCol.colIndex, false);
+        int tdt = dstCol.dataType;
+        int sdt = srcCol.dataType;
+        if (tdt == RecordDataType.Int64) {
+            long v = CubeSqlConnection.IsIntLikeType(sdt) ? CubeSqlConnection.ReadIntLikeVal(src, srcCol)
+                   : (CubeSqlConnection.IsFloatLikeType(sdt) ? (long)CubeSqlConnection.ReadFloatLikeVal(src, srcCol)
+                   : (src.GetStr(srcCol.name).Length > 0 ? Convert.ToInt64(src.GetStr(srcCol.name)) : 0L));
+            dst.SetInt64Fast(dstCol, v);
+        } else if (tdt == RecordDataType.Int32) {
+            long v = CubeSqlConnection.IsIntLikeType(sdt) ? CubeSqlConnection.ReadIntLikeVal(src, srcCol)
+                   : (CubeSqlConnection.IsFloatLikeType(sdt) ? (long)CubeSqlConnection.ReadFloatLikeVal(src, srcCol)
+                   : (src.GetStr(srcCol.name).Length > 0 ? Convert.ToInt64(src.GetStr(srcCol.name)) : 0L));
+            dst.SetInt32Fast(dstCol, (int)v);
+        } else if (tdt == RecordDataType.Float64) {
+            double dv = (CubeSqlConnection.IsFloatLikeType(sdt) || CubeSqlConnection.IsIntLikeType(sdt))
+                ? CubeSqlConnection.ReadFloatLikeVal(src, srcCol)
+                : (src.GetStr(srcCol.name).Length > 0 ? src.GetStr(srcCol.name).ToDouble() : 0.0);
+            dst.SetFloat64(dstCol.name, dv);
+        } else if (tdt == RecordDataType.Float32) {
+            double dv = (CubeSqlConnection.IsFloatLikeType(sdt) || CubeSqlConnection.IsIntLikeType(sdt))
+                ? CubeSqlConnection.ReadFloatLikeVal(src, srcCol)
+                : (src.GetStr(srcCol.name).Length > 0 ? src.GetStr(srcCol.name).ToDouble() : 0.0);
+            dst.SetFloat32(dstCol.name, (float)dv);
+        } else if (tdt == RecordDataType.Bool) {
+            bool bv = CubeSqlConnection.IsIntLikeType(sdt) ? CubeSqlConnection.ReadIntLikeVal(src, srcCol) != 0L
+                    : (CubeSqlConnection.IsFloatLikeType(sdt) ? CubeSqlConnection.ReadFloatLikeVal(src, srcCol) != 0.0
+                    : src.GetStr(srcCol.name).Length > 0 && src.GetStr(srcCol.name) != "0");
+            dst.SetBool(dstCol.name, bv);
+        } else if (tdt == RecordDataType.VarStr) {
+            string sv = (sdt == RecordDataType.VarStr || sdt == RecordDataType.FixedStr)
+                ? src.GetStr(srcCol.name) : CubeSqlConnection.ColValueKey(src, srcCol);
+            dst.SetVarStrFast(dstCol, sv);
+        } else {
+            string sv = (sdt == RecordDataType.VarStr || sdt == RecordDataType.FixedStr)
+                ? src.GetStr(srcCol.name) : CubeSqlConnection.ColValueKey(src, srcCol);
+            dst.SetStrFast(dstCol, sv);
+        }
+        return false;
+    }
+
+    private bool ParentRowExistsForChildLocked(
+        CubeSqlFkDef fk, RecordRow childRow, RecordSchema childSchema,
+        CubeDbTx? tx, List<RecordRow>? selfPrepRows, List<bool>? selfPrepDeleted,
+        string childTableName, bool holdingCommitLock,
+        Dict<int, bool>? parentExcludePhysIds = null) {
+        // SQL MATCH SIMPLE：任意子表外键列为 NULL 时直接通过校验
+        for (int i = 0; i < fk.childCols.Count; i = i + 1) {
+            RecordColumn? cc = childSchema.FindColumn(fk.childCols[i]);
+            if (cc == null || childRow.IsNullCol(cc.colIndex)) { return true; }
+        }
+        if (!this.TableExistsInternalLocked(fk.parentTable, holdingCommitLock)) {
+            return false;
+        }
+        RecordTable prt = this.RequireTableInternalLocked(fk.parentTable, holdingCommitLock);
+        RecordSchema pSchema = prt.Schema();
+        List<string> pCols = this.ResolveFkParentColsLocked(fk, pSchema);
+        if (pCols.Count == 0 || pCols.Count != fk.childCols.Count) {
+            return false;
+        }
+
+        // 自引用表允许引用同批已构造行或自身主键
+        if (CubeSqlParser.AsciiLower(fk.parentTable) == CubeSqlParser.AsciiLower(childTableName)) {
+            if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, childRow, pSchema, pCols)) {
+                return true;
+            }
+            if (selfPrepRows != null) {
+                for (int pi = 0; pi < selfPrepRows.Count; pi = pi + 1) {
+                    if (selfPrepDeleted != null && pi < selfPrepDeleted.Count && selfPrepDeleted[pi]) { continue; }
+                    if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, selfPrepRows[pi], pSchema, pCols)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if (tx != null) {
+            List<RecordRow>? pStg = tx.GetStagedInserts(fk.parentTable);
+            if (pStg != null) {
+                for (int si = 0; si < pStg.Count; si = si + 1) {
+                    if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, pStg[si], pSchema, pCols)) {
+                        return true;
+                    }
+                }
+            }
+            bool foundInTx = false;
+            tx.ScanCommittedSnapshot(fk.parentTable, (int id, RecordRow prow) => {
+                if (parentExcludePhysIds != null && parentExcludePhysIds.ContainsKey(id)) { return true; }
+                if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, prow, pSchema, pCols)) {
+                    foundInTx = true;
+                    return false;
+                }
+                return true;
+            });
+            return foundInTx;
+        }
+
+        // 无事务时优先利用父表稠密主键或分页/哈希索引点查
+        RecordColumn? cc0 = childSchema.FindColumn(fk.childCols[0]);
+        RecordColumn? pc0 = pSchema.FindColumn(pCols[0]);
+        if (cc0 != null && pc0 != null) {
+            if (this.IsDenseIdFastPathLocked(fk.parentTable, pSchema, pc0.name) && CubeSqlConnection.IsIntLikeType(cc0.dataType)) {
+                long pid = CubeSqlConnection.ReadIntLikeVal(childRow, cc0);
+                if (pid >= 1L && pid <= (long)prt.TotalRows()) {
+                    if (parentExcludePhysIds == null || !parentExcludePhysIds.ContainsKey((int)pid)) {
+                        RecordRow? prow = prt.Get((int)pid);
+                        if (prow != null && CubeSqlConnection.VerifyDenseIdRow(prow, (int)pid, pSchema)) {
+                            if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, prow, pSchema, pCols)) {
+                                return true;
+                            }
+                            if (pCols.Count == 1) { return false; }
+                        }
+                    }
+                }
+            }
+            List<int>? cands = null;
+            if (prt.GetPagedIndex(pc0.name) != null && CubeSqlConnection.IsIntLikeType(pc0.dataType) && CubeSqlConnection.IsIntLikeType(cc0.dataType)) {
+                cands = prt.FindIdsByPagedIndex(pc0.name, CubeSqlConnection.ReadIntLikeVal(childRow, cc0));
+            } else if (prt.HasIndex(pc0.name)) {
+                if (CubeSqlConnection.IsIntLikeType(pc0.dataType) && CubeSqlConnection.IsIntLikeType(cc0.dataType)) {
+                    cands = prt.FindIdsByInt64(pc0.name, CubeSqlConnection.ReadIntLikeVal(childRow, cc0));
+                } else {
+                    cands = prt.FindIdsByIndex(pc0.name, CubeSqlConnection.ColValueKey(childRow, cc0));
+                }
+            }
+            if (cands != null) {
+                for (int ci = 0; ci < cands.Count; ci = ci + 1) {
+                    int id = cands[ci];
+                    if (parentExcludePhysIds != null && parentExcludePhysIds.ContainsKey(id)) { continue; }
+                    RecordRow? prow = prt.Get(id);
+                    if (prow != null && CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, prow, pSchema, pCols)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        bool found = false;
+        prt.ScanZeroAlloc((int id, RecordRow prow) => {
+            if (parentExcludePhysIds != null && parentExcludePhysIds.ContainsKey(id)) { return true; }
+            if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, prow, pSchema, pCols)) {
+                found = true;
+                return false;
+            }
+            return true;
+        });
+        return found;
+    }
+
+    private void ValidateChildFkRowLocked(
+        string tableName, RecordSchema schema, RecordRow row,
+        CubeDbTx? tx, List<RecordRow>? selfPrepRows, List<bool>? selfPrepDeleted,
+        bool holdingCommitLock, Dict<int, bool>? parentExcludePhysIds = null) {
+        if (!this.foreignKeysEnabled) { return; }
+        List<CubeSqlFkDef> fks = this.GetTableFksLocked(tableName);
+        if (fks.Count == 0) { return; }
+        for (int i = 0; i < fks.Count; i = i + 1) {
+            CubeSqlFkDef fk = fks[i];
+            if (!this.ParentRowExistsForChildLocked(fk, row, schema, tx, selfPrepRows, selfPrepDeleted, tableName, holdingCommitLock, parentExcludePhysIds)) {
+                this.lastError = "FOREIGN KEY constraint failed: " + tableName + " -> " + fk.parentTable;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+    }
+
+    private void CheckDropTableFkLocked(string tableName) {
+        if (!this.foreignKeysEnabled) { return; }
+        List<CubeSqlFkRef> incoming = this.GetIncomingFksLocked(tableName, false);
+        if (incoming.Count == 0) { return; }
+        string tblLow = CubeSqlParser.AsciiLower(tableName);
+        CubeDbTx? tx = this.inTxn ? this.activeTx : null;
+        for (int i = 0; i < incoming.Count; i = i + 1) {
+            string childTbl = incoming[i].childTable;
+            if (CubeSqlParser.AsciiLower(childTbl) == tblLow) { continue; }
+            if (!this.TableExistsLocked(childTbl)) { continue; }
+            CubeSqlFkDef fk = incoming[i].fk;
+            RecordTable crt = this.RequireTableLocked(childTbl);
+            RecordSchema cSchema = crt.Schema();
+            bool hasRefRow = false;
+            if (tx != null) {
+                tx.ScanVisible(childTbl, (int _id, RecordRow row) => {
+                    if (!CubeSqlConnection.RowHasNullInCols(row, cSchema, fk.childCols)) {
+                        hasRefRow = true;
+                        return false;
+                    }
+                    return true;
+                });
+            } else {
+                crt.ScanZeroAlloc((int _id, RecordRow row) => {
+                    if (!CubeSqlConnection.RowHasNullInCols(row, cSchema, fk.childCols)) {
+                        hasRefRow = true;
+                        return false;
+                    }
+                    return true;
+                });
+            }
+            if (hasRefRow) {
+                this.lastError = "FOREIGN KEY constraint failed: cannot drop table " + tableName + " referenced by " + childTbl;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+    }
+
+    private bool SurvivingParentExistsForKeyLocked(
+        string parentTable, RecordSchema parentSchema, List<string> pCols,
+        RecordRow probeParentRow, CubeDbTx tx, bool holdingCommitLock) {
+        if (!this.TableExistsInternalLocked(parentTable, holdingCommitLock)) { return false; }
+        List<RecordRow>? pStg = tx.GetStagedInserts(parentTable);
+        if (pStg != null) {
+            for (int si = 0; si < pStg.Count; si = si + 1) {
+                if (CubeSqlConnection.RowMatchesCrossCols(probeParentRow, parentSchema, pCols, pStg[si], parentSchema, pCols)) {
+                    return true;
+                }
+            }
+        }
+        bool found = false;
+        tx.ScanCommittedSnapshot(parentTable, (int _id, RecordRow prow) => {
+            if (CubeSqlConnection.RowMatchesCrossCols(probeParentRow, parentSchema, pCols, prow, parentSchema, pCols)) {
+                found = true;
+                return false;
+            }
+            return true;
+        });
+        return found;
+    }
+
+    private void ApplyParentDeleteFkActionsLocked(
+        string parentTable, RecordSchema parentSchema,
+        List<RecordRow> deletedRows, CubeDbTx tx, int depth, bool holdingCommitLock) {
+        if (!this.foreignKeysEnabled || deletedRows.Count == 0) { return; }
+        if (depth > CubeSqlConnection.MAX_FK_CASCADE_DEPTH) {
+            this.lastError = "FOREIGN KEY cascade depth exceeded";
+            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+        }
+        List<CubeSqlFkRef> incoming = this.GetIncomingFksLocked(parentTable, holdingCommitLock);
+        if (incoming.Count == 0) { return; }
+
+        for (int ri = 0; ri < incoming.Count; ri = ri + 1) {
+            string childTable = incoming[ri].childTable;
+            CubeSqlFkDef fk = incoming[ri].fk;
+            if (!this.TableExistsInternalLocked(childTable, holdingCommitLock)) { continue; }
+            RecordTable crt = this.RequireTableInternalLocked(childTable, holdingCommitLock);
+            RecordSchema cSchema = crt.Schema();
+            List<string> pCols = this.ResolveFkParentColsLocked(fk, parentSchema);
+            if (pCols.Count == 0 || pCols.Count != fk.childCols.Count) { continue; }
+
+            // 筛选真正失去父键的被删父行（排除尚有同键存活父行的罕见情况）
+            List<RecordRow> lostParents = new List<RecordRow>();
+            for (int di = 0; di < deletedRows.Count; di = di + 1) {
+                if (CubeSqlConnection.RowHasNullInCols(deletedRows[di], parentSchema, pCols)) { continue; }
+                if (!this.SurvivingParentExistsForKeyLocked(parentTable, parentSchema, pCols, deletedRows[di], tx, holdingCommitLock)) {
+                    lostParents.Add(deletedRows[di]);
+                }
+            }
+            if (lostParents.Count == 0) { continue; }
+
+            // 收集所有引用了 lostParents 的可见子行（含已提交快照与同事务暂存插入行）
+            List<int> matchIds = new List<int>();
+            List<RecordRow> matchRows = new List<RecordRow>();
+            tx.ScanCommittedSnapshot(childTable, (int cid, RecordRow crow) => {
+                for (int lp = 0; lp < lostParents.Count; lp = lp + 1) {
+                    if (CubeSqlConnection.RowMatchesCrossCols(crow, cSchema, fk.childCols, lostParents[lp], parentSchema, pCols)) {
+                        matchIds.Add(cid);
+                        matchRows.Add(CubeSqlConnection.CloneRow(crow, cSchema, crt));
+                        break;
+                    }
+                }
+                return true;
+            });
+            List<RecordRow>? cStg = tx.GetStagedInserts(childTable);
+            if (cStg != null) {
+                for (int si = 0; si < cStg.Count; si = si + 1) {
+                    RecordRow srow = cStg[si];
+                    for (int lp = 0; lp < lostParents.Count; lp = lp + 1) {
+                        if (CubeSqlConnection.RowMatchesCrossCols(srow, cSchema, fk.childCols, lostParents[lp], parentSchema, pCols)) {
+                            matchIds.Add(srow.id);
+                            matchRows.Add(CubeSqlConnection.CloneRow(srow, cSchema, crt));
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matchIds.Count == 0) { continue; }
+
+            int act = fk.onDelete;
+            if (act == CubeSqlFkDef.ACTION_NO_ACTION || act == CubeSqlFkDef.ACTION_RESTRICT) {
+                this.lastError = "FOREIGN KEY constraint failed: " + childTable + " references " + parentTable;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+            if (act == CubeSqlFkDef.ACTION_CASCADE) {
+                for (int mi = 0; mi < matchIds.Count; mi = mi + 1) {
+                    tx.Delete(childTable, matchIds[mi]);
+                }
+                this.ApplyParentDeleteFkActionsLocked(childTable, cSchema, matchRows, tx, depth + 1, holdingCommitLock);
+                continue;
+            }
+            if (act == CubeSqlFkDef.ACTION_SET_NULL || act == CubeSqlFkDef.ACTION_SET_DEFAULT) {
+                List<CubeSqlColMeta> cMetas = this.GetTableColMetaLocked(childTable);
+                List<string> cPkCols = this.GetTablePkColsLocked(childTable);
+                List<RecordRow> childOlds = new List<RecordRow>(matchIds.Count);
+                List<RecordRow> childNews = new List<RecordRow>(matchIds.Count);
+                bool anyNull = false;
+                for (int mi = 0; mi < matchIds.Count; mi = mi + 1) {
+                    int cid = matchIds[mi];
+                    RecordRow oldChild = matchRows[mi];
+                    RecordRow newChild = CubeSqlConnection.CloneRow(oldChild, cSchema, crt);
+                    for (int ci = 0; ci < fk.childCols.Count; ci = ci + 1) {
+                        RecordColumn? cc = cSchema.FindColumn(fk.childCols[ci]);
+                        if (cc == null) { continue; }
+                        if (act == CubeSqlFkDef.ACTION_SET_NULL) {
+                            newChild.SetNullCol(cc.colIndex, true);
+                            anyNull = true;
+                        } else {
+                            CubeSqlColMeta? cm = CubeSqlConnection.FindColMeta(cMetas, cc.name);
+                            if (cm != null && cm.hasDefault) {
+                                CubeSqlConnection.ApplyDefaultToRow(newChild, cc, cm);
+                                if (newChild.IsNullCol(cc.colIndex)) { anyNull = true; }
+                            } else {
+                                newChild.SetNullCol(cc.colIndex, true);
+                                anyNull = true;
+                            }
+                        }
+                    }
+                    this.ValidateRowConstraintsLocked(crt, childTable, cSchema, newChild, cMetas, cPkCols, cid, tx);
+                    tx.Update(childTable, cid, newChild);
+                    childOlds.Add(oldChild);
+                    childNews.Add(newChild);
+                }
+                if (anyNull) { this.MarkTableHasNullsLocked(childTable); }
+                this.ApplyParentUpdateFkActionsLocked(childTable, cSchema, childOlds, childNews, tx, depth + 1, holdingCommitLock);
+            }
+        }
+    }
+
+    private static bool ParentKeyColsChanged(RecordRow oldRow, RecordRow newRow, RecordSchema pSchema, List<string> pCols) {
+        for (int i = 0; i < pCols.Count; i = i + 1) {
+            RecordColumn? pc = pSchema.FindColumn(pCols[i]);
+            if (pc == null) { continue; }
+            if (!CubeSqlConnection.RowColEquals(oldRow, newRow, pc)) { return true; }
+        }
+        return false;
+    }
+
+    private void ApplyParentUpdateFkActionsLocked(
+        string parentTable, RecordSchema parentSchema,
+        List<RecordRow> oldRows, List<RecordRow> newRows,
+        CubeDbTx tx, int depth, bool holdingCommitLock) {
+        if (!this.foreignKeysEnabled || oldRows.Count == 0) { return; }
+        if (depth > CubeSqlConnection.MAX_FK_CASCADE_DEPTH) {
+            this.lastError = "FOREIGN KEY cascade depth exceeded";
+            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+        }
+        List<CubeSqlFkRef> incoming = this.GetIncomingFksLocked(parentTable, holdingCommitLock);
+        if (incoming.Count == 0) { return; }
+
+        for (int ri = 0; ri < incoming.Count; ri = ri + 1) {
+            string childTable = incoming[ri].childTable;
+            CubeSqlFkDef fk = incoming[ri].fk;
+            if (!this.TableExistsInternalLocked(childTable, holdingCommitLock)) { continue; }
+            RecordTable crt = this.RequireTableInternalLocked(childTable, holdingCommitLock);
+            RecordSchema cSchema = crt.Schema();
+            List<string> pCols = this.ResolveFkParentColsLocked(fk, parentSchema);
+            if (pCols.Count == 0 || pCols.Count != fk.childCols.Count) { continue; }
+
+            List<RecordRow> chgOlds = new List<RecordRow>();
+            List<RecordRow> chgNews = new List<RecordRow>();
+            for (int i = 0; i < oldRows.Count; i = i + 1) {
+                if (CubeSqlConnection.RowHasNullInCols(oldRows[i], parentSchema, pCols)) { continue; }
+                if (!CubeSqlConnection.ParentKeyColsChanged(oldRows[i], newRows[i], parentSchema, pCols)) { continue; }
+                if (!this.SurvivingParentExistsForKeyLocked(parentTable, parentSchema, pCols, oldRows[i], tx, holdingCommitLock)) {
+                    chgOlds.Add(oldRows[i]);
+                    chgNews.Add(newRows[i]);
+                }
+            }
+            if (chgOlds.Count == 0) { continue; }
+
+            List<int> matchIds = new List<int>();
+            List<RecordRow> matchRows = new List<RecordRow>();
+            List<int> matchParentIdx = new List<int>();
+            tx.ScanCommittedSnapshot(childTable, (int cid, RecordRow crow) => {
+                for (int pi = 0; pi < chgOlds.Count; pi = pi + 1) {
+                    if (CubeSqlConnection.RowMatchesCrossCols(crow, cSchema, fk.childCols, chgOlds[pi], parentSchema, pCols)) {
+                        matchIds.Add(cid);
+                        matchRows.Add(CubeSqlConnection.CloneRow(crow, cSchema, crt));
+                        matchParentIdx.Add(pi);
+                        break;
+                    }
+                }
+                return true;
+            });
+            List<RecordRow>? cStg = tx.GetStagedInserts(childTable);
+            if (cStg != null) {
+                for (int si = 0; si < cStg.Count; si = si + 1) {
+                    RecordRow srow = cStg[si];
+                    for (int pi = 0; pi < chgOlds.Count; pi = pi + 1) {
+                        if (CubeSqlConnection.RowMatchesCrossCols(srow, cSchema, fk.childCols, chgOlds[pi], parentSchema, pCols)) {
+                            matchIds.Add(srow.id);
+                            matchRows.Add(CubeSqlConnection.CloneRow(srow, cSchema, crt));
+                            matchParentIdx.Add(pi);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matchIds.Count == 0) { continue; }
+
+            int act = fk.onUpdate;
+            if (act == CubeSqlFkDef.ACTION_NO_ACTION || act == CubeSqlFkDef.ACTION_RESTRICT) {
+                this.lastError = "FOREIGN KEY constraint failed: " + childTable + " references " + parentTable;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+
+            List<CubeSqlColMeta> cMetas = this.GetTableColMetaLocked(childTable);
+            List<string> cPkCols = this.GetTablePkColsLocked(childTable);
+            List<RecordRow> childOlds = new List<RecordRow>(matchIds.Count);
+            List<RecordRow> childNews = new List<RecordRow>(matchIds.Count);
+            bool anyNull = false;
+            for (int mi = 0; mi < matchIds.Count; mi = mi + 1) {
+                int cid = matchIds[mi];
+                RecordRow oldChild = matchRows[mi];
+                RecordRow newChild = CubeSqlConnection.CloneRow(oldChild, cSchema, crt);
+                RecordRow newParent = chgNews[matchParentIdx[mi]];
+                for (int ci = 0; ci < fk.childCols.Count; ci = ci + 1) {
+                    RecordColumn? cc = cSchema.FindColumn(fk.childCols[ci]);
+                    if (cc == null) { continue; }
+                    if (act == CubeSqlFkDef.ACTION_CASCADE) {
+                        RecordColumn? pc = parentSchema.FindColumn(pCols[ci]);
+                        if (pc != null) {
+                            if (CubeSqlConnection.CopyCrossColVal(newChild, cc, newParent, pc)) { anyNull = true; }
+                        }
+                    } else if (act == CubeSqlFkDef.ACTION_SET_NULL) {
+                        newChild.SetNullCol(cc.colIndex, true);
+                        anyNull = true;
+                    } else {
+                        CubeSqlColMeta? cm = CubeSqlConnection.FindColMeta(cMetas, cc.name);
+                        if (cm != null && cm.hasDefault) {
+                            CubeSqlConnection.ApplyDefaultToRow(newChild, cc, cm);
+                            if (newChild.IsNullCol(cc.colIndex)) { anyNull = true; }
+                        } else {
+                            newChild.SetNullCol(cc.colIndex, true);
+                            anyNull = true;
+                        }
+                    }
+                }
+                this.ValidateRowConstraintsLocked(crt, childTable, cSchema, newChild, cMetas, cPkCols, cid, tx);
+                tx.Update(childTable, cid, newChild);
+                childOlds.Add(oldChild);
+                childNews.Add(newChild);
+            }
+            if (anyNull) { this.MarkTableHasNullsLocked(childTable); }
+            this.ApplyParentUpdateFkActionsLocked(childTable, cSchema, childOlds, childNews, tx, depth + 1, holdingCommitLock);
+        }
+    }
+
+    // 提交期并发外键校验（在全局 sqlCommitLock 下核对最新已提交父表 + 本事务自身暂存父表改动）
+    private void ValidateChildRowAgainstCommittedParentLocked(
+        string childTable, RecordSchema childSchema, RecordRow childRow,
+        List<CubeSqlFkDef> outFks, CubeDbTx? commitTx) {
+        for (int i = 0; i < outFks.Count; i = i + 1) {
+            CubeSqlFkDef fk = outFks[i];
+            bool anyNull = false;
+            for (int c = 0; c < fk.childCols.Count; c = c + 1) {
+                RecordColumn? cc = childSchema.FindColumn(fk.childCols[c]);
+                if (cc == null || childRow.IsNullCol(cc.colIndex)) { anyNull = true; break; }
+            }
+            if (anyNull) { continue; }
+            if (!this.TableExistsInternalLocked(fk.parentTable, true)) {
+                this.lastError = "FOREIGN KEY constraint failed: " + childTable + " -> " + fk.parentTable;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+            RecordTable prt = this.RequireTableInternalLocked(fk.parentTable, true);
+            RecordSchema pSchema = prt.Schema();
+            List<string> pCols = this.ResolveFkParentColsLocked(fk, pSchema);
+            if (pCols.Count == 0 || pCols.Count != fk.childCols.Count) {
+                this.lastError = "FOREIGN KEY constraint failed: " + childTable + " -> " + fk.parentTable;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+            bool matched = false;
+            Dict<int, bool>? parentExclude = null;
+            if (commitTx != null && commitTx.stages != null) {
+                CubeDbTableStage pst;
+                if (commitTx.stages.TryGetValue(fk.parentTable, out pst)) {
+                    if (pst.inserts != null) {
+                        for (int si = 0; si < pst.inserts.Count; si = si + 1) {
+                            if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, pst.inserts[si], pSchema, pCols)) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched && pst.updates != null) {
+                        foreach (int uid in pst.updates) {
+                            if (CubeSqlConnection.RowMatchesCrossCols(childRow, childSchema, fk.childCols, pst.updates[uid], pSchema, pCols)) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched && ((pst.deletes != null && pst.deletes.Count() > 0) || (pst.updates != null && pst.updates.Count > 0))) {
+                        parentExclude = new Dict<int, bool>();
+                        if (pst.deletes != null) {
+                            foreach (int did in pst.deletes) { parentExclude[did] = true; }
+                        }
+                        if (pst.updates != null) {
+                            foreach (int uid in pst.updates) { parentExclude[uid] = true; }
+                        }
+                    }
+                }
+            }
+            if (!matched) {
+                matched = this.ParentRowExistsForChildLocked(fk, childRow, childSchema, null, null, null, childTable, true, parentExclude);
+            }
+            if (!matched) {
+                this.lastError = "FOREIGN KEY constraint failed: " + childTable + " -> " + fk.parentTable;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+    }
+
+    // 提交期并发校验：若其他连接并发插入了引用本事务待删/待改父键的子行，拒绝提交以保外键一致性
+    private void ValidateParentChangesAgainstCommittedChildrenLocked(CubeDbTx tx) {
+        if (tx.stages == null) { return; }
+        this.fkInCache.Clear();
+        foreach (string parentTable in tx.stages) {
+            CubeDbTableStage st = tx.stages[parentTable];
+            bool hasDel = st.deletes != null && st.deletes.Count() > 0;
+            bool hasUpd = st.updates != null && st.updates.Count > 0;
+            if (!hasDel && !hasUpd) { continue; }
+            List<CubeSqlFkRef> incoming = this.GetIncomingFksLocked(parentTable, true);
+            if (incoming.Count == 0) { continue; }
+            RecordTable prt = st.table;
+            RecordSchema pSchema = prt.Schema();
+
+            List<RecordRow> removedParents = new List<RecordRow>();
+            if (hasDel) {
+                foreach (int did in st.deletes) {
+                    RecordRow? orig = prt.Get(did);
+                    if (orig != null) { removedParents.Add(orig); }
+                }
+            }
+            if (hasUpd) {
+                foreach (int uid in st.updates) {
+                    RecordRow? orig = prt.Get(uid);
+                    if (orig != null) { removedParents.Add(orig); }
+                }
+            }
+            if (removedParents.Count == 0) { continue; }
+
+            for (int ri = 0; ri < incoming.Count; ri = ri + 1) {
+                string childTable = incoming[ri].childTable;
+                CubeSqlFkDef fk = incoming[ri].fk;
+                if (!this.TableExistsInternalLocked(childTable, true)) { continue; }
+                List<string> pCols = this.ResolveFkParentColsLocked(fk, pSchema);
+                if (pCols.Count == 0 || pCols.Count != fk.childCols.Count) { continue; }
+
+                // 仅检查在最终提交态下确实不再存在的父键
+                List<RecordRow> goneParents = new List<RecordRow>();
+                for (int pi = 0; pi < removedParents.Count; pi = pi + 1) {
+                    RecordRow cand = removedParents[pi];
+                    if (CubeSqlConnection.RowHasNullInCols(cand, pSchema, pCols)) { continue; }
+                    bool stillExists = false;
+                    if (st.inserts != null) {
+                        for (int si = 0; si < st.inserts.Count; si = si + 1) {
+                            if (CubeSqlConnection.RowMatchesCrossCols(cand, pSchema, pCols, st.inserts[si], pSchema, pCols)) { stillExists = true; break; }
+                        }
+                    }
+                    if (!stillExists && st.updates != null) {
+                        foreach (int uid in st.updates) {
+                            if (CubeSqlConnection.RowMatchesCrossCols(cand, pSchema, pCols, st.updates[uid], pSchema, pCols)) { stillExists = true; break; }
+                        }
+                    }
+                    if (!stillExists) { goneParents.Add(cand); }
+                }
+                if (goneParents.Count == 0) { continue; }
+
+                RecordTable crt = this.RequireTableInternalLocked(childTable, true);
+                RecordSchema cSchema = crt.Schema();
+                CubeDbTableStage? cst = null;
+                CubeDbTableStage foundCst;
+                if (tx.stages.TryGetValue(childTable, out foundCst)) { cst = foundCst; }
+
+                bool orphanChildFound = false;
+                crt.ScanZeroAlloc((int cid, RecordRow crow) => {
+                    if (cst != null && cst.deletes != null && cst.deletes.Contains(cid)) { return true; }
+                    RecordRow useRow = crow;
+                    if (cst != null && cst.updates != null) {
+                        RecordRow cu;
+                        if (cst.updates.TryGetValue(cid, out cu)) { useRow = cu; }
+                    }
+                    for (int gi = 0; gi < goneParents.Count; gi = gi + 1) {
+                        if (CubeSqlConnection.RowMatchesCrossCols(useRow, cSchema, fk.childCols, goneParents[gi], pSchema, pCols)) {
+                            orphanChildFound = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                if (orphanChildFound) {
+                    this.lastError = "FOREIGN KEY constraint failed: " + childTable + " references " + parentTable;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+        }
+    }
+}

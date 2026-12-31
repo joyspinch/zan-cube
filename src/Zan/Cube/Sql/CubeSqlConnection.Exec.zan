@@ -511,6 +511,12 @@ public partial class CubeSqlConnection {
         } else if (pn == "busy_timeout" && plan.pragmaVal.Length > 0) {
             int ms = (int)Convert.ToInt64(plan.pragmaVal);
             this.busyTimeoutMs = ms > 0 ? ms : 0;
+        } else if (pn == "foreign_keys" && plan.pragmaVal.Length > 0) {
+            if (pv == "ON" || pv == "1" || pv == "TRUE" || pv == "YES") {
+                this.foreignKeysEnabled = true;
+            } else if (pv == "OFF" || pv == "0" || pv == "FALSE" || pv == "NO") {
+                this.foreignKeysEnabled = false;
+            }
         }
     }
 
@@ -787,6 +793,7 @@ public partial class CubeSqlConnection {
         List<string> pkCols = new List<string>();
         List<CubeSqlColMeta> metas = new List<CubeSqlColMeta>();
         List<string> allChecks = new List<string>();
+        List<CubeSqlFkDef> allFks = new List<CubeSqlFkDef>();
         int addedCols = 0;
         if (defs != null) {
             for (int i = 0; i < defs.Count; i = i + 1) {
@@ -798,6 +805,9 @@ public partial class CubeSqlConnection {
                     for (int ci = 0; ci < cd.checkExprs!.Count; ci = ci + 1) {
                         allChecks.Add(cd.checkExprs![ci]);
                     }
+                }
+                if (cd.fkDef != null) {
+                    allFks.Add(cd.fkDef!);
                 }
                 CubeSqlColMeta cm = new CubeSqlColMeta(cd.name);
                 cm.notNull = cd.notNull;
@@ -829,6 +839,14 @@ public partial class CubeSqlConnection {
         for (int chi = 0; chi < allChecks.Count; chi = chi + 1) {
             CubeSqlPred cp = CubeSqlParser.ParsePredOnly(allChecks[chi]);
             this.ValidatePredColumnsLocked(cp, schema, plan.tableName);
+        }
+        if (plan.tableFks != null) {
+            for (int fi = 0; fi < plan.tableFks!.Count; fi = fi + 1) {
+                allFks.Add(plan.tableFks![fi]);
+            }
+        }
+        if (allFks.Count > 0) {
+            this.ValidateFkDefsForCreateLocked(plan.tableName, schema, allFks);
         }
         List<string>? tPks = plan.tablePkCols;
         if (tPks != null) {
@@ -903,6 +921,9 @@ public partial class CubeSqlConnection {
         this.SaveTableColMetaLocked(plan.tableName, metas);
         if (allChecks.Count > 0) {
             this.SaveTableCheckExprsLocked(plan.tableName, allChecks);
+        }
+        if (allFks.Count > 0) {
+            this.SaveTableFksLocked(plan.tableName, allFks);
         }
         this.BumpSharedMetaVersionLocked();
         if (this.inTxn) {
@@ -1059,6 +1080,7 @@ public partial class CubeSqlConnection {
             this.lastError = "no such table: " + plan.tableName;
             throw new DbException("no such table: " + plan.tableName, 1, DbProvider.SQLite);
         }
+        this.CheckDropTableFkLocked(plan.tableName);
         if (this.inTxn) {
             List<string>? created = this.txnCreatedTables;
             if (created != null) {
@@ -1259,7 +1281,7 @@ public partial class CubeSqlConnection {
                     List<RecordRow>? staged = tx.GetStagedInserts(tableName);
                     if (staged != null) {
                         for (int si = 0; si < staged.Count; si = si + 1) {
-                            if (staged[si] != row && !staged[si].IsNullCol(col.colIndex) && CubeSqlConnection.RowColEquals(staged[si], row, col)) {
+                            if (staged[si] != row && staged[si].id != excludeId && !staged[si].IsNullCol(col.colIndex) && CubeSqlConnection.RowColEquals(staged[si], row, col)) {
                                 this.lastError = "UNIQUE constraint failed: " + tableName + "." + col.name;
                                 throw new DbException(this.lastError!, 19, DbProvider.SQLite);
                             }
@@ -1278,7 +1300,7 @@ public partial class CubeSqlConnection {
                 List<RecordRow>? staged = tx.GetStagedInserts(tableName);
                 if (staged != null) {
                     for (int si = 0; si < staged.Count; si = si + 1) {
-                        if (staged[si] != row && CubeSqlConnection.RowMatchesPkCols(staged[si], row, schema, pkCols)) {
+                        if (staged[si] != row && staged[si].id != excludeId && CubeSqlConnection.RowMatchesPkCols(staged[si], row, schema, pkCols)) {
                             this.lastError = "UNIQUE constraint failed: " + tableName;
                             throw new DbException(this.lastError!, 19, DbProvider.SQLite);
                         }
@@ -1294,6 +1316,7 @@ public partial class CubeSqlConnection {
         this.ValidateCompositeUniqueForRowLocked(rt, tableName, schema, row, excludeId, tx);
         this.ValidateCheckConstraintsLocked(tableName, schema, row, excludeId);
         this.ValidatePartialUniqueForRowLocked(rt, tableName, schema, row, excludeId, excludeId, tx, null);
+        this.ValidateChildFkRowLocked(tableName, schema, row, tx, null, null, false);
     }
 
     private void ValidateCompositeUniqueForRowLocked(

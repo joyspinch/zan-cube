@@ -63,6 +63,7 @@ public class CubeSqlPlan {
     public List<CubeSqlColDef>? colDefs;
     public List<string>? tablePkCols;
     public List<string>? tableCheckExprs;
+    public List<CubeSqlFkDef>? tableFks;
     public List<string>? insertCols;
     public List<List<CubeSqlVal>>? insertRows;
     public List<CubeSqlSetItem>? setItems;
@@ -126,6 +127,7 @@ public class CubeSqlPlan {
         this.colDefs = null;
         this.tablePkCols = null;
         this.tableCheckExprs = null;
+        this.tableFks = null;
         this.insertCols = null;
         this.insertRows = null;
         this.setItems = null;

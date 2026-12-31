@@ -512,5 +512,7 @@ public partial class CubeSqlConnection {
                 }
             }
         }
+        // 6. 外键约束校验
+        this.ValidateChildFkRowLocked(tableName, schema, updRow, tx, prepRows, prepDeleted, false);
     }
 }

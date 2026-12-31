@@ -1,0 +1,34 @@
+using System.Collections.Generic;
+
+namespace Zan.Cube;
+
+// SQL 外键约束定义（支持列级 REFERENCES 与表级 FOREIGN KEY，含 ON DELETE / ON UPDATE 动作）
+public class CubeSqlFkDef {
+    public static const int ACTION_NO_ACTION = 0;
+    public static const int ACTION_RESTRICT = 1;
+    public static const int ACTION_CASCADE = 2;
+    public static const int ACTION_SET_NULL = 3;
+    public static const int ACTION_SET_DEFAULT = 4;
+
+    public List<string> childCols;
+    public string parentTable;
+    public List<string> parentCols;
+    public int onDelete;
+    public int onUpdate;
+
+    public CubeSqlFkDef(List<string> childCols, string parentTable, List<string> parentCols, int onDelete, int onUpdate) {
+        this.childCols = childCols;
+        this.parentTable = parentTable != null ? parentTable : "";
+        this.parentCols = parentCols;
+        this.onDelete = onDelete;
+        this.onUpdate = onUpdate;
+    }
+
+    public static string ActionName(int action) {
+        if (action == CubeSqlFkDef.ACTION_RESTRICT) { return "RESTRICT"; }
+        if (action == CubeSqlFkDef.ACTION_CASCADE) { return "CASCADE"; }
+        if (action == CubeSqlFkDef.ACTION_SET_NULL) { return "SET NULL"; }
+        if (action == CubeSqlFkDef.ACTION_SET_DEFAULT) { return "SET DEFAULT"; }
+        return "NO ACTION";
+    }
+}

@@ -1,0 +1,375 @@
+using System;
+using System.IO;
+using Zan.Data;
+using Zan.Cube;
+
+namespace CubeForeignKeysTest;
+
+public class Program {
+    private static int passed = 0;
+    private static int failed = 0;
+
+    private static void Assert(bool cond, string name) {
+        if (cond) {
+            Program.passed = Program.passed + 1;
+        } else {
+            Program.failed = Program.failed + 1;
+            Console.WriteLine("[FAIL] " + name);
+        }
+    }
+
+    private static int ExpectDbError(CubeSqlConnection conn, string sql) {
+        try {
+            conn.Execute(sql);
+            return 0;
+        } catch (DbException ex) {
+            return ex.Code > 0 ? ex.Code : 1;
+        }
+    }
+
+    private static void TestPragmaAndMetadata(string dir) {
+        string path = dir + "/fk_pragma";
+        CubeSqlConnection c1 = CubeSqlConnection.Open(path);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(path);
+        try {
+            // Default OFF (0), connection-scoped
+            Program.Assert(c1.ExecuteScalar("PRAGMA foreign_keys") == "0", "pragma_fk_default_off");
+            c1.Execute("PRAGMA foreign_keys = ON");
+            Program.Assert(c1.ExecuteScalar("PRAGMA foreign_keys") == "1", "pragma_fk_on");
+            Program.Assert(c2.ExecuteScalar("PRAGMA foreign_keys") == "0", "pragma_fk_conn_scoped");
+            c1.Execute("PRAGMA foreign_keys = 0");
+            Program.Assert(c1.ExecuteScalar("PRAGMA foreign_keys") == "0", "pragma_fk_zero");
+            c1.Execute("PRAGMA foreign_keys = TRUE");
+            Program.Assert(c1.ExecuteScalar("PRAGMA foreign_keys") == "1", "pragma_fk_true");
+            c1.Execute("PRAGMA foreign_keys = FALSE");
+            Program.Assert(c1.ExecuteScalar("PRAGMA foreign_keys") == "0", "pragma_fk_false");
+            c1.Execute("PRAGMA foreign_keys = 1");
+            Program.Assert(c1.ExecuteScalar("PRAGMA foreign_keys") == "1", "pragma_fk_one");
+
+            // Invalid FK definitions rejected at CREATE TABLE time
+            int badCol = Program.ExpectDbError(c1, "CREATE TABLE bad_fk1 (id INTEGER PRIMARY KEY, FOREIGN KEY (no_col) REFERENCES parents(id))");
+            Program.Assert(badCol > 0, "fk_create_unknown_col_rejected");
+            int badCnt = Program.ExpectDbError(c1, "CREATE TABLE bad_fk2 (id INTEGER PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES parents(id, code))");
+            Program.Assert(badCnt > 0, "fk_create_col_count_mismatch_rejected");
+
+            // Column-level, named table-level, composite FK
+            c1.Execute("CREATE TABLE parents (id INTEGER PRIMARY KEY, code TEXT)");
+            c1.Execute("CREATE TABLE comp_parents (a INT, b TEXT, val INT, PRIMARY KEY (a, b))");
+            c1.Execute("CREATE TABLE children (id INTEGER PRIMARY KEY, pid INT CONSTRAINT fk_col REFERENCES parents(id) ON DELETE CASCADE ON UPDATE RESTRICT, ca INT, cb TEXT, CONSTRAINT fk_comp FOREIGN KEY (ca, cb) REFERENCES comp_parents(a, b) ON DELETE SET NULL ON UPDATE CASCADE)");
+
+            DbResult fl = c1.Query("PRAGMA foreign_key_list(children)");
+            Program.Assert(fl.ColumnCount() == 8, "fk_list_col_count");
+            Program.Assert(fl.RowCount() == 3, "fk_list_row_count");
+            Program.Assert(fl.GetString(0, 2) == "parents", "fk_list_r0_table");
+            Program.Assert(fl.GetString(0, 3) == "pid", "fk_list_r0_from");
+            Program.Assert(fl.GetString(0, 4) == "id", "fk_list_r0_to");
+            Program.Assert(fl.GetString(0, 5) == "RESTRICT", "fk_list_r0_on_update");
+            Program.Assert(fl.GetString(0, 6) == "CASCADE", "fk_list_r0_on_delete");
+            Program.Assert(fl.GetString(1, 2) == "comp_parents", "fk_list_r1_table");
+            Program.Assert(fl.GetString(1, 3) == "ca", "fk_list_r1_from");
+            Program.Assert(fl.GetString(1, 4) == "a", "fk_list_r1_to");
+            Program.Assert(fl.GetString(2, 3) == "cb", "fk_list_r2_from");
+            Program.Assert(fl.GetString(2, 4) == "b", "fk_list_r2_to");
+            Program.Assert(fl.GetString(2, 5) == "CASCADE", "fk_list_r2_on_update");
+            Program.Assert(fl.GetString(2, 6) == "SET NULL", "fk_list_r2_on_delete");
+        } finally {
+            c1.Close();
+            c2.Close();
+        }
+    }
+
+    private static void TestChildDmlAndMatchSimple(string dir) {
+        string path = dir + "/fk_child_dml";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("PRAGMA foreign_keys = ON");
+            conn.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("CREATE TABLE regions (tenant INT, code TEXT, label TEXT, PRIMARY KEY (tenant, code))");
+            conn.Execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INT REFERENCES users(id), r_tenant INT, r_code TEXT, amount INT, FOREIGN KEY (r_tenant, r_code) REFERENCES regions(tenant, code))");
+
+            conn.Execute("INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob')");
+            conn.Execute("INSERT INTO regions (tenant, code, label) VALUES (10, 'US', 'United States')");
+
+            // Valid child insert
+            conn.Execute("INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (1, 1, 10, 'US', 100)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders") == "1", "fk_valid_insert");
+
+            // MATCH SIMPLE: NULL in single FK or partial NULL in composite FK passes
+            conn.Execute("INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (2, NULL, 10, NULL, 50)");
+            conn.Execute("INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (3, 1, NULL, 'NOPE', 60)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders") == "3", "fk_match_simple_nulls_pass");
+
+            // Orphan single FK rejected with Code=19
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (4, 999, 10, 'US', 10)") == 19, "fk_orphan_single_insert_19");
+            // Orphan composite FK rejected with Code=19
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (4, 1, 10, 'EU', 10)") == 19, "fk_orphan_comp_insert_19");
+
+            // Multi-row INSERT failing on row 2 rolls back row 1 atomically
+            int multiErr = Program.ExpectDbError(conn, "INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (10, 2, 10, 'US', 20), (11, 888, 10, 'US', 30)");
+            Program.Assert(multiErr == 19, "fk_multirow_orphan_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE id = 10") == "0", "fk_multirow_atomic_rollback");
+
+            // Child UPDATE (fast PK & general) rejecting orphan with Code=19
+            Program.Assert(Program.ExpectDbError(conn, "UPDATE orders SET user_id = 777 WHERE id = 1") == 19, "fk_child_upd_pk_orphan_19");
+            Program.Assert(conn.ExecuteScalar("SELECT user_id FROM orders WHERE id = 1") == "1", "fk_child_upd_pk_unchanged");
+            Program.Assert(Program.ExpectDbError(conn, "UPDATE orders SET r_code = 'ZZ' WHERE amount >= 100") == 19, "fk_child_upd_batch_orphan_19");
+            Program.Assert(conn.ExecuteScalar("SELECT r_code FROM orders WHERE id = 1") == "US", "fk_child_upd_batch_unchanged");
+
+            // Child UPSERT (ON CONFLICT DO UPDATE) rejecting orphan & allowing valid parent
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (1, 999, 10, 'US', 200) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id") == 19, "fk_upsert_orphan_19");
+            Program.Assert(conn.ExecuteScalar("SELECT user_id FROM orders WHERE id = 1") == "1", "fk_upsert_orphan_unchanged");
+            conn.Execute("INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (1, 2, 10, 'US', 200) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, amount = excluded.amount");
+            Program.Assert(conn.ExecuteScalar("SELECT user_id FROM orders WHERE id = 1") == "2", "fk_upsert_valid_applied");
+
+            // When PRAGMA foreign_keys = OFF, orphan insert is allowed
+            conn.Execute("PRAGMA foreign_keys = OFF");
+            conn.Execute("INSERT INTO orders (id, user_id, r_tenant, r_code, amount) VALUES (99, 999, 10, 'XX', 1)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE id = 99") == "1", "fk_off_allows_orphan");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestParentDeleteActionsAndAtomicity(string dir) {
+        string path = dir + "/fk_del_actions";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("PRAGMA foreign_keys = ON");
+
+            // 1. RESTRICT / NO ACTION
+            conn.Execute("CREATE TABLE p_res (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("CREATE TABLE c_res (id INTEGER PRIMARY KEY, pid INT REFERENCES p_res(id) ON DELETE RESTRICT)");
+            conn.Execute("INSERT INTO p_res (id, name) VALUES (1, 'P1'), (2, 'P2')");
+            conn.Execute("INSERT INTO c_res (id, pid) VALUES (10, 1)");
+            Program.Assert(Program.ExpectDbError(conn, "DELETE FROM p_res WHERE id = 1") == 19, "fk_del_restrict_blocked_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM p_res WHERE id = 1") == "1", "fk_del_restrict_parent_intact");
+            // Unreferenced parent can be deleted
+            conn.Execute("DELETE FROM p_res WHERE id = 2");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM p_res") == "1", "fk_del_unreferenced_ok");
+            // Once child removed, parent delete succeeds
+            conn.Execute("DELETE FROM c_res WHERE id = 10");
+            conn.Execute("DELETE FROM p_res WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM p_res") == "0", "fk_del_after_child_removed_ok");
+
+            // 2. 3-level CASCADE + atomic rollback when grandchild RESTRICT blocks
+            conn.Execute("CREATE TABLE orgs (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("CREATE TABLE depts (id INTEGER PRIMARY KEY, org_id INT REFERENCES orgs(id) ON DELETE CASCADE)");
+            conn.Execute("CREATE TABLE emps (id INTEGER PRIMARY KEY, dept_id INT REFERENCES depts(id) ON DELETE CASCADE)");
+            conn.Execute("CREATE TABLE audits (id INTEGER PRIMARY KEY, dept_id INT REFERENCES depts(id) ON DELETE RESTRICT)");
+
+            conn.Execute("INSERT INTO orgs (id, name) VALUES (1, 'Acme'), (2, 'Beta')");
+            conn.Execute("INSERT INTO depts (id, org_id) VALUES (10, 1), (20, 2)");
+            conn.Execute("INSERT INTO emps (id, dept_id) VALUES (100, 10), (101, 10), (200, 20)");
+            conn.Execute("INSERT INTO audits (id, dept_id) VALUES (500, 20)");
+
+            // Deleting org 1 cascades through depts(10) -> emps(100, 101)
+            conn.Execute("DELETE FROM orgs WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orgs WHERE id = 1") == "0", "fk_del_cascade_org1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM depts WHERE id = 10") == "0", "fk_del_cascade_dept10");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM emps WHERE dept_id = 10") == "0", "fk_del_cascade_emps");
+
+            // Autocommit: deleting org 2 hits audits RESTRICT -> MUST roll back org 2, dept 20, emp 200!
+            Program.Assert(Program.ExpectDbError(conn, "DELETE FROM orgs WHERE id = 2") == 19, "fk_del_cascade_grandchild_restrict_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orgs WHERE id = 2") == "1", "fk_del_atomic_rb_org2");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM depts WHERE id = 20") == "1", "fk_del_atomic_rb_dept20");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM emps WHERE id = 200") == "1", "fk_del_atomic_rb_emp200");
+
+            // Inside explicit transaction: failed cascade must restore internal savepoint without losing prior tx work
+            conn.Execute("BEGIN");
+            conn.Execute("INSERT INTO orgs (id, name) VALUES (3, 'Gamma')");
+            Program.Assert(Program.ExpectDbError(conn, "DELETE FROM orgs WHERE id = 2") == 19, "fk_del_intx_cascade_restrict_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orgs WHERE id = 2") == "1", "fk_del_intx_rb_org2");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM depts WHERE id = 20") == "1", "fk_del_intx_rb_dept20");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM emps WHERE id = 200") == "1", "fk_del_intx_rb_emp200");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orgs WHERE id = 3") == "1", "fk_del_intx_prior_work_kept");
+            conn.Execute("COMMIT");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orgs WHERE id = 3") == "1", "fk_del_intx_committed_ok");
+
+            // 3. SET NULL (success + atomic rollback when child column is NOT NULL)
+            conn.Execute("CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("CREATE TABLE members (id INTEGER PRIMARY KEY, team_id INT REFERENCES teams(id) ON DELETE SET NULL)");
+            conn.Execute("CREATE TABLE strict_members (id INTEGER PRIMARY KEY, team_id INT NOT NULL REFERENCES teams(id) ON DELETE SET NULL)");
+            conn.Execute("INSERT INTO teams (id, name) VALUES (1, 'T1'), (2, 'T2')");
+            conn.Execute("INSERT INTO members (id, team_id) VALUES (10, 1)");
+            conn.Execute("INSERT INTO strict_members (id, team_id) VALUES (20, 2)");
+
+            conn.Execute("DELETE FROM teams WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM members WHERE id = 10 AND team_id IS NULL") == "1", "fk_del_set_null_ok");
+
+            Program.Assert(Program.ExpectDbError(conn, "DELETE FROM teams WHERE id = 2") == 19, "fk_del_set_null_notnull_fail_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM teams WHERE id = 2") == "1", "fk_del_set_null_notnull_rb_parent");
+            Program.Assert(conn.ExecuteScalar("SELECT team_id FROM strict_members WHERE id = 20") == "2", "fk_del_set_null_notnull_rb_child");
+
+            // 4. SET DEFAULT
+            conn.Execute("CREATE TABLE cats (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, cat_id INT DEFAULT 0 REFERENCES cats(id) ON DELETE SET DEFAULT)");
+            conn.Execute("INSERT INTO cats (id, name) VALUES (0, 'Uncategorized'), (5, 'Books')");
+            conn.Execute("INSERT INTO items (id, cat_id) VALUES (1, 5)");
+            conn.Execute("DELETE FROM cats WHERE id = 5");
+            Program.Assert(conn.ExecuteScalar("SELECT cat_id FROM items WHERE id = 1") == "0", "fk_del_set_default_ok");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestParentUpdateActions(string dir) {
+        string path = dir + "/fk_upd_actions";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("PRAGMA foreign_keys = ON");
+
+            // ON UPDATE CASCADE (2-level) + ON UPDATE RESTRICT + ON UPDATE SET NULL + ON UPDATE SET DEFAULT
+            conn.Execute("CREATE TABLE p1 (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("CREATE TABLE c_cas (id INTEGER PRIMARY KEY, pid INT REFERENCES p1(id) ON UPDATE CASCADE)");
+            conn.Execute("CREATE TABLE c_sn (id INTEGER PRIMARY KEY, pid INT REFERENCES p1(id) ON UPDATE SET NULL)");
+            conn.Execute("CREATE TABLE c_sd (id INTEGER PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p1(id) ON UPDATE SET DEFAULT)");
+
+            conn.Execute("INSERT INTO p1 (id, name) VALUES (0, 'Default'), (1, 'One')");
+            conn.Execute("INSERT INTO c_cas (id, pid) VALUES (10, 1)");
+            conn.Execute("INSERT INTO c_sn (id, pid) VALUES (20, 1)");
+            conn.Execute("INSERT INTO c_sd (id, pid) VALUES (30, 1)");
+
+            // Updating non-key column does not trigger FK actions
+            conn.Execute("UPDATE p1 SET name = 'OneRenamed' WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT pid FROM c_sn WHERE id = 20") == "1", "fk_upd_nonkey_no_action");
+
+            // Updating parent PK triggers CASCADE, SET NULL, SET DEFAULT atomically
+            conn.Execute("UPDATE p1 SET id = 100 WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT pid FROM c_cas WHERE id = 10") == "100", "fk_upd_cascade_ok");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM c_sn WHERE id = 20 AND pid IS NULL") == "1", "fk_upd_set_null_ok");
+            Program.Assert(conn.ExecuteScalar("SELECT pid FROM c_sd WHERE id = 30") == "0", "fk_upd_set_default_ok");
+
+            // ON UPDATE RESTRICT blocks parent PK change
+            conn.Execute("CREATE TABLE p_r (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("CREATE TABLE c_r (id INTEGER PRIMARY KEY, pid INT REFERENCES p_r(id) ON UPDATE RESTRICT)");
+            conn.Execute("INSERT INTO p_r (id, name) VALUES (1, 'A')");
+            conn.Execute("INSERT INTO c_r (id, pid) VALUES (10, 1)");
+            Program.Assert(Program.ExpectDbError(conn, "UPDATE p_r SET id = 2 WHERE id = 1") == 19, "fk_upd_restrict_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM p_r WHERE id = 1") == "1", "fk_upd_restrict_parent_intact");
+        } finally {
+            conn.Close();
+        }
+    }
+
+    private static void TestSelfRefAlterDropSavepoint(string dir) {
+        string path = dir + "/fk_self_alter_drop";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("PRAGMA foreign_keys = ON");
+
+            // Self-referencing tree with multi-row out-of-order intra-statement ref & self-loop
+            conn.Execute("CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent_id INT REFERENCES nodes(id) ON DELETE CASCADE)");
+            conn.Execute("INSERT INTO nodes (id, parent_id) VALUES (2, 1), (1, NULL), (3, 2)");
+            conn.Execute("INSERT INTO nodes (id, parent_id) VALUES (10, 10)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM nodes") == "4", "fk_self_ref_multirow_ok");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO nodes (id, parent_id) VALUES (4, 999)") == 19, "fk_self_ref_orphan_19");
+
+            // Cascade delete root 1 -> deletes 1, 2, 3; node 10 remains
+            conn.Execute("DELETE FROM nodes WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM nodes") == "1", "fk_self_ref_cascade_del");
+            Program.Assert(conn.ExecuteScalar("SELECT id FROM nodes") == "10", "fk_self_ref_survivor");
+
+            // ALTER TABLE ADD COLUMN ... REFERENCES
+            conn.Execute("CREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("INSERT INTO dept (id, name) VALUES (1, 'Eng')");
+            conn.Execute("CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("INSERT INTO staff (id, name) VALUES (1, 'Alice')");
+
+            int badAlter = Program.ExpectDbError(conn, "ALTER TABLE staff ADD COLUMN dept_id INT DEFAULT 999 REFERENCES dept(id)");
+            Program.Assert(badAlter == 19, "fk_alter_bad_default_19");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO staff (id, name, dept_id) VALUES (2, 'X', 1)") > 0, "fk_alter_bad_not_added");
+
+            conn.Execute("ALTER TABLE staff ADD COLUMN dept_id INT DEFAULT 1 REFERENCES dept(id) ON DELETE RESTRICT");
+            Program.Assert(conn.ExecuteScalar("SELECT dept_id FROM staff WHERE id = 1") == "1", "fk_alter_valid_default_applied");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO staff (id, name, dept_id) VALUES (2, 'Bob', 999)") == 19, "fk_alter_enforced_insert_19");
+            Program.Assert(conn.Query("PRAGMA foreign_key_list(staff)").RowCount() == 1, "fk_alter_pragma_list");
+
+            // DROP TABLE blocked while child has non-NULL referencing rows
+            Program.Assert(Program.ExpectDbError(conn, "DROP TABLE dept") == 19, "fk_drop_referenced_table_19");
+            conn.Execute("UPDATE staff SET dept_id = NULL WHERE id = 1");
+            conn.Execute("DROP TABLE dept");
+            Program.Assert(Program.ExpectDbError(conn, "SELECT * FROM dept") > 0, "fk_drop_after_null_ok");
+
+            // SAVEPOINT + ROLLBACK TO with FK CASCADE
+            conn.Execute("CREATE TABLE sp_p (id INTEGER PRIMARY KEY)");
+            conn.Execute("CREATE TABLE sp_c (id INTEGER PRIMARY KEY, pid INT REFERENCES sp_p(id) ON DELETE CASCADE)");
+            conn.Execute("INSERT INTO sp_p (id) VALUES (1), (2)");
+            conn.Execute("INSERT INTO sp_c (id, pid) VALUES (10, 1), (20, 2)");
+
+            conn.Execute("BEGIN");
+            conn.Execute("SAVEPOINT sp1");
+            conn.Execute("DELETE FROM sp_p WHERE id = 1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM sp_c WHERE id = 10") == "0", "fk_sp_cascade_deleted");
+            conn.Execute("ROLLBACK TO sp1");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM sp_p WHERE id = 1") == "1", "fk_sp_rb_parent_restored");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM sp_c WHERE id = 10") == "1", "fk_sp_rb_child_restored");
+            conn.Execute("COMMIT");
+        } finally {
+            conn.Close();
+        }
+
+        // Cold reopen verifies persisted FK metadata & integrity_check
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(path);
+        try {
+            Program.Assert(conn2.Query("PRAGMA foreign_key_list(sp_c)").RowCount() == 1, "fk_reopen_pragma_persisted");
+            conn2.Execute("PRAGMA foreign_keys = ON");
+            Program.Assert(Program.ExpectDbError(conn2, "INSERT INTO sp_c (id, pid) VALUES (99, 999)") == 19, "fk_reopen_enforced_19");
+            Program.Assert(conn2.ExecuteScalar("PRAGMA integrity_check") == "ok", "fk_reopen_integrity_ok");
+        } finally {
+            conn2.Close();
+        }
+    }
+
+    private static void TestConcurrentCommitFk(string dir) {
+        string path = dir + "/fk_conc";
+        CubeSqlConnection c1 = CubeSqlConnection.Open(path);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(path);
+        try {
+            c1.Execute("PRAGMA foreign_keys = ON");
+            c2.Execute("PRAGMA foreign_keys = ON");
+            c1.Execute("CREATE TABLE cp (id INTEGER PRIMARY KEY, name TEXT)");
+            c1.Execute("CREATE TABLE cc (id INTEGER PRIMARY KEY, pid INT REFERENCES cp(id) ON DELETE RESTRICT)");
+            c1.Execute("INSERT INTO cp (id, name) VALUES (1, 'P1'), (2, 'P2')");
+
+            // Case A: c1 inserts child(pid=1) in tx; c2 deletes parent(1) and commits; c1 COMMIT must fail Code=19
+            c1.Execute("BEGIN");
+            c1.Execute("INSERT INTO cc (id, pid) VALUES (10, 1)");
+            c2.Execute("DELETE FROM cp WHERE id = 1");
+            int errA = Program.ExpectDbError(c1, "COMMIT");
+            Program.Assert(errA == 19, "fk_conc_child_commit_parent_gone_19");
+            try { c1.Execute("ROLLBACK"); } catch (DbException ex) { }
+            Program.Assert(c2.ExecuteScalar("SELECT COUNT(*) FROM cc") == "0", "fk_conc_caseA_no_orphan");
+
+            // Case B: c1 deletes parent(2) in tx; c2 inserts child(pid=2) and commits; c1 COMMIT must fail Code=19
+            c1.Execute("BEGIN");
+            c1.Execute("DELETE FROM cp WHERE id = 2");
+            c2.Execute("INSERT INTO cc (id, pid) VALUES (20, 2)");
+            int errB = Program.ExpectDbError(c1, "COMMIT");
+            Program.Assert(errB == 19, "fk_conc_parent_commit_child_added_19");
+            try { c1.Execute("ROLLBACK"); } catch (DbException ex) { }
+            Program.Assert(c2.ExecuteScalar("SELECT COUNT(*) FROM cp WHERE id = 2") == "1", "fk_conc_caseB_parent_intact");
+            Program.Assert(c2.ExecuteScalar("SELECT COUNT(*) FROM cc WHERE id = 20") == "1", "fk_conc_caseB_child_intact");
+        } finally {
+            c1.Close();
+            c2.Close();
+        }
+    }
+
+    public static int Main(string[] args) {
+        string dir = "/tmp/cube_r17_fk_test";
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        try {
+            Program.TestPragmaAndMetadata(dir);
+            Program.TestChildDmlAndMatchSimple(dir);
+            Program.TestParentDeleteActionsAndAtomicity(dir);
+            Program.TestParentUpdateActions(dir);
+            Program.TestSelfRefAlterDropSavepoint(dir);
+            Program.TestConcurrentCommitFk(dir);
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+        Console.WriteLine("cube_foreign_keys: passed=" + Convert.ToString(Program.passed) + " failed=" + Convert.ToString(Program.failed));
+        return Program.failed == 0 ? 0 : 1;
+    }
+}

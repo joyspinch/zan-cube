@@ -138,6 +138,35 @@ public partial class CubeSqlConnection {
             }
         }
 
+        // 若新列含 REFERENCES 外键，在演进 Schema 前先校验列数与非 NULL 默认值的父表存在性
+        if (cd!.fkDef != null) {
+            CubeSqlFkDef fk = cd!.fkDef!;
+            if (fk.parentCols.Count > 0 && fk.parentCols.Count != fk.childCols.Count) {
+                this.lastError = "number of columns in foreign key does not match the number of columns in the referenced table";
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            if (this.foreignKeysEnabled && existingRows > 0 && hasNonNullDefault) {
+                RecordSchema probeSchema = new RecordSchema();
+                if (cd!.dataType == RecordDataType.Int32) { probeSchema.AddInt32(cd!.name); }
+                else if (cd!.dataType == RecordDataType.Int64) { probeSchema.AddInt64(cd!.name); }
+                else if (cd!.dataType == RecordDataType.Float32) { probeSchema.AddFloat32(cd!.name); }
+                else if (cd!.dataType == RecordDataType.Float64) { probeSchema.AddFloat64(cd!.name); }
+                else if (cd!.dataType == RecordDataType.Bool) { probeSchema.AddBool(cd!.name); }
+                else if (cd!.dataType == RecordDataType.FixedStr && cd!.fixedLen > 0) { probeSchema.AddFixedStr(cd!.name, cd!.fixedLen); }
+                else if (cd!.dataType == RecordDataType.Blob) { probeSchema.AddBlob(cd!.name); }
+                else { probeSchema.AddVarStr(cd!.name); }
+                RecordRow probeRow = new RecordRow(probeSchema);
+                RecordColumn? probeCol = probeSchema.FindColumn(cd!.name);
+                if (probeCol != null) {
+                    CubeSqlConnection.ApplyDefaultToRow(probeRow, probeCol!, cm);
+                }
+                if (!this.ParentRowExistsForChildLocked(fk, probeRow, probeSchema, null, null, null, plan.tableName, holdingCommitLock)) {
+                    this.lastError = "FOREIGN KEY constraint failed: " + plan.tableName + " -> " + fk.parentTable;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+        }
+
         // 底层就地演进 Schema（保留行号、墓碑、现有 NULL 位图与 .zblob 零迁移）
         rt.AddColumn(cd!.name, cd!.dataType, cd!.fixedLen);
 
@@ -180,6 +209,9 @@ public partial class CubeSqlConnection {
         this.SaveTableColMetaLocked(plan.tableName, metas);
         if (cd!.checkExprs != null && cd!.checkExprs!.Count > 0) {
             this.AppendTableCheckExprsLocked(plan.tableName, cd!.checkExprs!);
+        }
+        if (cd!.fkDef != null) {
+            this.AppendTableFkLocked(plan.tableName, cd!.fkDef!);
         }
 
         this.planCache.Clear();

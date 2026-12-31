@@ -501,6 +501,60 @@ public class CubeSqlParser {
         return this.src.Substring(exprStart, exprEnd - exprStart).Trim();
     }
 
+    private int ParseFkAction() {
+        if (this.MatchKw("NO")) {
+            if (!this.MatchKw("ACTION")) { this.SyntaxError("expected ACTION after NO"); }
+            return CubeSqlFkDef.ACTION_NO_ACTION;
+        }
+        if (this.MatchKw("RESTRICT")) { return CubeSqlFkDef.ACTION_RESTRICT; }
+        if (this.MatchKw("CASCADE")) { return CubeSqlFkDef.ACTION_CASCADE; }
+        if (this.MatchKw("SET")) {
+            if (this.MatchKw("NULL")) { return CubeSqlFkDef.ACTION_SET_NULL; }
+            if (this.MatchKw("DEFAULT")) { return CubeSqlFkDef.ACTION_SET_DEFAULT; }
+            this.SyntaxError("expected NULL or DEFAULT after SET");
+        }
+        this.SyntaxError("invalid FOREIGN KEY referential action: '" + this.curText + "'");
+        return CubeSqlFkDef.ACTION_NO_ACTION;
+    }
+
+    private CubeSqlFkDef ParseReferencesClause(List<string> childCols) {
+        string parentTable = this.ExpectIdent();
+        List<string> parentCols = new List<string>();
+        if (this.MatchPunct("(")) {
+            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                parentCols.Add(this.ExpectIdent());
+                if (!this.MatchPunct(",")) { break; }
+            }
+            this.ExpectPunct(")");
+        }
+        int onDelete = CubeSqlFkDef.ACTION_NO_ACTION;
+        int onUpdate = CubeSqlFkDef.ACTION_NO_ACTION;
+        while (this.curKind != CubeSqlParser.TOK_EOF) {
+            if (this.MatchKw("ON")) {
+                if (this.MatchKw("DELETE")) { onDelete = this.ParseFkAction(); continue; }
+                if (this.MatchKw("UPDATE")) { onUpdate = this.ParseFkAction(); continue; }
+                this.SyntaxError("expected DELETE or UPDATE after ON in FOREIGN KEY");
+            }
+            if (this.MatchKw("MATCH")) {
+                if (this.curKind == CubeSqlParser.TOK_IDENT) { this.Advance(); }
+                continue;
+            }
+            if (this.MatchKw("NOT")) {
+                if (this.MatchKw("DEFERRABLE")) {
+                    if (this.MatchKw("INITIALLY")) { if (this.curKind == CubeSqlParser.TOK_IDENT) { this.Advance(); } }
+                    continue;
+                }
+                break;
+            }
+            if (this.MatchKw("DEFERRABLE")) {
+                if (this.MatchKw("INITIALLY")) { if (this.curKind == CubeSqlParser.TOK_IDENT) { this.Advance(); } }
+                continue;
+            }
+            break;
+        }
+        return new CubeSqlFkDef(childCols, parentTable, parentCols, onDelete, onUpdate);
+    }
+
     private CubeSqlPlan ParseCreate() {
         bool uniqueIdx = this.MatchKw("UNIQUE");
         if (this.MatchKw("INDEX")) {
@@ -602,12 +656,10 @@ public class CubeSqlParser {
                 this.MatchPunct(",");
                 continue;
             }
-            // 命名 CONSTRAINT name CHECK (...) / FOREIGN KEY(...)
+            // 命名 CONSTRAINT name CHECK (...) / FOREIGN KEY(...) / PRIMARY KEY(...)
             if (this.IsKw("FOREIGN") || this.IsKw("CONSTRAINT")) {
-                bool isNamedConstraint = this.IsKw("CONSTRAINT");
-                this.Advance();
-                if (isNamedConstraint && this.curKind == CubeSqlParser.TOK_IDENT) {
-                    this.Advance();
+                if (this.MatchKw("CONSTRAINT")) {
+                    if (this.curKind == CubeSqlParser.TOK_IDENT) { this.Advance(); }
                     if (this.MatchKw("CHECK")) {
                         string chkExpr = this.ParseCheckClauseSql();
                         if (tplan.tableCheckExprs == null) { tplan.tableCheckExprs = new List<string>(); }
@@ -615,9 +667,42 @@ public class CubeSqlParser {
                         this.MatchPunct(",");
                         continue;
                     }
+                    if (this.IsKw("PRIMARY")) {
+                        this.Advance();
+                        if (this.MatchKw("KEY") && this.MatchPunct("(")) {
+                            List<string> pks = new List<string>();
+                            while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                                pks.Add(this.ExpectIdent());
+                                this.MatchKw("ASC");
+                                this.MatchKw("DESC");
+                                this.MatchPunct(",");
+                            }
+                            this.MatchPunct(")");
+                            if (pks.Count > 0) { tplan.tablePkCols = pks; }
+                        }
+                        this.MatchPunct(",");
+                        continue;
+                    }
                     if (this.IsKw("UNIQUE")) {
                         throw new DbException("unsupported table-level UNIQUE constraint", 1, DbProvider.SQLite);
                     }
+                }
+                if (this.MatchKw("FOREIGN")) {
+                    if (!this.MatchKw("KEY")) { this.SyntaxError("expected KEY after FOREIGN"); }
+                    this.ExpectPunct("(");
+                    List<string> fkCols = new List<string>();
+                    while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                        fkCols.Add(this.ExpectIdent());
+                        if (!this.MatchPunct(",")) { break; }
+                    }
+                    this.ExpectPunct(")");
+                    if (fkCols.Count == 0) { this.SyntaxError("expected column name in FOREIGN KEY"); }
+                    if (!this.MatchKw("REFERENCES")) { this.SyntaxError("expected REFERENCES in FOREIGN KEY"); }
+                    CubeSqlFkDef fk = this.ParseReferencesClause(fkCols);
+                    if (tplan.tableFks == null) { tplan.tableFks = new List<CubeSqlFkDef>(); }
+                    tplan.tableFks!.Add(fk);
+                    this.MatchPunct(",");
+                    continue;
                 }
                 int depth = 0;
                 while (this.curKind != CubeSqlParser.TOK_EOF) {
@@ -647,7 +732,7 @@ public class CubeSqlParser {
         string colName = this.ExpectIdent();
         int dt = RecordDataType.VarStr;
         int flen = 0;
-        if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("PRIMARY") && !this.IsKw("NOT") && !this.IsKw("NULL") && !this.IsKw("DEFAULT") && !this.IsKw("UNIQUE") && !this.IsKw("CHECK")) {
+        if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("PRIMARY") && !this.IsKw("NOT") && !this.IsKw("NULL") && !this.IsKw("DEFAULT") && !this.IsKw("UNIQUE") && !this.IsKw("CHECK") && !this.IsKw("REFERENCES") && !this.IsKw("CONSTRAINT")) {
             string tname = this.curUpper;
             this.Advance();
             int typeLen = 0;
@@ -681,8 +766,11 @@ public class CubeSqlParser {
         bool hasDefault = false;
         CubeSqlVal? defaultVal = null;
         List<string>? colChecks = null;
+        CubeSqlFkDef? colFk = null;
         while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(",") && !this.IsPunct(")") && !this.IsPunct(";")) {
-            if (this.MatchKw("PRIMARY")) {
+            if (this.MatchKw("CONSTRAINT")) {
+                if (this.curKind == CubeSqlParser.TOK_IDENT) { this.Advance(); }
+            } else if (this.MatchKw("PRIMARY")) {
                 this.MatchKw("KEY");
                 isPk = true;
             } else if (this.MatchKw("AUTOINCREMENT")) {
@@ -695,6 +783,10 @@ public class CubeSqlParser {
                 string chkExpr = this.ParseCheckClauseSql();
                 if (colChecks == null) { colChecks = new List<string>(); }
                 colChecks!.Add(chkExpr);
+            } else if (this.MatchKw("REFERENCES")) {
+                List<string> oneCol = new List<string>(1);
+                oneCol.Add(colName);
+                colFk = this.ParseReferencesClause(oneCol);
             } else if (this.MatchKw("DEFAULT")) {
                 hasDefault = true;
                 if (this.MatchPunct("(")) {
@@ -720,6 +812,7 @@ public class CubeSqlParser {
         cd.hasDefault = hasDefault;
         cd.defaultVal = defaultVal;
         cd.checkExprs = colChecks;
+        cd.fkDef = colFk;
         return cd;
     }
 
