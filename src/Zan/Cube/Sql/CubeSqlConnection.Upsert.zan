@@ -1,0 +1,460 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// CubeSqlConnection UPSERT（INSERT ... ON CONFLICT）与 DML RETURNING 辅助实现
+public partial class CubeSqlConnection {
+
+    private DbResult? InitReturningResult(CubeSqlPlan plan, RecordSchema schema) {
+        List<CubeSqlSelectItem>? ritems = plan.returningItems;
+        if (ritems == null || ritems.Count == 0) { return null; }
+        DbResult res = new DbResult();
+        List<string> colNames = this.ExpandSelectColumnNames(ritems, schema);
+        res.SetColumnCount(colNames.Count);
+        for (int i = 0; i < colNames.Count; i = i + 1) {
+            res.AddColumnName(colNames[i]);
+        }
+        return res;
+    }
+
+    private static bool MatchColSetIgnoreCase(List<string> a, List<string> b) {
+        if (a.Count != b.Count || a.Count == 0) { return false; }
+        for (int i = 0; i < a.Count; i = i + 1) {
+            string al = CubeSqlParser.AsciiLower(a[i]);
+            bool found = false;
+            for (int j = 0; j < b.Count; j = j + 1) {
+                if (CubeSqlParser.AsciiLower(b[j]) == al) { found = true; break; }
+            }
+            if (!found) { return false; }
+        }
+        return true;
+    }
+
+    private void ResolveOnConflictTargetLocked(
+        CubeSqlPlan plan, RecordTable rt, RecordSchema schema,
+        List<string> pkCols, List<CubeSqlColMeta> metas,
+        out bool matchesPk, out string matchUniqueColLow, out string matchCompIdxName) {
+        matchesPk = false;
+        matchUniqueColLow = "";
+        matchCompIdxName = "";
+        List<string>? targetCols = plan.onConflictCols;
+        if (targetCols == null || targetCols.Count == 0) { return; }
+
+        for (int i = 0; i < targetCols.Count; i = i + 1) {
+            if (schema.FindColumn(targetCols[i]) == null) {
+                this.lastError = "no such column: " + targetCols[i];
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+        }
+        if (pkCols.Count > 0 && CubeSqlConnection.MatchColSetIgnoreCase(targetCols, pkCols)) {
+            matchesPk = true;
+        }
+        if (targetCols.Count == 1) {
+            string tLow = CubeSqlParser.AsciiLower(targetCols[0]);
+            for (int i = 0; i < metas.Count; i = i + 1) {
+                if (metas[i].isUnique && CubeSqlParser.AsciiLower(metas[i].name) == tLow) {
+                    matchUniqueColLow = tLow;
+                    break;
+                }
+            }
+        }
+        if (targetCols.Count >= 2 && rt.compositeIndexes != null) {
+            foreach (string cn in rt.compositeIndexes) {
+                if (!rt.IsUniqueIndex(cn)) { continue; }
+                List<string> partCols = rt.compositeIndexes[cn];
+                if (partCols != null && CubeSqlConnection.MatchColSetIgnoreCase(targetCols, partCols)) {
+                    matchCompIdxName = cn;
+                    break;
+                }
+            }
+        }
+        if (!matchesPk && matchUniqueColLow.Length == 0 && matchCompIdxName.Length == 0) {
+            this.lastError = "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+    }
+
+    private int FindExistingRowByCompUniqueLocked(
+        RecordTable rt, string tableName, RecordSchema schema, RecordRow row,
+        List<string> partCols, int excludeId, CubeDbTx? tx, Dict<int, bool>? excludeSet = null) {
+        string[] colArr = new string[partCols.Count];
+        string[] valArr = new string[partCols.Count];
+        for (int pi = 0; pi < partCols.Count; pi = pi + 1) {
+            RecordColumn? pc = schema.FindColumn(partCols[pi]);
+            if (pc == null || row.IsNullCol(pc.colIndex)) { return 0; }
+            colArr[pi] = pc.name;
+            valArr[pi] = CubeSqlConnection.ColValueKey(row, pc);
+        }
+        if (tx != null) {
+            int txHit = 0;
+            tx.ScanCommittedSnapshot(tableName, (int id, RecordRow cur) => {
+                if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { return true; }
+                if (CubeSqlConnection.RowMatchesPkCols(cur, row, schema, partCols)) {
+                    txHit = id;
+                    return false;
+                }
+                return true;
+            });
+            return txHit;
+        }
+        List<int> cands = rt.FindIdsByCompositeIndex(colArr, valArr);
+        for (int ci = 0; ci < cands.Count; ci = ci + 1) {
+            int id = cands[ci];
+            if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { continue; }
+            RecordRow? cur = rt.Get(id);
+            if (cur != null && CubeSqlConnection.RowMatchesPkCols(cur, row, schema, partCols)) {
+                return id;
+            }
+        }
+        return 0;
+    }
+
+    private static int EvalPredWithExcludedTri(
+        CubeSqlPred? pred, RecordRow curRow, RecordRow exclRow, int rowId,
+        RecordSchema schema, DbParams prms) {
+        if (pred == null) { return 1; }
+        int k = pred.kind;
+        if (k == CubeSqlPred.PRED_AND) {
+            int l = CubeSqlConnection.EvalPredWithExcludedTri(pred.left, curRow, exclRow, rowId, schema, prms);
+            if (l == 0) { return 0; }
+            int r = CubeSqlConnection.EvalPredWithExcludedTri(pred.right, curRow, exclRow, rowId, schema, prms);
+            if (r == 0) { return 0; }
+            return (l == 1 && r == 1) ? 1 : -1;
+        }
+        if (k == CubeSqlPred.PRED_OR) {
+            int l = CubeSqlConnection.EvalPredWithExcludedTri(pred.left, curRow, exclRow, rowId, schema, prms);
+            if (l == 1) { return 1; }
+            int r = CubeSqlConnection.EvalPredWithExcludedTri(pred.right, curRow, exclRow, rowId, schema, prms);
+            if (r == 1) { return 1; }
+            return (l == 0 && r == 0) ? 0 : -1;
+        }
+        if (k == CubeSqlPred.PRED_NOT) {
+            int t = CubeSqlConnection.EvalPredWithExcludedTri(pred.left, curRow, exclRow, rowId, schema, prms);
+            if (t == -1) { return -1; }
+            return t == 1 ? 0 : 1;
+        }
+
+        bool lhsExcl = CubeSqlParser.AsciiLower(pred.tableQual) == "excluded";
+        RecordRow lhsRow = lhsExcl ? exclRow : curRow;
+
+        if (k == CubeSqlPred.PRED_CMP && pred.rhsCol.Length > 0) {
+            RecordColumn? lcol = schema.FindColumn(pred.col);
+            bool lIsId = lcol == null && !lhsExcl && CubeSqlConnection.IsRowIdCol(pred.col);
+            bool rhsExcl = CubeSqlParser.AsciiLower(pred.rhsQual) == "excluded";
+            RecordRow rhsRow = rhsExcl ? exclRow : curRow;
+            RecordColumn? rcol = schema.FindColumn(pred.rhsCol);
+            bool rIsId = rcol == null && !rhsExcl && CubeSqlConnection.IsRowIdCol(pred.rhsCol);
+            if ((lcol == null && !lIsId) || (rcol == null && !rIsId)) { return 0; }
+            if ((lcol != null && lhsRow.IsNullCol(lcol.colIndex)) || (rcol != null && rhsRow.IsNullCol(rcol.colIndex))) { return -1; }
+
+            bool isNum = lIsId || (lcol != null && (lcol.dataType == RecordDataType.Int32 || lcol.dataType == RecordDataType.Int64 || lcol.dataType == RecordDataType.Bool));
+            bool isFlt = lcol != null && (lcol.dataType == RecordDataType.Float32 || lcol.dataType == RecordDataType.Float64);
+            int op = pred.op;
+            if (isNum) {
+                long lv = lIsId ? (long)rowId : (lcol!.dataType == RecordDataType.Int64 ? lhsRow.GetInt64Fast(lcol!) : (lcol!.dataType == RecordDataType.Bool ? (lhsRow.GetBool(lcol!.name) ? 1L : 0L) : (long)lhsRow.GetInt32Fast(lcol!)));
+                long rv = rIsId ? (long)rowId : (rcol!.dataType == RecordDataType.Int64 ? rhsRow.GetInt64Fast(rcol!) : (rcol!.dataType == RecordDataType.Bool ? (rhsRow.GetBool(rcol!.name) ? 1L : 0L) : (rcol!.dataType == RecordDataType.Int32 ? (long)rhsRow.GetInt32Fast(rcol!) : (long)rhsRow.GetFloat64(rcol!.name))));
+                if (op == CubeSqlPred.OP_EQ) { return lv == rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_NE) { return lv != rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_LT) { return lv < rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_LE) { return lv <= rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_GT) { return lv > rv ? 1 : 0; }
+                return lv >= rv ? 1 : 0;
+            }
+            if (isFlt) {
+                double dv = lcol!.dataType == RecordDataType.Float64 ? lhsRow.GetFloat64(lcol!.name) : (double)lhsRow.GetFloat32(lcol!.name);
+                double rv = rIsId ? (double)rowId : (rcol!.dataType == RecordDataType.Float64 ? rhsRow.GetFloat64(rcol!.name) : (rcol!.dataType == RecordDataType.Float32 ? (double)rhsRow.GetFloat32(rcol!.name) : (rcol!.dataType == RecordDataType.Int64 ? (double)rhsRow.GetInt64Fast(rcol!) : (double)rhsRow.GetInt32Fast(rcol!))));
+                if (op == CubeSqlPred.OP_EQ) { return dv == rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_NE) { return dv != rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_LT) { return dv < rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_LE) { return dv <= rv ? 1 : 0; }
+                if (op == CubeSqlPred.OP_GT) { return dv > rv ? 1 : 0; }
+                return dv >= rv ? 1 : 0;
+            }
+            string sv1 = lhsRow.GetStr(lcol!.name);
+            string sv2 = rIsId ? Convert.ToString(rowId) : rhsRow.GetStr(rcol!.name);
+            int cmp = string.CompareOrdinal(sv1, sv2);
+            if (op == CubeSqlPred.OP_EQ) { return cmp == 0 ? 1 : 0; }
+            if (op == CubeSqlPred.OP_NE) { return cmp != 0 ? 1 : 0; }
+            if (op == CubeSqlPred.OP_LT) { return cmp < 0 ? 1 : 0; }
+            if (op == CubeSqlPred.OP_LE) { return cmp <= 0 ? 1 : 0; }
+            if (op == CubeSqlPred.OP_GT) { return cmp > 0 ? 1 : 0; }
+            return cmp >= 0 ? 1 : 0;
+        }
+        return CubeSqlConnection.EvalPredTri(pred, lhsRow, rowId, schema, prms);
+    }
+
+    private static bool EvalPredWithExcluded(
+        CubeSqlPred? pred, RecordRow curRow, RecordRow exclRow, int rowId,
+        RecordSchema schema, DbParams prms) {
+        return CubeSqlConnection.EvalPredWithExcludedTri(pred, curRow, exclRow, rowId, schema, prms) == 1;
+    }
+
+    private static bool ApplySetItemsWithExcluded(
+        RecordRow row, RecordRow? exclRow, RecordSchema schema, RecordTable rt,
+        List<CubeSqlSetItem> setItems, DbParams prms) {
+        bool setNull = false;
+        bool needSnap = false;
+        if (setItems.Count > 1) {
+            for (int i = 0; i < setItems.Count; i = i + 1) {
+                if (setItems[i].arithOp != CubeSqlSetItem.ARITH_NONE) { needSnap = true; break; }
+            }
+        }
+        RecordRow srcRow = needSnap ? CubeSqlConnection.CloneRow(row, schema, rt) : row;
+        for (int i = 0; i < setItems.Count; i = i + 1) {
+            CubeSqlSetItem item = setItems[i];
+            RecordColumn? col = schema.FindColumn(item.colName);
+            if (col == null) { continue; }
+            RecordRow baseRow = (item.baseIsExcluded && exclRow != null) ? exclRow! : srcRow;
+            if (item.arithOp == CubeSqlSetItem.ARITH_COPY) {
+                RecordColumn? foundBase = schema.FindColumn(item.arithBaseCol);
+                RecordColumn baseCol = foundBase != null ? foundBase : col;
+                if (baseRow.IsNullCol(baseCol.colIndex)) {
+                    row.SetNullCol(col.colIndex, true);
+                    setNull = true;
+                    continue;
+                }
+                row.SetNullCol(col.colIndex, false);
+                int bdt = baseCol.dataType;
+                int tdt = col.dataType;
+                if (tdt == RecordDataType.Int64) {
+                    long v = bdt == RecordDataType.Int64 ? baseRow.GetInt64Fast(baseCol)
+                           : (bdt == RecordDataType.Int32 ? (long)baseRow.GetInt32Fast(baseCol)
+                           : (bdt == RecordDataType.Bool ? (baseRow.GetBool(baseCol.name) ? 1L : 0L)
+                           : (bdt == RecordDataType.Float64 ? (long)baseRow.GetFloat64(baseCol.name)
+                           : (bdt == RecordDataType.Float32 ? (long)baseRow.GetFloat32(baseCol.name)
+                           : (baseRow.GetStr(baseCol.name).Length > 0 ? Convert.ToInt64(baseRow.GetStr(baseCol.name)) : 0L)))));
+                    row.SetInt64(col.name, v);
+                } else if (tdt == RecordDataType.Int32) {
+                    long v = bdt == RecordDataType.Int64 ? baseRow.GetInt64Fast(baseCol)
+                           : (bdt == RecordDataType.Int32 ? (long)baseRow.GetInt32Fast(baseCol)
+                           : (bdt == RecordDataType.Bool ? (baseRow.GetBool(baseCol.name) ? 1L : 0L)
+                           : (bdt == RecordDataType.Float64 ? (long)baseRow.GetFloat64(baseCol.name)
+                           : (bdt == RecordDataType.Float32 ? (long)baseRow.GetFloat32(baseCol.name)
+                           : (baseRow.GetStr(baseCol.name).Length > 0 ? Convert.ToInt64(baseRow.GetStr(baseCol.name)) : 0L)))));
+                    row.SetInt32(col.name, (int)v);
+                } else if (tdt == RecordDataType.Float64 || tdt == RecordDataType.Float32) {
+                    double dv = bdt == RecordDataType.Float64 ? baseRow.GetFloat64(baseCol.name)
+                              : (bdt == RecordDataType.Float32 ? (double)baseRow.GetFloat32(baseCol.name)
+                              : (bdt == RecordDataType.Int64 ? (double)baseRow.GetInt64Fast(baseCol)
+                              : (bdt == RecordDataType.Int32 ? (double)baseRow.GetInt32Fast(baseCol)
+                              : (bdt == RecordDataType.Bool ? (baseRow.GetBool(baseCol.name) ? 1.0 : 0.0)
+                              : (baseRow.GetStr(baseCol.name).Length > 0 ? baseRow.GetStr(baseCol.name).ToDouble() : 0.0)))));
+                    if (tdt == RecordDataType.Float64) { row.SetFloat64(col.name, dv); }
+                    else { row.SetFloat32(col.name, (float)dv); }
+                } else if (tdt == RecordDataType.Bool) {
+                    bool bv = bdt == RecordDataType.Bool ? baseRow.GetBool(baseCol.name)
+                            : (bdt == RecordDataType.Int64 ? baseRow.GetInt64Fast(baseCol) != 0L
+                            : (bdt == RecordDataType.Int32 ? baseRow.GetInt32Fast(baseCol) != 0
+                            : (bdt == RecordDataType.Float64 ? baseRow.GetFloat64(baseCol.name) != 0.0
+                            : (bdt == RecordDataType.Float32 ? baseRow.GetFloat32(baseCol.name) != 0.0f
+                            : baseRow.GetStr(baseCol.name).Length > 0 && baseRow.GetStr(baseCol.name) != "0"))));
+                    row.SetBool(col.name, bv);
+                } else {
+                    string sv = bdt == RecordDataType.VarStr || bdt == RecordDataType.FixedStr ? baseRow.GetStr(baseCol.name)
+                              : CubeSqlConnection.ColValueKey(baseRow, baseCol);
+                    row.SetStr(col.name, sv);
+                }
+            } else if (item.arithOp != CubeSqlSetItem.ARITH_NONE) {
+                RecordColumn? foundBase = schema.FindColumn(item.arithBaseCol);
+                RecordColumn baseCol = foundBase != null ? foundBase : col;
+                bool hasRhsCol = item.rhsColName.Length > 0;
+                RecordRow rhsRow = (item.rhsIsExcluded && exclRow != null) ? exclRow! : srcRow;
+                RecordColumn? rhsCol = hasRhsCol ? schema.FindColumn(item.rhsColName) : null;
+                bool rhsIsNull = hasRhsCol ? (rhsCol == null || rhsRow.IsNullCol(rhsCol.colIndex)) : CubeSqlConnection.EvalIsNull(item.val, prms);
+                if (baseRow.IsNullCol(baseCol.colIndex) || rhsIsNull) {
+                    row.SetNullCol(col.colIndex, true);
+                    setNull = true;
+                    continue;
+                }
+                row.SetNullCol(col.colIndex, false);
+                if (col.dataType == RecordDataType.Float64 || col.dataType == RecordDataType.Float32) {
+                    double cur = baseCol.dataType == RecordDataType.Float64 ? baseRow.GetFloat64(baseCol.name)
+                               : (baseCol.dataType == RecordDataType.Float32 ? (double)baseRow.GetFloat32(baseCol.name)
+                               : (baseCol.dataType == RecordDataType.Int64 ? (double)baseRow.GetInt64Fast(baseCol)
+                               : (double)baseRow.GetInt32Fast(baseCol)));
+                    double rhs = hasRhsCol
+                        ? (rhsCol!.dataType == RecordDataType.Float64 ? rhsRow.GetFloat64(rhsCol!.name)
+                          : (rhsCol!.dataType == RecordDataType.Float32 ? (double)rhsRow.GetFloat32(rhsCol!.name)
+                          : (rhsCol!.dataType == RecordDataType.Int64 ? (double)rhsRow.GetInt64Fast(rhsCol!)
+                          : (double)rhsRow.GetInt32Fast(rhsCol!))))
+                        : CubeSqlConnection.EvalDouble(item.val, prms);
+                    if (item.arithOp == CubeSqlSetItem.ARITH_DIV && rhs == 0.0) {
+                        row.SetNullCol(col.colIndex, true);
+                        setNull = true;
+                        continue;
+                    }
+                    double res = item.arithOp == CubeSqlSetItem.ARITH_ADD ? cur + rhs
+                               : (item.arithOp == CubeSqlSetItem.ARITH_SUB ? cur - rhs
+                               : (item.arithOp == CubeSqlSetItem.ARITH_DIV ? cur / rhs : cur * rhs));
+                    if (col.dataType == RecordDataType.Float64) { row.SetFloat64(col.name, res); }
+                    else { row.SetFloat32(col.name, (float)res); }
+                } else {
+                    long cur = baseCol.dataType == RecordDataType.Int64 ? baseRow.GetInt64Fast(baseCol)
+                             : (baseCol.dataType == RecordDataType.Int32 ? (long)baseRow.GetInt32Fast(baseCol)
+                             : (baseCol.dataType == RecordDataType.Float64 ? (long)baseRow.GetFloat64(baseCol.name)
+                             : (long)baseRow.GetFloat32(baseCol.name)));
+                    long rhs = hasRhsCol
+                        ? (rhsCol!.dataType == RecordDataType.Int64 ? rhsRow.GetInt64Fast(rhsCol!)
+                          : (rhsCol!.dataType == RecordDataType.Int32 ? (long)rhsRow.GetInt32Fast(rhsCol!)
+                          : (rhsCol!.dataType == RecordDataType.Float64 ? (long)rhsRow.GetFloat64(rhsCol!.name)
+                          : (long)rhsRow.GetFloat32(rhsCol!.name))))
+                        : CubeSqlConnection.EvalInt(item.val, prms);
+                    if (item.arithOp == CubeSqlSetItem.ARITH_DIV && rhs == 0L) {
+                        row.SetNullCol(col.colIndex, true);
+                        setNull = true;
+                        continue;
+                    }
+                    long res = item.arithOp == CubeSqlSetItem.ARITH_ADD ? cur + rhs
+                             : (item.arithOp == CubeSqlSetItem.ARITH_SUB ? cur - rhs
+                             : (item.arithOp == CubeSqlSetItem.ARITH_DIV ? cur / rhs : cur * rhs));
+                    if (col.dataType == RecordDataType.Int64) { row.SetInt64(col.name, res); }
+                    else { row.SetInt32(col.name, (int)res); }
+                }
+            } else {
+                CubeSqlConnection.SetRowColumnVal(row, col, item.val, prms);
+                if (row.IsNullCol(col.colIndex)) { setNull = true; }
+            }
+        }
+        return setNull;
+    }
+
+    private void ValidateUpsertUpdatedRowLocked(
+        RecordTable rt, string tableName, RecordSchema schema, RecordRow updRow,
+        List<CubeSqlColMeta> metas, List<string> pkCols, bool hasCompUnique,
+        List<RecordRow> prepRows, List<bool> prepDeleted, List<int> prepReplaceIds,
+        List<RecordRow>? curStaged0, CubeDbTx? tx,
+        int selfPrepIdx, int selfStageIdx, int selfPhysId, Dict<int, bool>? extraDelPhysSet) {
+        // 1. NOT NULL 校验
+        for (int i = 0; i < metas.Count; i = i + 1) {
+            CubeSqlColMeta m = metas[i];
+            if (!m.notNull) { continue; }
+            RecordColumn? col = schema.FindColumn(m.name);
+            if (col != null && updRow.IsNullCol(col.colIndex)) {
+                this.lastError = "NOT NULL constraint failed: " + tableName + "." + col.name;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+        // 2. PK 唯一性校验（排除自身）
+        if (pkCols.Count > 0) {
+            for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                if (pi == selfPrepIdx || prepDeleted[pi]) { continue; }
+                if (CubeSqlConnection.RowMatchesPkCols(prepRows[pi], updRow, schema, pkCols)) {
+                    this.lastError = "UNIQUE constraint failed: " + tableName;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+            if (curStaged0 != null) {
+                for (int si = 0; si < curStaged0.Count; si = si + 1) {
+                    if (si == selfStageIdx) { continue; }
+                    bool replacedByPrep = false;
+                    for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                        if (!prepDeleted[pi] && prepReplaceIds[pi] == -(si + 1)) { replacedByPrep = true; break; }
+                    }
+                    if (replacedByPrep) { continue; }
+                    if (CubeSqlConnection.RowMatchesPkCols(curStaged0[si], updRow, schema, pkCols)) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+            }
+            int pkHit = this.FindExistingRowByPkLocked(rt, tableName, schema, updRow, pkCols, tx, selfPhysId, extraDelPhysSet);
+            if (pkHit > 0) {
+                bool replacedByPrep = false;
+                for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                    if (!prepDeleted[pi] && prepReplaceIds[pi] == pkHit) { replacedByPrep = true; break; }
+                }
+                if (!replacedByPrep) {
+                    this.lastError = "UNIQUE constraint failed: " + tableName;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+        }
+        // 3. 单列 UNIQUE 校验（排除自身）
+        for (int mi = 0; mi < metas.Count; mi = mi + 1) {
+            CubeSqlColMeta m = metas[mi];
+            if (!m.isUnique) { continue; }
+            RecordColumn? ucol = schema.FindColumn(m.name);
+            if (ucol == null || updRow.IsNullCol(ucol.colIndex)) { continue; }
+            for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                if (pi == selfPrepIdx || prepDeleted[pi]) { continue; }
+                if (!prepRows[pi].IsNullCol(ucol.colIndex) && CubeSqlConnection.RowColEquals(prepRows[pi], updRow, ucol)) {
+                    this.lastError = "UNIQUE constraint failed: " + tableName + "." + ucol.name;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+            if (curStaged0 != null) {
+                for (int si = 0; si < curStaged0.Count; si = si + 1) {
+                    if (si == selfStageIdx) { continue; }
+                    bool replacedByPrep = false;
+                    for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                        if (!prepDeleted[pi] && prepReplaceIds[pi] == -(si + 1)) { replacedByPrep = true; break; }
+                    }
+                    if (replacedByPrep) { continue; }
+                    if (!curStaged0[si].IsNullCol(ucol.colIndex) && CubeSqlConnection.RowColEquals(curStaged0[si], updRow, ucol)) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + ucol.name;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+            }
+            int uHit = this.FindExistingRowByColLocked(rt, tableName, ucol, updRow, selfPhysId, tx, extraDelPhysSet);
+            if (uHit > 0) {
+                bool replacedByPrep = false;
+                for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                    if (!prepDeleted[pi] && prepReplaceIds[pi] == uHit) { replacedByPrep = true; break; }
+                }
+                if (!replacedByPrep) {
+                    this.lastError = "UNIQUE constraint failed: " + tableName + "." + ucol.name;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+        }
+        // 4. 复合 UNIQUE 校验（排除自身）
+        if (hasCompUnique && rt.compositeIndexes != null) {
+            foreach (string compName in rt.compositeIndexes) {
+                if (!rt.IsUniqueIndex(compName)) { continue; }
+                List<string> partCols = rt.compositeIndexes[compName];
+                if (partCols == null || partCols.Count < 2) { continue; }
+                bool anyNullC = false;
+                for (int pi = 0; pi < partCols.Count; pi = pi + 1) {
+                    RecordColumn? pc = schema.FindColumn(partCols[pi]);
+                    if (pc == null || updRow.IsNullCol(pc.colIndex)) { anyNullC = true; break; }
+                }
+                if (anyNullC) { continue; }
+                for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                    if (pi == selfPrepIdx || prepDeleted[pi]) { continue; }
+                    if (CubeSqlConnection.RowMatchesPkCols(prepRows[pi], updRow, schema, partCols)) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + compName;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+                if (curStaged0 != null) {
+                    for (int si = 0; si < curStaged0.Count; si = si + 1) {
+                        if (si == selfStageIdx) { continue; }
+                        bool replacedByPrep = false;
+                        for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                            if (!prepDeleted[pi] && prepReplaceIds[pi] == -(si + 1)) { replacedByPrep = true; break; }
+                        }
+                        if (replacedByPrep) { continue; }
+                        if (CubeSqlConnection.RowMatchesPkCols(curStaged0[si], updRow, schema, partCols)) {
+                            this.lastError = "UNIQUE constraint failed: " + tableName + "." + compName;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+                int cHit = this.FindExistingRowByCompUniqueLocked(rt, tableName, schema, updRow, partCols, selfPhysId, tx, extraDelPhysSet);
+                if (cHit > 0) {
+                    bool replacedByPrep = false;
+                    for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                        if (!prepDeleted[pi] && prepReplaceIds[pi] == cHit) { replacedByPrep = true; break; }
+                    }
+                    if (!replacedByPrep) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + compName;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+            }
+        }
+    }
+}

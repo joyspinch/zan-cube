@@ -728,6 +728,66 @@ public class CubeSqlParser {
         return this.ParseInsertRest(plan);
     }
 
+    private List<CubeSqlSetItem> ParseSetList(bool allowExcluded) {
+        List<CubeSqlSetItem> items = new List<CubeSqlSetItem>();
+        while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsKw("WHERE") && !this.IsKw("RETURNING") && !this.IsPunct(";")) {
+            string col = this.ExpectIdent();
+            this.ExpectPunct("=");
+            if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("NULL") && !this.IsKw("TRUE") && !this.IsKw("FALSE")) {
+                string bq = "";
+                string baseCol = "";
+                this.ExpectQualifiedIdent(out bq, out baseCol);
+                bool baseExcl = allowExcluded && CubeSqlParser.AsciiLower(bq) == "excluded";
+                int aop = CubeSqlSetItem.ARITH_COPY;
+                if (this.MatchPunct("+")) { aop = CubeSqlSetItem.ARITH_ADD; }
+                else if (this.MatchPunct("-")) { aop = CubeSqlSetItem.ARITH_SUB; }
+                else if (this.MatchPunct("*")) { aop = CubeSqlSetItem.ARITH_MUL; }
+                else if (this.MatchPunct("/")) { aop = CubeSqlSetItem.ARITH_DIV; }
+                if (aop != CubeSqlSetItem.ARITH_COPY) {
+                    if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("NULL") && !this.IsKw("TRUE") && !this.IsKw("FALSE")) {
+                        string rq = "";
+                        string rcol = "";
+                        this.ExpectQualifiedIdent(out rq, out rcol);
+                        CubeSqlSetItem it = new CubeSqlSetItem(col, CubeSqlVal.NullVal(), aop, baseCol);
+                        it.baseIsExcluded = baseExcl;
+                        it.rhsColName = rcol;
+                        it.rhsIsExcluded = allowExcluded && CubeSqlParser.AsciiLower(rq) == "excluded";
+                        items.Add(it);
+                    } else {
+                        CubeSqlVal rhs = this.ParseVal();
+                        CubeSqlSetItem it = new CubeSqlSetItem(col, rhs, aop, baseCol);
+                        it.baseIsExcluded = baseExcl;
+                        items.Add(it);
+                    }
+                } else {
+                    CubeSqlSetItem it = new CubeSqlSetItem(col, CubeSqlVal.NullVal(), CubeSqlSetItem.ARITH_COPY, baseCol);
+                    it.baseIsExcluded = baseExcl;
+                    items.Add(it);
+                }
+            } else {
+                CubeSqlVal v = this.ParseVal();
+                items.Add(new CubeSqlSetItem(col, v, CubeSqlSetItem.ARITH_NONE, ""));
+            }
+            if (!this.MatchPunct(",")) { break; }
+        }
+        return items;
+    }
+
+    private void ParseReturningClause(CubeSqlPlan plan) {
+        if (!this.MatchKw("RETURNING")) { return; }
+        List<CubeSqlSelectItem> ritems = new List<CubeSqlSelectItem>();
+        while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(";")) {
+            CubeSqlSelectItem si = this.ParseSelectItem();
+            if (si.kind >= CubeSqlSelectItem.SEL_COUNT_STAR && si.kind <= CubeSqlSelectItem.SEL_MAX) {
+                this.SyntaxError("aggregate functions are not allowed in RETURNING");
+            }
+            ritems.Add(si);
+            if (!this.MatchPunct(",")) { break; }
+        }
+        if (ritems.Count == 0) { this.SyntaxError("expected expression after RETURNING"); }
+        plan.returningItems = ritems;
+    }
+
     private CubeSqlPlan ParseInsertRest(CubeSqlPlan plan) {
         plan.tableName = this.ExpectIdent();
         if (this.MatchPunct("(")) {
@@ -753,6 +813,42 @@ public class CubeSqlParser {
             if (!this.MatchPunct(",")) { break; }
         }
         plan.insertRows = rows;
+        if (this.MatchKw("ON")) {
+            if (!this.MatchKw("CONFLICT")) { this.SyntaxError("expected CONFLICT after ON"); }
+            if (plan.orReplace || plan.orIgnore) {
+                this.SyntaxError("cannot combine OR REPLACE/IGNORE with ON CONFLICT");
+            }
+            if (this.MatchPunct("(")) {
+                List<string> ccols = new List<string>();
+                while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(")")) {
+                    ccols.Add(this.ExpectIdent());
+                    this.MatchKw("ASC");
+                    this.MatchKw("DESC");
+                    if (!this.MatchPunct(",")) { break; }
+                }
+                this.ExpectPunct(")");
+                if (ccols.Count == 0) { this.SyntaxError("expected column name in ON CONFLICT target"); }
+                plan.onConflictCols = ccols;
+            }
+            if (!this.MatchKw("DO")) { this.SyntaxError("expected DO in ON CONFLICT"); }
+            if (this.MatchKw("NOTHING")) {
+                plan.onConflictAction = CubeSqlPlan.CONFLICT_DO_NOTHING;
+            } else if (this.MatchKw("UPDATE")) {
+                if (plan.onConflictCols == null || plan.onConflictCols!.Count == 0) {
+                    this.SyntaxError("ON CONFLICT DO UPDATE requires a conflict target");
+                }
+                if (!this.MatchKw("SET")) { this.SyntaxError("expected SET after DO UPDATE"); }
+                plan.onConflictAction = CubeSqlPlan.CONFLICT_DO_UPDATE;
+                plan.onConflictSetItems = this.ParseSetList(true);
+                if (plan.onConflictSetItems!.Count == 0) { this.SyntaxError("expected assignment in DO UPDATE SET"); }
+                if (this.MatchKw("WHERE")) {
+                    plan.onConflictWhere = this.ParsePredOr();
+                }
+            } else {
+                this.SyntaxError("expected NOTHING or UPDATE after DO");
+            }
+        }
+        this.ParseReturningClause(plan);
         return plan;
     }
 
@@ -761,35 +857,11 @@ public class CubeSqlParser {
         if (this.MatchKw("OR")) { this.Advance(); }
         plan.tableName = this.ExpectIdent();
         if (!this.MatchKw("SET")) { this.SyntaxError("expected SET in UPDATE"); }
-        List<CubeSqlSetItem> items = new List<CubeSqlSetItem>();
-        while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsKw("WHERE") && !this.IsPunct(";")) {
-            string col = this.ExpectIdent();
-            this.ExpectPunct("=");
-            // 检测 col = baseCol [+/-/*// val] 算术更新与列拷贝模式
-            if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("NULL") && !this.IsKw("TRUE") && !this.IsKw("FALSE")) {
-                string baseCol = this.curText;
-                this.Advance();
-                int aop = CubeSqlSetItem.ARITH_COPY;
-                if (this.MatchPunct("+")) { aop = CubeSqlSetItem.ARITH_ADD; }
-                else if (this.MatchPunct("-")) { aop = CubeSqlSetItem.ARITH_SUB; }
-                else if (this.MatchPunct("*")) { aop = CubeSqlSetItem.ARITH_MUL; }
-                else if (this.MatchPunct("/")) { aop = CubeSqlSetItem.ARITH_DIV; }
-                if (aop != CubeSqlSetItem.ARITH_COPY) {
-                    CubeSqlVal rhs = this.ParseVal();
-                    items.Add(new CubeSqlSetItem(col, rhs, aop, baseCol));
-                } else {
-                    items.Add(new CubeSqlSetItem(col, CubeSqlVal.NullVal(), CubeSqlSetItem.ARITH_COPY, baseCol));
-                }
-            } else {
-                CubeSqlVal v = this.ParseVal();
-                items.Add(new CubeSqlSetItem(col, v, CubeSqlSetItem.ARITH_NONE, ""));
-            }
-            if (!this.MatchPunct(",")) { break; }
-        }
-        plan.setItems = items;
+        plan.setItems = this.ParseSetList(false);
         if (this.MatchKw("WHERE")) {
             plan.wherePred = this.ParsePredOr();
         }
+        this.ParseReturningClause(plan);
         return plan;
     }
 
@@ -800,6 +872,7 @@ public class CubeSqlParser {
         if (this.MatchKw("WHERE")) {
             plan.wherePred = this.ParsePredOr();
         }
+        this.ParseReturningClause(plan);
         return plan;
     }
 
@@ -1089,7 +1162,15 @@ public class CubeSqlParser {
         cmp.tableQual = qual;
         cmp.col = col;
         cmp.op = op;
-        cmp.val = this.ParseVal();
+        if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("NULL") && !this.IsKw("TRUE") && !this.IsKw("FALSE")) {
+            string rq = "";
+            string rc = "";
+            this.ExpectQualifiedIdent(out rq, out rc);
+            cmp.rhsQual = rq;
+            cmp.rhsCol = rc;
+        } else {
+            cmp.val = this.ParseVal();
+        }
         return cmp;
     }
 

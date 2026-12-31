@@ -892,7 +892,8 @@ internal static class CubeSqlAdvanced {
     // 快速判断是否包含高级 SQL 特性（热路径 O(N) 一次扫描，普通 CRUD 0 额外开销）
     public static bool NeedsAdvancedQuery(string sql, bool hasViews) {
         if (sql == null || sql.Length == 0) { return false; }
-        string u = CubeSqlAdvanced.AsciiUpper(sql);
+        string u = CubeSqlAdvanced.AsciiUpper(CubeSqlAdvanced.TrimSql(sql));
+        if (!u.StartsWith("SELECT") && !u.StartsWith("WITH")) { return false; }
         if (u.StartsWith("WITH ") || u.StartsWith("WITH\t") || u.StartsWith("WITH\n")) { return true; }
         if (u.IndexOf(" OVER") >= 0 || u.IndexOf("OVER(") >= 0) { return true; }
         if (u.IndexOf(" UNION ") >= 0 || u.IndexOf(" INTERSECT ") >= 0 || u.IndexOf(" EXCEPT ") >= 0) { return true; }

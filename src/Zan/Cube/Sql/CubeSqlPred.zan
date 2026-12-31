@@ -27,6 +27,8 @@ public class CubeSqlPred {
     public int op;
     public CubeSqlVal? val;
     public CubeSqlVal? val2;
+    public string rhsQual;
+    public string rhsCol;
     public List<CubeSqlVal>? inVals;
     public CubeSqlPred? left;
     public CubeSqlPred? right;
@@ -38,6 +40,8 @@ public class CubeSqlPred {
         this.op = CubeSqlPred.OP_EQ;
         this.val = null;
         this.val2 = null;
+        this.rhsQual = "";
+        this.rhsCol = "";
         this.inVals = null;
         this.left = null;
         this.right = null;

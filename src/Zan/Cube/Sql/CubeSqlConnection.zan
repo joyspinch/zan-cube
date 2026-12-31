@@ -153,6 +153,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private long lastInsertId;
     private int lastChanges;
     private string? lastError;
+    private DbResult? lastReturningResult;
     public bool inTxn;
 
     private CubeSqlConnection(string dbKey, ZanDatabase? db, CubeSharedDbEntry? sharedEntry) {
@@ -191,6 +192,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.lastInsertId = 0L;
         this.lastChanges = 0;
         this.lastError = "";
+        this.lastReturningResult = null;
         this.inTxn = false;
         this.tempViews = null;
     }
@@ -407,14 +409,18 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         // 热路径快查：单语句直接命中计划缓存，免 SplitStatements 扫描
         CubeSqlPlan cached;
         if (this.planCache.TryGetValue(sql, out cached)) {
-            return this.ExecutePlanLocked(cached, prms);
+            int r0 = this.ExecutePlanLocked(cached, prms);
+            this.lastReturningResult = null;
+            return r0;
         }
         List<string> stmts = CubeSqlParser.SplitStatements(sql);
         if (stmts.Count == 0) { return 0; }
         if (stmts.Count == 1) {
             if (this.TryExecuteAdvancedDdlLocked(stmts[0])) { return 0; }
             CubeSqlPlan plan = this.GetOrParsePlanLocked(sql, stmts[0]);
-            return this.ExecutePlanLocked(plan, prms);
+            int r1 = this.ExecutePlanLocked(plan, prms);
+            this.lastReturningResult = null;
+            return r1;
         }
         int affected = 0;
         for (int i = 0; i < stmts.Count; i = i + 1) {
@@ -423,6 +429,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             DbParams usePrms = i == 0 ? prms : new DbParams();
             affected = this.ExecutePlanLocked(p, usePrms);
         }
+        this.lastReturningResult = null;
         return affected;
     }
 
@@ -548,6 +555,7 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.txnDisableDenseTables = null;
             this.txnPendingUniqueKeys = null;
             this.savepoints = null;
+            this.lastReturningResult = null;
             this.bulkBaseTotalRows = 0;
             this.bulkBaseWriteVersion = 0;
             this.planCache.Clear();

@@ -293,7 +293,44 @@ public partial class CubeSqlConnection {
             return CubeSqlConnection.MatchLike(sv, pat) ? 1 : 0;
         }
 
-        if (k == CubeSqlPred.PRED_CMP && pred.val != null) {
+        if (k == CubeSqlPred.PRED_CMP && (pred.val != null || pred.rhsCol.Length > 0)) {
+            if (pred.rhsCol.Length > 0) {
+                RecordColumn? rcol = schema.FindColumn(pred.rhsCol);
+                bool rIsId = rcol == null && CubeSqlConnection.IsRowIdCol(pred.rhsCol);
+                if (rcol == null && !rIsId) { return 0; }
+                if (rcol != null && row.IsNullCol(rcol.colIndex)) { return -1; }
+                int op2 = pred.op;
+                if (isNum) {
+                    long lv = isId ? (long)rowId : (col!.dataType == RecordDataType.Int64 ? row.GetInt64Fast(col!) : (col!.dataType == RecordDataType.Bool ? (row.GetBool(col!.name) ? 1L : 0L) : (long)row.GetInt32Fast(col!)));
+                    long rv = rIsId ? (long)rowId : (rcol!.dataType == RecordDataType.Int64 ? row.GetInt64Fast(rcol!) : (rcol!.dataType == RecordDataType.Bool ? (row.GetBool(rcol!.name) ? 1L : 0L) : (rcol!.dataType == RecordDataType.Int32 ? (long)row.GetInt32Fast(rcol!) : (long)row.GetFloat64(rcol!.name))));
+                    if (op2 == CubeSqlPred.OP_EQ) { return lv == rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_NE) { return lv != rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_LT) { return lv < rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_LE) { return lv <= rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_GT) { return lv > rv ? 1 : 0; }
+                    return lv >= rv ? 1 : 0;
+                }
+                if (isFlt) {
+                    RecordColumn fc = col!;
+                    double dv = fc.dataType == RecordDataType.Float64 ? row.GetFloat64(fc.name) : (double)row.GetFloat32(fc.name);
+                    double rv = rIsId ? (double)rowId : (rcol!.dataType == RecordDataType.Float64 ? row.GetFloat64(rcol!.name) : (rcol!.dataType == RecordDataType.Float32 ? (double)row.GetFloat32(rcol!.name) : (rcol!.dataType == RecordDataType.Int64 ? (double)row.GetInt64Fast(rcol!) : (double)row.GetInt32Fast(rcol!))));
+                    if (op2 == CubeSqlPred.OP_EQ) { return dv == rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_NE) { return dv != rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_LT) { return dv < rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_LE) { return dv <= rv ? 1 : 0; }
+                    if (op2 == CubeSqlPred.OP_GT) { return dv > rv ? 1 : 0; }
+                    return dv >= rv ? 1 : 0;
+                }
+                string sv1 = row.GetStr(col!.name);
+                string sv2 = rIsId ? Convert.ToString(rowId) : row.GetStr(rcol!.name);
+                int cmpC = string.CompareOrdinal(sv1, sv2);
+                if (op2 == CubeSqlPred.OP_EQ) { return cmpC == 0 ? 1 : 0; }
+                if (op2 == CubeSqlPred.OP_NE) { return cmpC != 0 ? 1 : 0; }
+                if (op2 == CubeSqlPred.OP_LT) { return cmpC < 0 ? 1 : 0; }
+                if (op2 == CubeSqlPred.OP_LE) { return cmpC <= 0 ? 1 : 0; }
+                if (op2 == CubeSqlPred.OP_GT) { return cmpC > 0 ? 1 : 0; }
+                return cmpC >= 0 ? 1 : 0;
+            }
             if (CubeSqlConnection.EvalIsNull(pred.val!, prms)) { return -1; }
             int op = pred.op;
             if (isNum) {

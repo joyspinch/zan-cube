@@ -28,6 +28,10 @@ public class CubeSqlPlan {
     public static const int JOIN_INNER = 1;
     public static const int JOIN_LEFT = 2;
 
+    public static const int CONFLICT_NONE = 0;
+    public static const int CONFLICT_DO_NOTHING = 1;
+    public static const int CONFLICT_DO_UPDATE = 2;
+
     public int stmtKind;
     public bool isExplain;
     public string tableName;
@@ -48,6 +52,11 @@ public class CubeSqlPlan {
     public bool ifExists;
     public bool orReplace;
     public bool orIgnore;
+    public int onConflictAction;
+    public List<string>? onConflictCols;
+    public List<CubeSqlSetItem>? onConflictSetItems;
+    public CubeSqlPred? onConflictWhere;
+    public List<CubeSqlSelectItem>? returningItems;
     public bool distinct;
     public List<CubeSqlColDef>? colDefs;
     public List<string>? tablePkCols;
@@ -103,6 +112,11 @@ public class CubeSqlPlan {
         this.ifExists = false;
         this.orReplace = false;
         this.orIgnore = false;
+        this.onConflictAction = CubeSqlPlan.CONFLICT_NONE;
+        this.onConflictCols = null;
+        this.onConflictSetItems = null;
+        this.onConflictWhere = null;
+        this.returningItems = null;
         this.distinct = false;
         this.colDefs = null;
         this.tablePkCols = null;

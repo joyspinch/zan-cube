@@ -50,7 +50,11 @@ public partial class CubeSqlConnection {
             return pr;
         }
         if (plan.stmtKind != CubeSqlPlan.STMT_SELECT) {
+            this.lastReturningResult = null;
             int _n = this.ExecutePlanLocked(plan, prms);
+            DbResult? ret = this.lastReturningResult;
+            this.lastReturningResult = null;
+            if (ret != null) { return ret; }
             return DbResult.Empty();
         }
         List<RecordRow>? pendingBr = this.bulkRows;

@@ -14,11 +14,17 @@ public class CubeSqlSetItem {
     public CubeSqlVal val;
     public int arithOp;
     public string arithBaseCol;
+    public bool baseIsExcluded;
+    public string rhsColName;
+    public bool rhsIsExcluded;
 
     public CubeSqlSetItem(string colName, CubeSqlVal val, int arithOp, string arithBaseCol) {
         this.colName = colName != null ? colName : "";
         this.val = val;
         this.arithOp = arithOp;
         this.arithBaseCol = arithBaseCol != null ? arithBaseCol : "";
+        this.baseIsExcluded = false;
+        this.rhsColName = "";
+        this.rhsIsExcluded = false;
     }
 }
