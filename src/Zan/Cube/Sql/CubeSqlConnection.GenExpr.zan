@@ -786,7 +786,7 @@ public partial class CubeSqlConnection {
         if (projUp.IndexOf("OVER(") >= 0 || projUp.IndexOf(" OVER") >= 0
             || projUp.IndexOf("COUNT(") >= 0 || projUp.IndexOf("SUM(") >= 0
             || projUp.IndexOf("AVG(") >= 0 || projUp.IndexOf("MIN(") >= 0
-            || projUp.IndexOf("MAX(") >= 0) {
+            || projUp.IndexOf("MAX(") >= 0 || projUp.IndexOf("JSON_GROUP_") >= 0) {
             return null;
         }
 

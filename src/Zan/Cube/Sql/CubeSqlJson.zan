@@ -1,0 +1,1106 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+// RFC 8259 JSON 值节点（供 SQLite 兼容 JSON1 标量、聚合与表值函数使用）
+internal class CubeJsonVal {
+    public static const int KIND_NULL = 0;
+    public static const int KIND_FALSE = 1;
+    public static const int KIND_TRUE = 2;
+    public static const int KIND_INT = 3;
+    public static const int KIND_REAL = 4;
+    public static const int KIND_STR = 5;
+    public static const int KIND_ARRAY = 6;
+    public static const int KIND_OBJECT = 7;
+
+    public int kind;
+    public long ival;
+    public double dval;
+    public string sval;
+    public List<CubeJsonVal>? arr;
+    public List<string>? objKeys;
+    public List<CubeJsonVal>? objVals;
+
+    public CubeJsonVal(int kind) {
+        this.kind = kind;
+        this.ival = 0L;
+        this.dval = 0.0;
+        this.sval = "";
+        this.arr = null;
+        this.objKeys = null;
+        this.objVals = null;
+    }
+
+    public static CubeJsonVal Null() { return new CubeJsonVal(CubeJsonVal.KIND_NULL); }
+    public static CubeJsonVal Bool(bool b) { return new CubeJsonVal(b ? CubeJsonVal.KIND_TRUE : CubeJsonVal.KIND_FALSE); }
+
+    public static CubeJsonVal Int(long v) {
+        CubeJsonVal n = new CubeJsonVal(CubeJsonVal.KIND_INT);
+        n.ival = v;
+        n.dval = (double)v;
+        return n;
+    }
+
+    public static CubeJsonVal Real(double v) {
+        CubeJsonVal n = new CubeJsonVal(CubeJsonVal.KIND_REAL);
+        n.dval = v;
+        return n;
+    }
+
+    public static CubeJsonVal Str(string s) {
+        CubeJsonVal n = new CubeJsonVal(CubeJsonVal.KIND_STR);
+        n.sval = s != null ? s : "";
+        return n;
+    }
+
+    public static CubeJsonVal Array() {
+        CubeJsonVal n = new CubeJsonVal(CubeJsonVal.KIND_ARRAY);
+        n.arr = new List<CubeJsonVal>();
+        return n;
+    }
+
+    public static CubeJsonVal Object() {
+        CubeJsonVal n = new CubeJsonVal(CubeJsonVal.KIND_OBJECT);
+        n.objKeys = new List<string>();
+        n.objVals = new List<CubeJsonVal>();
+        return n;
+    }
+
+    public int FindKey(string key) {
+        if (this.kind != CubeJsonVal.KIND_OBJECT || this.objKeys == null) { return -1; }
+        for (int i = 0; i < this.objKeys!.Count; i = i + 1) {
+            if (this.objKeys![i] == key) { return i; }
+        }
+        return -1;
+    }
+
+    public void SetProp(string key, CubeJsonVal val) {
+        if (this.kind != CubeJsonVal.KIND_OBJECT) { return; }
+        if (this.objKeys == null) { this.objKeys = new List<string>(); }
+        if (this.objVals == null) { this.objVals = new List<CubeJsonVal>(); }
+        int idx = this.FindKey(key);
+        if (idx >= 0) {
+            this.objVals![idx] = val;
+        } else {
+            this.objKeys!.Add(key);
+            this.objVals!.Add(val);
+        }
+    }
+
+    public bool RemoveProp(string key) {
+        int idx = this.FindKey(key);
+        if (idx < 0) { return false; }
+        this.objKeys!.RemoveAt(idx);
+        this.objVals!.RemoveAt(idx);
+        return true;
+    }
+
+    public CubeJsonVal Clone() {
+        if (this.kind == CubeJsonVal.KIND_NULL) { return CubeJsonVal.Null(); }
+        if (this.kind == CubeJsonVal.KIND_FALSE) { return CubeJsonVal.Bool(false); }
+        if (this.kind == CubeJsonVal.KIND_TRUE) { return CubeJsonVal.Bool(true); }
+        if (this.kind == CubeJsonVal.KIND_INT) { return CubeJsonVal.Int(this.ival); }
+        if (this.kind == CubeJsonVal.KIND_REAL) { return CubeJsonVal.Real(this.dval); }
+        if (this.kind == CubeJsonVal.KIND_STR) { return CubeJsonVal.Str(this.sval); }
+        if (this.kind == CubeJsonVal.KIND_ARRAY) {
+            CubeJsonVal c = CubeJsonVal.Array();
+            if (this.arr != null) {
+                for (int i = 0; i < this.arr!.Count; i = i + 1) {
+                    c.arr!.Add(this.arr![i].Clone());
+                }
+            }
+            return c;
+        }
+        CubeJsonVal o = CubeJsonVal.Object();
+        if (this.objKeys != null && this.objVals != null) {
+            for (int i = 0; i < this.objKeys!.Count; i = i + 1) {
+                o.objKeys!.Add(this.objKeys![i]);
+                o.objVals!.Add(this.objVals![i].Clone());
+            }
+        }
+        return o;
+    }
+
+    public string SqlTypeName() {
+        if (this.kind == CubeJsonVal.KIND_NULL) { return "null"; }
+        if (this.kind == CubeJsonVal.KIND_FALSE) { return "false"; }
+        if (this.kind == CubeJsonVal.KIND_TRUE) { return "true"; }
+        if (this.kind == CubeJsonVal.KIND_INT) { return "integer"; }
+        if (this.kind == CubeJsonVal.KIND_REAL) { return "real"; }
+        if (this.kind == CubeJsonVal.KIND_STR) { return "text"; }
+        if (this.kind == CubeJsonVal.KIND_ARRAY) { return "array"; }
+        return "object";
+    }
+
+    public string ToJson() {
+        StringBuilder sb = new StringBuilder();
+        this.WriteJson(sb);
+        return sb.ToString();
+    }
+
+    public void WriteJson(StringBuilder sb) {
+        if (this.kind == CubeJsonVal.KIND_NULL) { sb.Append("null"); return; }
+        if (this.kind == CubeJsonVal.KIND_FALSE) { sb.Append("false"); return; }
+        if (this.kind == CubeJsonVal.KIND_TRUE) { sb.Append("true"); return; }
+        if (this.kind == CubeJsonVal.KIND_INT) { sb.Append(Convert.ToString(this.ival)); return; }
+        if (this.kind == CubeJsonVal.KIND_REAL) {
+            string rs = Convert.ToString(this.dval);
+            if (rs.IndexOf(".") < 0 && rs.IndexOf("e") < 0 && rs.IndexOf("E") < 0) {
+                rs = rs + ".0";
+            }
+            sb.Append(rs);
+            return;
+        }
+        if (this.kind == CubeJsonVal.KIND_STR) {
+            CubeSqlJson.AppendJsonEscapedString(sb, this.sval);
+            return;
+        }
+        if (this.kind == CubeJsonVal.KIND_ARRAY) {
+            sb.Append("[");
+            if (this.arr != null) {
+                for (int i = 0; i < this.arr!.Count; i = i + 1) {
+                    if (i > 0) { sb.Append(","); }
+                    this.arr![i].WriteJson(sb);
+                }
+            }
+            sb.Append("]");
+            return;
+        }
+        sb.Append("{");
+        if (this.objKeys != null && this.objVals != null) {
+            for (int i = 0; i < this.objKeys!.Count; i = i + 1) {
+                if (i > 0) { sb.Append(","); }
+                CubeSqlJson.AppendJsonEscapedString(sb, this.objKeys![i]);
+                sb.Append(":");
+                this.objVals![i].WriteJson(sb);
+            }
+        }
+        sb.Append("}");
+    }
+
+    // 解包为 SQLite json_extract / ->> 语义值（标量解包、null -> NULL_SENTINEL、数组/对象保持 JSON 文本）
+    public string ToSqlExtractedValue() {
+        if (this.kind == CubeJsonVal.KIND_NULL) { return CubeSqlAdvanced.NULL_SENTINEL; }
+        if (this.kind == CubeJsonVal.KIND_FALSE) { return "0"; }
+        if (this.kind == CubeJsonVal.KIND_TRUE) { return "1"; }
+        if (this.kind == CubeJsonVal.KIND_INT) { return Convert.ToString(this.ival); }
+        if (this.kind == CubeJsonVal.KIND_REAL) { return Convert.ToString(this.dval); }
+        if (this.kind == CubeJsonVal.KIND_STR) { return this.sval; }
+        return this.ToJson();
+    }
+
+    // json_each / json_tree 的 atom 列：仅标量返回解包值，数组与对象返回 NULL
+    public string ToSqlAtomValue() {
+        if (this.kind == CubeJsonVal.KIND_ARRAY || this.kind == CubeJsonVal.KIND_OBJECT || this.kind == CubeJsonVal.KIND_NULL) {
+            return CubeSqlAdvanced.NULL_SENTINEL;
+        }
+        return this.ToSqlExtractedValue();
+    }
+}
+
+internal class CubeJsonPathSeg {
+    public bool isIndex;
+    public string key;
+    public int index;
+    public bool fromEnd; // true 表示 $[#] (index=0 表示追加) 或 $[#-N] (index=N)
+
+    public CubeJsonPathSeg(bool isIndex, string key, int index, bool fromEnd) {
+        this.isIndex = isIndex;
+        this.key = key;
+        this.index = index;
+        this.fromEnd = fromEnd;
+    }
+}
+
+internal class CubeJsonParser {
+    private static const int MAX_DEPTH = 128;
+    private string src;
+    private int len;
+    private int pos;
+    public bool failed;
+
+    public CubeJsonParser(string src) {
+        this.src = src != null ? src : "";
+        this.len = this.src.Length;
+        this.pos = 0;
+        this.failed = false;
+    }
+
+    private void SkipWs() {
+        while (this.pos < this.len) {
+            int c = this.src[this.pos] & 255;
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                this.pos = this.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    public CubeJsonVal? ParseRoot() {
+        this.SkipWs();
+        if (this.pos >= this.len) { this.failed = true; return null; }
+        CubeJsonVal? v = this.ParseValue(0);
+        if (this.failed || v == null) { return null; }
+        this.SkipWs();
+        if (this.pos != this.len) { this.failed = true; return null; }
+        return v;
+    }
+
+    private CubeJsonVal? ParseValue(int depth) {
+        if (depth > CubeJsonParser.MAX_DEPTH) { this.failed = true; return null; }
+        this.SkipWs();
+        if (this.pos >= this.len) { this.failed = true; return null; }
+        int c = this.src[this.pos] & 255;
+        if (c == 123) { return this.ParseObject(depth + 1); } // {
+        if (c == 91) { return this.ParseArray(depth + 1); }   // [
+        if (c == 34) {                                         // "
+            string s = this.ParseString();
+            if (this.failed) { return null; }
+            return CubeJsonVal.Str(s);
+        }
+        if (c == 116) { // true
+            if (this.pos + 4 <= this.len && this.src.Substring(this.pos, 4) == "true") {
+                this.pos = this.pos + 4;
+                return CubeJsonVal.Bool(true);
+            }
+            this.failed = true;
+            return null;
+        }
+        if (c == 102) { // false
+            if (this.pos + 5 <= this.len && this.src.Substring(this.pos, 5) == "false") {
+                this.pos = this.pos + 5;
+                return CubeJsonVal.Bool(false);
+            }
+            this.failed = true;
+            return null;
+        }
+        if (c == 110) { // null
+            if (this.pos + 4 <= this.len && this.src.Substring(this.pos, 4) == "null") {
+                this.pos = this.pos + 4;
+                return CubeJsonVal.Null();
+            }
+            this.failed = true;
+            return null;
+        }
+        if (c == 45 || (c >= 48 && c <= 57)) {
+            return this.ParseNumber();
+        }
+        this.failed = true;
+        return null;
+    }
+
+    private CubeJsonVal? ParseObject(int depth) {
+        this.pos = this.pos + 1; // skip {
+        CubeJsonVal obj = CubeJsonVal.Object();
+        this.SkipWs();
+        if (this.pos < this.len && (this.src[this.pos] & 255) == 125) {
+            this.pos = this.pos + 1;
+            return obj;
+        }
+        while (this.pos < this.len) {
+            this.SkipWs();
+            if (this.pos >= this.len || (this.src[this.pos] & 255) != 34) {
+                this.failed = true;
+                return null;
+            }
+            string key = this.ParseString();
+            if (this.failed) { return null; }
+            this.SkipWs();
+            if (this.pos >= this.len || (this.src[this.pos] & 255) != 58) { // :
+                this.failed = true;
+                return null;
+            }
+            this.pos = this.pos + 1;
+            CubeJsonVal? val = this.ParseValue(depth);
+            if (this.failed || val == null) { return null; }
+            obj.SetProp(key, val);
+            this.SkipWs();
+            if (this.pos >= this.len) { this.failed = true; return null; }
+            int sep = this.src[this.pos] & 255;
+            if (sep == 125) { this.pos = this.pos + 1; return obj; } // }
+            if (sep == 44) { this.pos = this.pos + 1; continue; }    // ,
+            this.failed = true;
+            return null;
+        }
+        this.failed = true;
+        return null;
+    }
+
+    private CubeJsonVal? ParseArray(int depth) {
+        this.pos = this.pos + 1; // skip [
+        CubeJsonVal arr = CubeJsonVal.Array();
+        this.SkipWs();
+        if (this.pos < this.len && (this.src[this.pos] & 255) == 93) {
+            this.pos = this.pos + 1;
+            return arr;
+        }
+        while (this.pos < this.len) {
+            CubeJsonVal? elem = this.ParseValue(depth);
+            if (this.failed || elem == null) { return null; }
+            arr.arr!.Add(elem);
+            this.SkipWs();
+            if (this.pos >= this.len) { this.failed = true; return null; }
+            int sep = this.src[this.pos] & 255;
+            if (sep == 93) { this.pos = this.pos + 1; return arr; } // ]
+            if (sep == 44) { this.pos = this.pos + 1; continue; }   // ,
+            this.failed = true;
+            return null;
+        }
+        this.failed = true;
+        return null;
+    }
+
+    private static int HexDigit(int c) {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        return -1;
+    }
+
+    private int ParseHex4() {
+        if (this.pos + 4 > this.len) { this.failed = true; return -1; }
+        int v = 0;
+        for (int i = 0; i < 4; i = i + 1) {
+            int d = CubeJsonParser.HexDigit(this.src[this.pos + i] & 255);
+            if (d < 0) { this.failed = true; return -1; }
+            v = (v << 4) | d;
+        }
+        this.pos = this.pos + 4;
+        return v;
+    }
+
+    private static void AppendUtf8CodePoint(StringBuilder sb, int cp) {
+        if (cp <= 0x7F) {
+            sb.Append(Convert.ToChar(cp));
+        } else if (cp <= 0x7FF) {
+            byte[] b2 = new byte[2];
+            b2[0] = (byte)(0xC0 | (cp >> 6));
+            b2[1] = (byte)(0x80 | (cp & 0x3F));
+            sb.Append(b2.ToStr(0, 2));
+        } else if (cp <= 0xFFFF) {
+            byte[] b3 = new byte[3];
+            b3[0] = (byte)(0xE0 | (cp >> 12));
+            b3[1] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+            b3[2] = (byte)(0x80 | (cp & 0x3F));
+            sb.Append(b3.ToStr(0, 3));
+        } else {
+            byte[] b4 = new byte[4];
+            b4[0] = (byte)(0xF0 | (cp >> 18));
+            b4[1] = (byte)(0x80 | ((cp >> 12) & 0x3F));
+            b4[2] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+            b4[3] = (byte)(0x80 | (cp & 0x3F));
+            sb.Append(b4.ToStr(0, 4));
+        }
+    }
+
+    private string ParseString() {
+        this.pos = this.pos + 1; // skip opening "
+        StringBuilder sb = new StringBuilder();
+        int segStart = this.pos;
+        while (this.pos < this.len) {
+            int c = this.src[this.pos] & 255;
+            if (c < 32) { this.failed = true; return ""; } // RFC 8259 forbids unescaped control chars
+            if (c == 34) { // "
+                if (this.pos > segStart) {
+                    sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                }
+                this.pos = this.pos + 1;
+                return sb.ToString();
+            }
+            if (c == 92) { // backslash
+                if (this.pos > segStart) {
+                    sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                }
+                this.pos = this.pos + 1;
+                if (this.pos >= this.len) { this.failed = true; return ""; }
+                int esc = this.src[this.pos] & 255;
+                this.pos = this.pos + 1;
+                if (esc == 34) { sb.Append("\""); }
+                else if (esc == 92) { sb.Append("\\"); }
+                else if (esc == 47) { sb.Append("/"); }
+                else if (esc == 98) { sb.Append(Convert.ToChar(8)); }
+                else if (esc == 102) { sb.Append(Convert.ToChar(12)); }
+                else if (esc == 110) { sb.Append("\n"); }
+                else if (esc == 114) { sb.Append("\r"); }
+                else if (esc == 116) { sb.Append("\t"); }
+                else if (esc == 117) {
+                    int cp = this.ParseHex4();
+                    if (this.failed) { return ""; }
+                    if (cp >= 0xD800 && cp <= 0xDBFF && this.pos + 2 <= this.len
+                        && (this.src[this.pos] & 255) == 92 && (this.src[this.pos + 1] & 255) == 117) {
+                        this.pos = this.pos + 2;
+                        int low = this.ParseHex4();
+                        if (this.failed) { return ""; }
+                        if (low >= 0xDC00 && low <= 0xDFFF) {
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                        }
+                    }
+                    CubeJsonParser.AppendUtf8CodePoint(sb, cp);
+                } else {
+                    this.failed = true;
+                    return "";
+                }
+                segStart = this.pos;
+                continue;
+            }
+            this.pos = this.pos + 1;
+        }
+        this.failed = true;
+        return "";
+    }
+
+    private CubeJsonVal? ParseNumber() {
+        int start = this.pos;
+        if (this.pos < this.len && (this.src[this.pos] & 255) == 45) { this.pos = this.pos + 1; }
+        if (this.pos >= this.len) { this.failed = true; return null; }
+        int c0 = this.src[this.pos] & 255;
+        if (c0 == 48) {
+            this.pos = this.pos + 1;
+            if (this.pos < this.len) {
+                int nxt = this.src[this.pos] & 255;
+                if (nxt >= 48 && nxt <= 57) { this.failed = true; return null; } // leading zero invalid
+            }
+        } else if (c0 >= 49 && c0 <= 57) {
+            while (this.pos < this.len && (this.src[this.pos] & 255) >= 48 && (this.src[this.pos] & 255) <= 57) {
+                this.pos = this.pos + 1;
+            }
+        } else {
+            this.failed = true;
+            return null;
+        }
+        bool isReal = false;
+        if (this.pos < this.len && (this.src[this.pos] & 255) == 46) {
+            isReal = true;
+            this.pos = this.pos + 1;
+            int fStart = this.pos;
+            while (this.pos < this.len && (this.src[this.pos] & 255) >= 48 && (this.src[this.pos] & 255) <= 57) {
+                this.pos = this.pos + 1;
+            }
+            if (this.pos == fStart) { this.failed = true; return null; }
+        }
+        if (this.pos < this.len && ((this.src[this.pos] & 255) == 101 || (this.src[this.pos] & 255) == 69)) {
+            isReal = true;
+            this.pos = this.pos + 1;
+            if (this.pos < this.len && ((this.src[this.pos] & 255) == 43 || (this.src[this.pos] & 255) == 45)) {
+                this.pos = this.pos + 1;
+            }
+            int eStart = this.pos;
+            while (this.pos < this.len && (this.src[this.pos] & 255) >= 48 && (this.src[this.pos] & 255) <= 57) {
+                this.pos = this.pos + 1;
+            }
+            if (this.pos == eStart) { this.failed = true; return null; }
+        }
+        string numStr = this.src.Substring(start, this.pos - start);
+        if (isReal) {
+            return CubeJsonVal.Real(Convert.ToDouble(numStr));
+        }
+        return CubeJsonVal.Int(Convert.ToInt64(numStr));
+    }
+}
+
+// SQLite 兼容 JSON1 引擎：路径解析、标量函数、箭头运算符、聚合与表值函数（json_each / json_tree）
+internal static class CubeSqlJson {
+    public static void AppendJsonEscapedString(StringBuilder sb, string s) {
+        sb.Append("\"");
+        int n = s.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 34) { sb.Append("\\\""); }
+            else if (c == 92) { sb.Append("\\\\"); }
+            else if (c == 8) { sb.Append("\\b"); }
+            else if (c == 12) { sb.Append("\\f"); }
+            else if (c == 10) { sb.Append("\\n"); }
+            else if (c == 13) { sb.Append("\\r"); }
+            else if (c == 9) { sb.Append("\\t"); }
+            else if (c < 32) {
+                string hex = "0123456789abcdef";
+                sb.Append("\\u00");
+                sb.Append(hex.Substring((c >> 4) & 15, 1));
+                sb.Append(hex.Substring(c & 15, 1));
+            } else {
+                sb.Append(s.Substring(i, 1));
+            }
+        }
+        sb.Append("\"");
+    }
+
+    public static CubeJsonVal? TryParse(string s) {
+        if (s == null) { return null; }
+        CubeJsonParser p = new CubeJsonParser(s);
+        CubeJsonVal? v = p.ParseRoot();
+        return p.failed ? null : v;
+    }
+
+    public static CubeJsonVal RequireJson(string s) {
+        CubeJsonVal? v = CubeSqlJson.TryParse(s);
+        if (v == null) {
+            throw new DbException("malformed JSON", 1, DbProvider.SQLite);
+        }
+        return v!;
+    }
+
+    public static bool IsJsonSubtypeExpr(string rawExpr) {
+        string t = CubeSqlAdvanced.TrimSql(rawExpr);
+        while (t.Length >= 2 && t[0] == '(' && t[t.Length - 1] == ')') {
+            List<CubeAdvToken> pt = CubeSqlAdvanced.Tokenize(t);
+            if (pt.Count >= 2 && CubeSqlAdvanced.FindMatchingParen(pt, 0) == pt.Count - 1) {
+                t = CubeSqlAdvanced.TrimSql(t.Substring(1, t.Length - 2));
+            } else {
+                break;
+            }
+        }
+        List<CubeAdvToken> toks = CubeSqlAdvanced.Tokenize(t);
+        if (toks.Count == 0) { return false; }
+        if (toks.Count >= 3 && !toks[0].isString && toks[1].text == "(" && CubeSqlAdvanced.FindMatchingParen(toks, 1) == toks.Count - 1) {
+            string fn = toks[0].upper;
+            if (fn == "JSON" || fn == "JSON_ARRAY" || fn == "JSON_OBJECT" || fn == "JSON_SET"
+                || fn == "JSON_INSERT" || fn == "JSON_REPLACE" || fn == "JSON_REMOVE"
+                || fn == "JSON_PATCH" || fn == "JSON_QUOTE" || fn == "JSON_GROUP_ARRAY" || fn == "JSON_GROUP_OBJECT") {
+                return true;
+            }
+        }
+        int depth = 0;
+        for (int i = toks.Count - 1; i >= 1; i = i - 1) {
+            if (toks[i].isString) { continue; }
+            if (toks[i].text == ")") { depth = depth + 1; }
+            else if (toks[i].text == "(") { depth = depth - 1; }
+            else if (depth == 0) {
+                if (toks[i].text == "->") { return true; }
+                if (toks[i].text == "->>") { return false; }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryParseStrictInt64(string s, out long lv) {
+        lv = 0L;
+        if (s == null || s.Length == 0) { return false; }
+        int i = 0;
+        if (s[0] == '-') { i = 1; }
+        if (i >= s.Length) { return false; }
+        for (; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return false; }
+        }
+        lv = Convert.ToInt64(s);
+        return true;
+    }
+
+    // 将 SQL 表达式求值结果转换为 CubeJsonVal（区分字符串字面量、数值与 JSON 子类型）
+    public static CubeJsonVal SqlArgToJsonVal(string rawExpr, string evalVal) {
+        if (CubeSqlAdvanced.IsNullVal(evalVal)) { return CubeJsonVal.Null(); }
+        if (CubeSqlJson.IsJsonSubtypeExpr(rawExpr)) {
+            CubeJsonVal? parsed = CubeSqlJson.TryParse(evalVal);
+            if (parsed != null) { return parsed!; }
+        }
+        string tr = CubeSqlAdvanced.TrimSql(rawExpr);
+        if (tr.Length >= 2 && tr[0] == '\'' && tr[tr.Length - 1] == '\'') {
+            return CubeJsonVal.Str(evalVal);
+        }
+        long lv = 0L;
+        if (CubeSqlJson.TryParseStrictInt64(evalVal, out lv)) {
+            return CubeJsonVal.Int(lv);
+        }
+        double dv = 0.0;
+        if (CubeSqlAdvanced.TryParseDouble(evalVal, out dv)) {
+            return CubeJsonVal.Real(dv);
+        }
+        return CubeJsonVal.Str(evalVal);
+    }
+
+    // 解析 SQLite JSONPath：支持 $、.key、."quoted"、[0]、[#]、[#-N]；allowShorthand 用于 -> / ->> 的裸键/整数简写
+    public static List<CubeJsonPathSeg> ParsePath(string pathRaw, bool allowShorthand) {
+        List<CubeJsonPathSeg> segs = new List<CubeJsonPathSeg>();
+        if (pathRaw == null) {
+            throw new DbException("bad JSON path", 1, DbProvider.SQLite);
+        }
+        string p = pathRaw;
+        if (p.Length == 0) {
+            if (allowShorthand) {
+                segs.Add(new CubeJsonPathSeg(false, "", 0, false));
+                return segs;
+            }
+            throw new DbException("JSON path error near ''", 1, DbProvider.SQLite);
+        }
+        if (p[0] != '$') {
+            if (!allowShorthand) {
+                throw new DbException("JSON path error near '" + p + "'", 1, DbProvider.SQLite);
+            }
+            long idxVal = 0L;
+            if (CubeSqlJson.TryParseStrictInt64(p, out idxVal)) {
+                if (idxVal < 0L) {
+                    segs.Add(new CubeJsonPathSeg(true, "", (int)(-idxVal), true));
+                } else {
+                    segs.Add(new CubeJsonPathSeg(true, "", (int)idxVal, false));
+                }
+            } else {
+                segs.Add(new CubeJsonPathSeg(false, p, 0, false));
+            }
+            return segs;
+        }
+        int i = 1;
+        int n = p.Length;
+        while (i < n) {
+            int c = p[i] & 255;
+            if (c == 46) { // .
+                i = i + 1;
+                if (i >= n) { throw new DbException("JSON path error near '.'", 1, DbProvider.SQLite); }
+                if ((p[i] & 255) == 34) { // ."quoted"
+                    i = i + 1;
+                    StringBuilder kb = new StringBuilder();
+                    bool closed = false;
+                    while (i < n) {
+                        int qc = p[i] & 255;
+                        if (qc == 92 && i + 1 < n) {
+                            kb.Append(p.Substring(i + 1, 1));
+                            i = i + 2;
+                            continue;
+                        }
+                        if (qc == 34) { i = i + 1; closed = true; break; }
+                        kb.Append(p.Substring(i, 1));
+                        i = i + 1;
+                    }
+                    if (!closed) { throw new DbException("JSON path error: unclosed quote", 1, DbProvider.SQLite); }
+                    segs.Add(new CubeJsonPathSeg(false, kb.ToString(), 0, false));
+                } else {
+                    int ks = i;
+                    while (i < n && (p[i] & 255) != 46 && (p[i] & 255) != 91) {
+                        i = i + 1;
+                    }
+                    if (i == ks) { throw new DbException("JSON path error: empty key", 1, DbProvider.SQLite); }
+                    segs.Add(new CubeJsonPathSeg(false, p.Substring(ks, i - ks), 0, false));
+                }
+                continue;
+            }
+            if (c == 91) { // [
+                i = i + 1;
+                int closeBr = p.IndexOf("]", i);
+                if (closeBr < 0) { throw new DbException("JSON path error: unclosed '['", 1, DbProvider.SQLite); }
+                string inner = p.Substring(i, closeBr - i).Trim();
+                i = closeBr + 1;
+                if (inner == "#") {
+                    segs.Add(new CubeJsonPathSeg(true, "", 0, true));
+                } else if (inner.StartsWith("#-")) {
+                    long off = 0L;
+                    if (!CubeSqlJson.TryParseStrictInt64(inner.Substring(2), out off) || off <= 0L) {
+                        throw new DbException("JSON path error near '[" + inner + "]'", 1, DbProvider.SQLite);
+                    }
+                    segs.Add(new CubeJsonPathSeg(true, "", (int)off, true));
+                } else {
+                    long idx = 0L;
+                    if (!CubeSqlJson.TryParseStrictInt64(inner, out idx) || idx < 0L) {
+                        throw new DbException("JSON path error near '[" + inner + "]'", 1, DbProvider.SQLite);
+                    }
+                    segs.Add(new CubeJsonPathSeg(true, "", (int)idx, false));
+                }
+                continue;
+            }
+            throw new DbException("JSON path error near '" + p.Substring(i) + "'", 1, DbProvider.SQLite);
+        }
+        return segs;
+    }
+
+    public static CubeJsonVal? ResolvePath(CubeJsonVal root, List<CubeJsonPathSeg> segs) {
+        CubeJsonVal cur = root;
+        for (int i = 0; i < segs.Count; i = i + 1) {
+            CubeJsonPathSeg seg = segs[i];
+            if (seg.isIndex) {
+                if (cur.kind != CubeJsonVal.KIND_ARRAY || cur.arr == null) { return null; }
+                int len = cur.arr!.Count;
+                int idx = seg.fromEnd ? (seg.index == 0 ? -1 : len - seg.index) : seg.index;
+                if (idx < 0 || idx >= len) { return null; }
+                cur = cur.arr![idx];
+            } else {
+                if (cur.kind != CubeJsonVal.KIND_OBJECT || cur.objKeys == null || cur.objVals == null) { return null; }
+                int kIdx = cur.FindKey(seg.key);
+                if (kIdx < 0) { return null; }
+                cur = cur.objVals![kIdx];
+            }
+        }
+        return cur;
+    }
+
+    // mode: 0 = set (insert or replace), 1 = insert only, 2 = replace only
+    private static CubeJsonVal ApplyMutation(CubeJsonVal root, List<CubeJsonPathSeg> segs, CubeJsonVal newVal, int mode) {
+        if (segs.Count == 0) {
+            if (mode == 1) { return root; } // root already exists
+            return newVal;
+        }
+        CubeJsonVal cur = root;
+        for (int i = 0; i < segs.Count - 1; i = i + 1) {
+            CubeJsonPathSeg seg = segs[i];
+            if (seg.isIndex) {
+                if (cur.kind != CubeJsonVal.KIND_ARRAY || cur.arr == null) { return root; }
+                int len = cur.arr!.Count;
+                int idx = seg.fromEnd ? (seg.index == 0 ? -1 : len - seg.index) : seg.index;
+                if (idx < 0 || idx >= len) { return root; }
+                cur = cur.arr![idx];
+            } else {
+                if (cur.kind != CubeJsonVal.KIND_OBJECT) { return root; }
+                int kIdx = cur.FindKey(seg.key);
+                if (kIdx < 0) {
+                    // SQLite: json_set/json_insert do NOT create missing intermediate containers
+                    return root;
+                }
+                cur = cur.objVals![kIdx];
+            }
+        }
+        CubeJsonPathSeg last = segs[segs.Count - 1];
+        if (last.isIndex) {
+            if (cur.kind != CubeJsonVal.KIND_ARRAY || cur.arr == null) { return root; }
+            int len = cur.arr!.Count;
+            if (last.fromEnd && last.index == 0) {
+                // $[#]: append to array (insert or set only)
+                if (mode != 2) { cur.arr!.Add(newVal); }
+                return root;
+            }
+            int idx = last.fromEnd ? (len - last.index) : last.index;
+            if (idx >= 0 && idx < len) {
+                if (mode != 1) { cur.arr![idx] = newVal; }
+            }
+            return root;
+        } else {
+            if (cur.kind != CubeJsonVal.KIND_OBJECT) { return root; }
+            int kIdx = cur.FindKey(last.key);
+            if (kIdx >= 0) {
+                if (mode != 1) { cur.objVals![kIdx] = newVal; }
+            } else {
+                if (mode != 2) { cur.SetProp(last.key, newVal); }
+            }
+            return root;
+        }
+    }
+
+    private static CubeJsonVal ApplyRemove(CubeJsonVal root, List<CubeJsonPathSeg> segs) {
+        if (segs.Count == 0) { return root; }
+        CubeJsonVal cur = root;
+        for (int i = 0; i < segs.Count - 1; i = i + 1) {
+            CubeJsonPathSeg seg = segs[i];
+            if (seg.isIndex) {
+                if (cur.kind != CubeJsonVal.KIND_ARRAY || cur.arr == null) { return root; }
+                int len = cur.arr!.Count;
+                int idx = seg.fromEnd ? (seg.index == 0 ? -1 : len - seg.index) : seg.index;
+                if (idx < 0 || idx >= len) { return root; }
+                cur = cur.arr![idx];
+            } else {
+                if (cur.kind != CubeJsonVal.KIND_OBJECT) { return root; }
+                int kIdx = cur.FindKey(seg.key);
+                if (kIdx < 0) { return root; }
+                cur = cur.objVals![kIdx];
+            }
+        }
+        CubeJsonPathSeg last = segs[segs.Count - 1];
+        if (last.isIndex) {
+            if (cur.kind != CubeJsonVal.KIND_ARRAY || cur.arr == null) { return root; }
+            int len = cur.arr!.Count;
+            int idx = last.fromEnd ? (last.index == 0 ? -1 : len - last.index) : last.index;
+            if (idx >= 0 && idx < len) {
+                cur.arr!.RemoveAt(idx);
+            }
+        } else if (cur.kind == CubeJsonVal.KIND_OBJECT) {
+            cur.RemoveProp(last.key);
+        }
+        return root;
+    }
+
+    // RFC 7396 JSON Merge Patch
+    private static CubeJsonVal MergePatch(CubeJsonVal target, CubeJsonVal patch) {
+        if (patch.kind != CubeJsonVal.KIND_OBJECT) {
+            return patch.Clone();
+        }
+        CubeJsonVal res = target.kind == CubeJsonVal.KIND_OBJECT ? target.Clone() : CubeJsonVal.Object();
+        if (patch.objKeys != null && patch.objVals != null) {
+            for (int i = 0; i < patch.objKeys!.Count; i = i + 1) {
+                string k = patch.objKeys![i];
+                CubeJsonVal pv = patch.objVals![i];
+                if (pv.kind == CubeJsonVal.KIND_NULL) {
+                    res.RemoveProp(k);
+                } else {
+                    int existingIdx = res.FindKey(k);
+                    if (existingIdx >= 0) {
+                        res.objVals![existingIdx] = CubeSqlJson.MergePatch(res.objVals![existingIdx], pv);
+                    } else {
+                        res.SetProp(k, CubeSqlJson.MergePatch(CubeJsonVal.Object(), pv));
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    public static string EvalArrowOp(string lhsVal, string rhsVal, bool doubleArrow) {
+        if (CubeSqlAdvanced.IsNullVal(lhsVal) || CubeSqlAdvanced.IsNullVal(rhsVal)) {
+            return CubeSqlAdvanced.NULL_SENTINEL;
+        }
+        CubeJsonVal root = CubeSqlJson.RequireJson(lhsVal);
+        List<CubeJsonPathSeg> segs = CubeSqlJson.ParsePath(rhsVal, true);
+        CubeJsonVal? hit = CubeSqlJson.ResolvePath(root, segs);
+        if (hit == null) { return CubeSqlAdvanced.NULL_SENTINEL; }
+        return doubleArrow ? hit!.ToSqlExtractedValue() : hit!.ToJson();
+    }
+
+    public static bool TryEvalScalarFunc(
+        string fnUpper, List<string> rawArgs, CubeSqlMemTable tbl, List<string> row, out string outVal) {
+        outVal = CubeSqlAdvanced.NULL_SENTINEL;
+        if (fnUpper == "JSON") {
+            if (rawArgs.Count != 1) { throw new DbException("wrong number of arguments to function json()", 1, DbProvider.SQLite); }
+            string v = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(v)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            outVal = CubeSqlJson.RequireJson(v).ToJson();
+            return true;
+        }
+        if (fnUpper == "JSON_VALID") {
+            if (rawArgs.Count != 1) { throw new DbException("wrong number of arguments to function json_valid()", 1, DbProvider.SQLite); }
+            string v = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(v)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            outVal = CubeSqlJson.TryParse(v) != null ? "1" : "0";
+            return true;
+        }
+        if (fnUpper == "JSON_TYPE") {
+            if (rawArgs.Count < 1 || rawArgs.Count > 2) { throw new DbException("wrong number of arguments to function json_type()", 1, DbProvider.SQLite); }
+            string v = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(v)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            CubeJsonVal root = CubeSqlJson.RequireJson(v);
+            if (rawArgs.Count == 1) {
+                outVal = root.SqlTypeName();
+                return true;
+            }
+            string p = CubeSqlAdvanced.EvalExpr(rawArgs[1], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(p)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            CubeJsonVal? hit = CubeSqlJson.ResolvePath(root, CubeSqlJson.ParsePath(p, false));
+            outVal = hit != null ? hit!.SqlTypeName() : CubeSqlAdvanced.NULL_SENTINEL;
+            return true;
+        }
+        if (fnUpper == "JSON_EXTRACT") {
+            if (rawArgs.Count < 2) { throw new DbException("wrong number of arguments to function json_extract()", 1, DbProvider.SQLite); }
+            string v = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(v)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            CubeJsonVal root = CubeSqlJson.RequireJson(v);
+            if (rawArgs.Count == 2) {
+                string p = CubeSqlAdvanced.EvalExpr(rawArgs[1], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(p)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+                CubeJsonVal? hit = CubeSqlJson.ResolvePath(root, CubeSqlJson.ParsePath(p, false));
+                outVal = hit != null ? hit!.ToSqlExtractedValue() : CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            CubeJsonVal resArr = CubeJsonVal.Array();
+            for (int i = 1; i < rawArgs.Count; i = i + 1) {
+                string p = CubeSqlAdvanced.EvalExpr(rawArgs[i], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(p)) {
+                    resArr.arr!.Add(CubeJsonVal.Null());
+                } else {
+                    CubeJsonVal? hit = CubeSqlJson.ResolvePath(root, CubeSqlJson.ParsePath(p, false));
+                    resArr.arr!.Add(hit != null ? hit!.Clone() : CubeJsonVal.Null());
+                }
+            }
+            outVal = resArr.ToJson();
+            return true;
+        }
+        if (fnUpper == "JSON_ARRAY") {
+            CubeJsonVal arr = CubeJsonVal.Array();
+            for (int i = 0; i < rawArgs.Count; i = i + 1) {
+                string ev = CubeSqlAdvanced.EvalExpr(rawArgs[i], tbl, row);
+                arr.arr!.Add(CubeSqlJson.SqlArgToJsonVal(rawArgs[i], ev));
+            }
+            outVal = arr.ToJson();
+            return true;
+        }
+        if (fnUpper == "JSON_OBJECT") {
+            if ((rawArgs.Count % 2) != 0) {
+                throw new DbException("json_object() requires an even number of arguments", 1, DbProvider.SQLite);
+            }
+            CubeJsonVal obj = CubeJsonVal.Object();
+            for (int i = 0; i < rawArgs.Count; i = i + 2) {
+                string k = CubeSqlAdvanced.EvalExpr(rawArgs[i], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(k)) {
+                    throw new DbException("json_object() labels must be TEXT", 1, DbProvider.SQLite);
+                }
+                string ev = CubeSqlAdvanced.EvalExpr(rawArgs[i + 1], tbl, row);
+                obj.SetProp(k, CubeSqlJson.SqlArgToJsonVal(rawArgs[i + 1], ev));
+            }
+            outVal = obj.ToJson();
+            return true;
+        }
+        if (fnUpper == "JSON_ARRAY_LENGTH") {
+            if (rawArgs.Count < 1 || rawArgs.Count > 2) {
+                throw new DbException("wrong number of arguments to function json_array_length()", 1, DbProvider.SQLite);
+            }
+            string v = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(v)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            CubeJsonVal root = CubeSqlJson.RequireJson(v);
+            CubeJsonVal? target = root;
+            if (rawArgs.Count == 2) {
+                string p = CubeSqlAdvanced.EvalExpr(rawArgs[1], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(p)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+                target = CubeSqlJson.ResolvePath(root, CubeSqlJson.ParsePath(p, false));
+                if (target == null) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            }
+            int len = (target!.kind == CubeJsonVal.KIND_ARRAY && target!.arr != null) ? target!.arr!.Count : 0;
+            outVal = Convert.ToString(len);
+            return true;
+        }
+        if (fnUpper == "JSON_QUOTE") {
+            if (rawArgs.Count != 1) { throw new DbException("wrong number of arguments to function json_quote()", 1, DbProvider.SQLite); }
+            string ev = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            outVal = CubeSqlJson.SqlArgToJsonVal(rawArgs[0], ev).ToJson();
+            return true;
+        }
+        if (fnUpper == "JSON_SET" || fnUpper == "JSON_INSERT" || fnUpper == "JSON_REPLACE") {
+            if (rawArgs.Count < 1 || ((rawArgs.Count - 1) % 2) != 0) {
+                throw new DbException("wrong number of arguments to function " + fnUpper + "()", 1, DbProvider.SQLite);
+            }
+            string v = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(v)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            CubeJsonVal root = CubeSqlJson.RequireJson(v);
+            int mode = fnUpper == "JSON_SET" ? 0 : (fnUpper == "JSON_INSERT" ? 1 : 2);
+            for (int i = 1; i < rawArgs.Count; i = i + 2) {
+                string p = CubeSqlAdvanced.EvalExpr(rawArgs[i], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(p)) { continue; }
+                string ev = CubeSqlAdvanced.EvalExpr(rawArgs[i + 1], tbl, row);
+                CubeJsonVal nv = CubeSqlJson.SqlArgToJsonVal(rawArgs[i + 1], ev);
+                root = CubeSqlJson.ApplyMutation(root, CubeSqlJson.ParsePath(p, false), nv, mode);
+            }
+            outVal = root.ToJson();
+            return true;
+        }
+        if (fnUpper == "JSON_REMOVE") {
+            if (rawArgs.Count < 1) { throw new DbException("wrong number of arguments to function json_remove()", 1, DbProvider.SQLite); }
+            string v = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(v)) { outVal = CubeSqlAdvanced.NULL_SENTINEL; return true; }
+            CubeJsonVal root = CubeSqlJson.RequireJson(v);
+            for (int i = 1; i < rawArgs.Count; i = i + 1) {
+                string p = CubeSqlAdvanced.EvalExpr(rawArgs[i], tbl, row);
+                if (CubeSqlAdvanced.IsNullVal(p)) { continue; }
+                root = CubeSqlJson.ApplyRemove(root, CubeSqlJson.ParsePath(p, false));
+            }
+            outVal = root.ToJson();
+            return true;
+        }
+        if (fnUpper == "JSON_PATCH") {
+            if (rawArgs.Count != 2) { throw new DbException("wrong number of arguments to function json_patch()", 1, DbProvider.SQLite); }
+            string tv = CubeSqlAdvanced.EvalExpr(rawArgs[0], tbl, row);
+            string pv = CubeSqlAdvanced.EvalExpr(rawArgs[1], tbl, row);
+            if (CubeSqlAdvanced.IsNullVal(tv) || CubeSqlAdvanced.IsNullVal(pv)) {
+                outVal = CubeSqlAdvanced.NULL_SENTINEL;
+                return true;
+            }
+            CubeJsonVal tNode = CubeSqlJson.RequireJson(tv);
+            CubeJsonVal pNode = CubeSqlJson.RequireJson(pv);
+            outVal = CubeSqlJson.MergePatch(tNode, pNode).ToJson();
+            return true;
+        }
+        return false;
+    }
+
+    private static string FormatChildFullKey(string basePath, bool isIdx, string key, int idx) {
+        if (isIdx) {
+            return basePath + "[" + Convert.ToString(idx) + "]";
+        }
+        return basePath + "." + key;
+    }
+
+    // 构造 json_each(X [, P]) / json_tree(X [, P]) 标准 8 列虚拟表：(key, value, type, atom, id, parent, fullkey, path)
+    public static CubeSqlMemTable EvalTableValuedFunc(bool isTree, string jsonText, string? pathArg) {
+        CubeSqlMemTable t = new CubeSqlMemTable();
+        t.cols.Add("key");
+        t.cols.Add("value");
+        t.cols.Add("type");
+        t.cols.Add("atom");
+        t.cols.Add("id");
+        t.cols.Add("parent");
+        t.cols.Add("fullkey");
+        t.cols.Add("path");
+        if (CubeSqlAdvanced.IsNullVal(jsonText)) { return t; }
+        CubeJsonVal root = CubeSqlJson.RequireJson(jsonText);
+        string basePath = "$";
+        CubeJsonVal? target = root;
+        if (pathArg != null) {
+            if (CubeSqlAdvanced.IsNullVal(pathArg)) { return t; }
+            basePath = pathArg!;
+            target = CubeSqlJson.ResolvePath(root, CubeSqlJson.ParsePath(basePath, false));
+            if (target == null) { return t; }
+        }
+        int nextId = 1;
+        if (!isTree) {
+            if (target!.kind == CubeJsonVal.KIND_ARRAY && target!.arr != null) {
+                for (int i = 0; i < target!.arr!.Count; i = i + 1) {
+                    CubeJsonVal ch = target!.arr![i];
+                    List<string> r = new List<string>(8);
+                    r.Add(Convert.ToString(i));
+                    r.Add(ch.ToSqlExtractedValue());
+                    r.Add(ch.SqlTypeName());
+                    r.Add(ch.ToSqlAtomValue());
+                    r.Add(Convert.ToString(nextId));
+                    nextId = nextId + 1;
+                    r.Add(CubeSqlAdvanced.NULL_SENTINEL);
+                    r.Add(CubeSqlJson.FormatChildFullKey(basePath, true, "", i));
+                    r.Add(basePath);
+                    t.rows.Add(r);
+                }
+            } else if (target!.kind == CubeJsonVal.KIND_OBJECT && target!.objKeys != null && target!.objVals != null) {
+                for (int i = 0; i < target!.objKeys!.Count; i = i + 1) {
+                    string k = target!.objKeys![i];
+                    CubeJsonVal ch = target!.objVals![i];
+                    List<string> r = new List<string>(8);
+                    r.Add(k);
+                    r.Add(ch.ToSqlExtractedValue());
+                    r.Add(ch.SqlTypeName());
+                    r.Add(ch.ToSqlAtomValue());
+                    r.Add(Convert.ToString(nextId));
+                    nextId = nextId + 1;
+                    r.Add(CubeSqlAdvanced.NULL_SENTINEL);
+                    r.Add(CubeSqlJson.FormatChildFullKey(basePath, false, k, 0));
+                    r.Add(basePath);
+                    t.rows.Add(r);
+                }
+            } else {
+                List<string> r = new List<string>(8);
+                r.Add(CubeSqlAdvanced.NULL_SENTINEL);
+                r.Add(target!.ToSqlExtractedValue());
+                r.Add(target!.SqlTypeName());
+                r.Add(target!.ToSqlAtomValue());
+                r.Add("1");
+                r.Add(CubeSqlAdvanced.NULL_SENTINEL);
+                r.Add(basePath);
+                r.Add(basePath);
+                t.rows.Add(r);
+            }
+            return t;
+        }
+        CubeSqlJson.WalkTree(t, target!, CubeSqlAdvanced.NULL_SENTINEL, basePath, basePath, CubeSqlAdvanced.NULL_SENTINEL, ref nextId);
+        return t;
+    }
+
+    private static void WalkTree(
+        CubeSqlMemTable t, CubeJsonVal node, string keyVal,
+        string fullKey, string parentPath, string parentId, ref int nextId) {
+        int myId = nextId;
+        nextId = nextId + 1;
+        string myIdStr = Convert.ToString(myId);
+        List<string> r = new List<string>(8);
+        r.Add(keyVal);
+        r.Add(node.ToSqlExtractedValue());
+        r.Add(node.SqlTypeName());
+        r.Add(node.ToSqlAtomValue());
+        r.Add(myIdStr);
+        r.Add(parentId);
+        r.Add(fullKey);
+        r.Add(parentPath);
+        t.rows.Add(r);
+        if (node.kind == CubeJsonVal.KIND_ARRAY && node.arr != null) {
+            for (int i = 0; i < node.arr!.Count; i = i + 1) {
+                string childFk = CubeSqlJson.FormatChildFullKey(fullKey, true, "", i);
+                CubeSqlJson.WalkTree(t, node.arr![i], Convert.ToString(i), childFk, fullKey, myIdStr, ref nextId);
+            }
+        } else if (node.kind == CubeJsonVal.KIND_OBJECT && node.objKeys != null && node.objVals != null) {
+            for (int i = 0; i < node.objKeys!.Count; i = i + 1) {
+                string k = node.objKeys![i];
+                string childFk = CubeSqlJson.FormatChildFullKey(fullKey, false, k, 0);
+                CubeSqlJson.WalkTree(t, node.objVals![i], k, childFk, fullKey, myIdStr, ref nextId);
+            }
+        }
+    }
+}

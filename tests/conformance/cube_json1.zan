@@ -1,0 +1,224 @@
+using System;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+namespace CubeJson1Test;
+
+class Program {
+    static int failures = 0;
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + label);
+            Program.failures = Program.failures + 1;
+        }
+    }
+
+    static void CheckEq(string actual, string expected, string label) {
+        if (actual != expected) {
+            Console.WriteLine("FAIL: " + label + " (got='" + actual + "', expected='" + expected + "')");
+            Program.failures = Program.failures + 1;
+        }
+    }
+
+    static string QueryStr(CubeSqlConnection conn, string sql) {
+        DbResult r = conn.Query(sql);
+        if (r.RowCount() == 0 || r.ColumnCount() == 0) { return "<EMPTY>"; }
+        if (r.IsNull(0, 0)) { return "<NULL>"; }
+        return r.GetString(0, 0);
+    }
+
+    static void Main(string[] args) {
+        string dir = "/tmp/cube_r20_json1_test";
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        string dbPath = dir + "/json1.cube";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        try {
+            // 1. json() & json_valid()
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json('  { \"a\" : 1 , \"b\" : [ 2 , 3 ] }  ')"), "{\"a\":1,\"b\":[2,3]}", "json minify");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json(NULL)"), "<NULL>", "json(NULL)");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_valid('{\"a\":1}')"), "1", "json_valid obj");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_valid('[1,2,3]')"), "1", "json_valid arr");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_valid('\"hello\"')"), "1", "json_valid str");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_valid('true')"), "1", "json_valid bool");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_valid('123.45')"), "1", "json_valid num");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_valid('{bad}')"), "0", "json_valid invalid");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_valid(NULL)"), "<NULL>", "json_valid(NULL)");
+
+            bool threwInvalid = false;
+            try {
+                conn.Query("SELECT json('{bad json}')");
+            } catch (DbException ex) {
+                threwInvalid = true;
+            }
+            Program.Check(threwInvalid, "json() throws on malformed JSON");
+
+            // 2. json_type()
+            string sample = "'{\"n\":null,\"t\":true,\"f\":false,\"i\":42,\"r\":3.5,\"s\":\"hi\",\"a\":[1,2],\"o\":{\"k\":1}}'";
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ")"), "object", "json_type root");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.n')"), "null", "json_type null");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.t')"), "true", "json_type true");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.f')"), "false", "json_type false");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.i')"), "integer", "json_type integer");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.r')"), "real", "json_type real");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.s')"), "text", "json_type text");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.a')"), "array", "json_type array");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.o')"), "object", "json_type object");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_type(" + sample + ", '$.missing')"), "<NULL>", "json_type missing");
+
+            // 3. json_extract() single & multi-path & reverse array index
+            string doc = "'{\"user\":{\"name\":\"Alice\",\"age\":30,\"active\":true,\"bio\":null},\"scores\":[10,20,30]}'";
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.user.name')"), "Alice", "extract str");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.user.age')"), "30", "extract int");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.user.active')"), "1", "extract bool");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.user.bio')"), "<NULL>", "extract json null -> SQL NULL");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.scores[1]')"), "20", "extract arr[1]");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.scores[#-1]')"), "30", "extract arr[#-1]");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.scores')"), "[10,20,30]", "extract arr raw");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_extract(" + doc + ", '$.user.name', '$.user.age', '$.missing')"), "[\"Alice\",30,null]", "extract multi-path");
+
+            // 4. -> and ->> arrow operators (shorthand + chaining)
+            Program.CheckEq(Program.QueryStr(conn, "SELECT " + doc + " -> '$.user.name'"), "\"Alice\"", "-> returns json str");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT " + doc + " ->> '$.user.name'"), "Alice", "->> returns sql text");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT " + doc + " -> '$.user.bio'"), "null", "-> json null returns 'null'");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT " + doc + " ->> '$.user.bio'"), "<NULL>", "->> json null returns SQL NULL");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT " + doc + " -> 'user' ->> 'name'"), "Alice", "chained shorthand -> ->>");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT " + doc + " -> 'scores' -> 2"), "30", "chained shorthand array idx");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT " + doc + " -> 'scores' ->> -1"), "30", "chained negative index -1");
+
+            // 5. json_array, json_object, json_array_length, json_quote
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_array(1, 'two', NULL, json('[3,4]'))"), "[1,\"two\",null,[3,4]]", "json_array nested");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_object('a', 1, 'b', 'hi', 'c', json('{\"x\":true}'))"), "{\"a\":1,\"b\":\"hi\",\"c\":{\"x\":true}}", "json_object nested");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_array_length('[10,20,30,40]')"), "4", "json_array_length root");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_array_length(" + doc + ", '$.scores')"), "3", "json_array_length path");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_quote('a\"b')"), "\"a\\\"b\"", "json_quote str");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_quote(42)"), "42", "json_quote int");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_quote(NULL)"), "null", "json_quote null");
+
+            // 6. json_set, json_insert, json_replace, json_remove, json_patch
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_set('{\"a\":1}', '$.a', 2, '$.b', 3)"), "{\"a\":2,\"b\":3}", "json_set");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_set('[1,2]', '$[#]', 3)"), "[1,2,3]", "json_set append");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_insert('{\"a\":1}', '$.a', 99, '$.b', 2)"), "{\"a\":1,\"b\":2}", "json_insert no overwrite");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_replace('{\"a\":1}', '$.a', 99, '$.b', 2)"), "{\"a\":99}", "json_replace existing only");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_remove('{\"a\":1,\"b\":2,\"c\":3}', '$.b')"), "{\"a\":1,\"c\":3}", "json_remove obj key");
+            Program.CheckEq(Program.QueryStr(conn, "SELECT json_remove('[10,20,30,40]', '$[1]', '$[1]')"), "[10,40]", "json_remove arr sequential");
+            Program.CheckEq(
+                Program.QueryStr(conn, "SELECT json_patch('{\"a\":1,\"b\":{\"x\":1,\"y\":2},\"c\":[1,2]}', '{\"b\":{\"y\":null,\"z\":3},\"c\":[9]}')"),
+                "{\"a\":1,\"b\":{\"x\":1,\"z\":3},\"c\":[9]}",
+                "json_patch rfc7396"
+            );
+
+            // 7. json_group_array & json_group_object with GROUP BY & HAVING
+            conn.Execute("CREATE TABLE items (id INTEGER PRIMARY KEY, grp TEXT, k TEXT, v INTEGER)");
+            conn.Execute("INSERT INTO items VALUES (1, 'A', 'x', 10)");
+            conn.Execute("INSERT INTO items VALUES (2, 'A', 'y', 20)");
+            conn.Execute("INSERT INTO items VALUES (3, 'A', 'z', 10)");
+            conn.Execute("INSERT INTO items VALUES (4, 'B', 'm', 99)");
+
+            DbResult ga = conn.Query("SELECT grp, json_group_array(v) AS vals, json_group_array(DISTINCT v) AS dvals, json_group_object(k, v) AS obj FROM items GROUP BY grp ORDER BY grp");
+            Program.Check(ga.RowCount() == 2, "json_group row count == 2");
+            Program.CheckEq(ga.GetString(0, 0), "A", "grp A");
+            Program.CheckEq(ga.GetString(0, 1), "[10,20,10]", "grp A array");
+            Program.CheckEq(ga.GetString(0, 2), "[10,20]", "grp A distinct array");
+            Program.CheckEq(ga.GetString(0, 3), "{\"x\":10,\"y\":20,\"z\":10}", "grp A object");
+            Program.CheckEq(ga.GetString(1, 0), "B", "grp B");
+            Program.CheckEq(ga.GetString(1, 1), "[99]", "grp B array");
+            Program.CheckEq(ga.GetString(1, 3), "{\"m\":99}", "grp B object");
+
+            DbResult gaHav = conn.Query("SELECT grp, json_group_array(v) AS vals FROM items GROUP BY grp HAVING json_array_length(json_group_array(v)) > 1");
+            Program.Check(gaHav.RowCount() == 1 && gaHav.GetString(0, 0) == "A", "HAVING with json_group_array");
+
+            // 8. json_each & json_tree (standalone + correlated join + LEFT JOIN)
+            DbResult je = conn.Query("SELECT key, value, type, fullkey, path FROM json_each('{\"a\":1,\"b\":[2,3]}') ORDER BY id");
+            Program.Check(je.RowCount() == 2, "json_each standalone count == 2");
+            Program.CheckEq(je.GetString(0, 0), "a", "je[0].key");
+            Program.CheckEq(je.GetString(0, 1), "1", "je[0].value");
+            Program.CheckEq(je.GetString(0, 2), "integer", "je[0].type");
+            Program.CheckEq(je.GetString(0, 3), "$.a", "je[0].fullkey");
+            Program.CheckEq(je.GetString(0, 4), "$", "je[0].path");
+            Program.CheckEq(je.GetString(1, 0), "b", "je[1].key");
+            Program.CheckEq(je.GetString(1, 1), "[2,3]", "je[1].value");
+            Program.CheckEq(je.GetString(1, 2), "array", "je[1].type");
+
+            DbResult jt = conn.Query("SELECT fullkey, type, atom FROM json_tree('{\"a\":[10,20]}') ORDER BY id");
+            Program.Check(jt.RowCount() == 4, "json_tree count == 4 (root, a, a[0], a[1])");
+            Program.CheckEq(jt.GetString(0, 0), "$", "jt[0].fullkey");
+            Program.CheckEq(jt.GetString(0, 1), "object", "jt[0].type");
+            Program.CheckEq(jt.GetString(2, 0), "$.a[0]", "jt[2].fullkey");
+            Program.CheckEq(jt.GetString(2, 2), "10", "jt[2].atom");
+            Program.CheckEq(jt.GetString(3, 0), "$.a[1]", "jt[3].fullkey");
+            Program.CheckEq(jt.GetString(3, 2), "20", "jt[3].atom");
+
+            conn.Execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, title TEXT, tags TEXT)");
+            conn.Execute("INSERT INTO articles VALUES (1, 'Intro', '[\"sql\",\"json\"]')");
+            conn.Execute("INSERT INTO articles VALUES (2, 'Perf', '[\"perf\",\"sql\"]')");
+            conn.Execute("INSERT INTO articles VALUES (3, 'Empty', '[]')");
+
+            DbResult corr = conn.Query("SELECT a.id, a.title, je.value AS tag FROM articles a, json_each(a.tags) je WHERE je.value = 'sql' ORDER BY a.id");
+            Program.Check(corr.RowCount() == 2, "correlated comma-join json_each count == 2");
+            Program.CheckEq(corr.GetString(0, 0), "1", "corr[0].id");
+            Program.CheckEq(corr.GetString(0, 2), "sql", "corr[0].tag");
+            Program.CheckEq(corr.GetString(1, 0), "2", "corr[1].id");
+
+            DbResult leftJ = conn.Query("SELECT a.id, je.value AS tag FROM articles a LEFT JOIN json_each(a.tags) je ORDER BY a.id, je.key");
+            Program.Check(leftJ.RowCount() == 5, "LEFT JOIN json_each preserves empty row (2+2+1=5)");
+            Program.Check(leftJ.GetString(4, 0) == "3" && leftJ.IsNull(4, 1), "LEFT JOIN row 3 has NULL tag");
+
+            // 9. Synergy with Round 19: Generated Columns + Unique Expression Index + EXPLAIN QUERY PLAN
+            conn.Execute(
+                "CREATE TABLE jdocs ("
+                + "id INTEGER PRIMARY KEY, "
+                + "doc TEXT, "
+                + "email TEXT GENERATED ALWAYS AS (json_extract(doc, '$.email')) STORED, "
+                + "role TEXT AS (doc ->> '$.role') VIRTUAL)"
+            );
+            conn.Execute("CREATE UNIQUE INDEX idx_jdocs_email ON jdocs (json_extract(doc, '$.email'))");
+            conn.Execute("INSERT INTO jdocs (id, doc) VALUES (1, '{\"email\":\"alice@example.com\",\"role\":\"admin\"}')");
+            conn.Execute("INSERT INTO jdocs (id, doc) VALUES (2, '{\"email\":\"bob@example.com\",\"role\":\"editor\"}')");
+
+            DbResult genCheck = conn.Query("SELECT id, email, role FROM jdocs ORDER BY id");
+            Program.Check(genCheck.RowCount() == 2, "jdocs gen cols count == 2");
+            Program.CheckEq(genCheck.GetString(0, 1), "alice@example.com", "jdocs[0].email stored gen col");
+            Program.CheckEq(genCheck.GetString(0, 2), "admin", "jdocs[0].role virtual gen col");
+            Program.CheckEq(genCheck.GetString(1, 1), "bob@example.com", "jdocs[1].email stored gen col");
+            Program.CheckEq(genCheck.GetString(1, 2), "editor", "jdocs[1].role virtual gen col");
+
+            bool dupEmailRejected = false;
+            try {
+                conn.Execute("INSERT INTO jdocs (id, doc) VALUES (3, '{\"email\":\"alice@example.com\",\"role\":\"guest\"}')");
+            } catch (DbException ex) {
+                dupEmailRejected = (ex.Message != null && ex.Message.ToUpper().IndexOf("UNIQUE") >= 0);
+            }
+            Program.Check(dupEmailRejected, "UNIQUE expression index on json_extract rejects duplicate email");
+
+            DbResult eqp = conn.Query("EXPLAIN QUERY PLAN SELECT id, role FROM jdocs WHERE json_extract(doc, '$.email') = 'bob@example.com'");
+            Program.Check(eqp.RowCount() == 1 && eqp.GetString(0, 3).IndexOf("USING INDEX idx_jdocs_email") >= 0, "EXPLAIN uses idx_jdocs_email");
+
+            DbResult hit = conn.Query("SELECT id, role FROM jdocs WHERE json_extract(doc, '$.email') = 'bob@example.com'");
+            Program.Check(hit.RowCount() == 1 && hit.GetString(0, 0) == "2" && hit.GetString(0, 1) == "editor", "expression index lookup returns bob");
+        } finally {
+            conn.Close();
+        }
+
+        // 10. Cold reopen + PRAGMA integrity_check
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(dbPath);
+        try {
+            Program.CheckEq(Program.QueryStr(conn2, "PRAGMA integrity_check"), "ok", "integrity_check after reopen");
+            DbResult hit2 = conn2.Query("SELECT id, email, role FROM jdocs WHERE json_extract(doc, '$.email') = 'alice@example.com'");
+            Program.Check(hit2.RowCount() == 1 && hit2.GetString(0, 0) == "1" && hit2.GetString(0, 2) == "admin", "cold reopen expression index lookup");
+        } finally {
+            conn2.Close();
+        }
+
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+
+        if (Program.failures > 0) {
+            Console.WriteLine("cube_json1 FAILED with " + Convert.ToString(Program.failures) + " failures");
+            Environment.Exit(1);
+        }
+        Console.WriteLine("cube_json1 OK");
+    }
+}
