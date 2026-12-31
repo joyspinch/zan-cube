@@ -13,6 +13,10 @@ public class CubeColStats {
     public long minInt;
     public long maxInt;
     public bool isIndexed;
+    public List<long>? mcvIntVals;
+    public List<long>? mcvFreqs;
+    public long mcvTotalFreq;
+    public long[]? histBounds;
 
     public CubeColStats() {
         this.rowCount = 0L;
@@ -22,6 +26,74 @@ public class CubeColStats {
         this.minInt = 0L;
         this.maxInt = 0L;
         this.isIndexed = false;
+        this.mcvIntVals = null;
+        this.mcvFreqs = null;
+        this.mcvTotalFreq = 0L;
+        this.histBounds = null;
+    }
+
+    public long EstimateEqRows(long val) {
+        long nonNull = this.rowCount - this.nullCount;
+        if (nonNull <= 0L) { return 0L; }
+        if (this.mcvIntVals != null && this.mcvFreqs != null) {
+            List<long> mv = this.mcvIntVals!;
+            List<long> mf = this.mcvFreqs!;
+            int mc = mv.Count < mf.Count ? mv.Count : mf.Count;
+            for (int i = 0; i < mc; i = i + 1) {
+                if (mv[i] == val) { return mf[i]; }
+            }
+            long remRows = nonNull - this.mcvTotalFreq;
+            if (remRows < 0L) { remRows = 0L; }
+            long remNdv = this.ndv - (long)mc;
+            if (remNdv < 1L) { remNdv = 1L; }
+            long est = remRows / remNdv;
+            return (est < 1L && remRows > 0L) ? 1L : est;
+        }
+        long ndvSafe = this.ndv > 0L ? this.ndv : 1L;
+        long baseEst = nonNull / ndvSafe;
+        return baseEst < 1L ? 1L : baseEst;
+    }
+
+    public long EstimateRangeRows(long lo, long hi) {
+        if (lo > hi) { return 0L; }
+        long nonNull = this.rowCount - this.nullCount;
+        if (nonNull <= 0L) { return 0L; }
+        if (this.hasIntRange && (hi < this.minInt || lo > this.maxInt)) {
+            return 1L;
+        }
+        if (this.histBounds != null && this.histBounds!.Length == 9) {
+            long[] hb = this.histBounds!;
+            double covered = 0.0;
+            for (int b = 0; b < 8; b = b + 1) {
+                long bLo = hb[b];
+                long bHi = hb[b + 1];
+                if (hi < bLo || lo > bHi) { continue; }
+                if (bLo == bHi) {
+                    covered = covered + 1.0;
+                } else {
+                    long oLo = lo > bLo ? lo : bLo;
+                    long oHi = hi < bHi ? hi : bHi;
+                    if (oLo <= oHi) {
+                        double frac = (double)(oHi - oLo + 1L) / (double)(bHi - bLo + 1L);
+                        if (frac > 1.0) { frac = 1.0; }
+                        covered = covered + frac;
+                    }
+                }
+            }
+            long est = (long)((double)nonNull * (covered / 8.0));
+            return est < 1L ? 1L : est;
+        }
+        if (this.hasIntRange && this.maxInt > this.minInt) {
+            long cLo = lo < this.minInt ? this.minInt : lo;
+            long cHi = hi > this.maxInt ? this.maxInt : hi;
+            long span = this.maxInt - this.minInt + 1L;
+            long qSpan = cHi >= cLo ? (cHi - cLo + 1L) : 0L;
+            if (qSpan > span) { qSpan = span; }
+            long est = (nonNull * qSpan) / span;
+            return est < 1L ? 1L : est;
+        }
+        long defEst = nonNull / 4L;
+        return defEst < 1L ? 1L : defEst;
     }
 }
 
@@ -364,25 +436,24 @@ public class CubeSqlOptimizer {
                     long rcCnt = cst!.rowCount;
                     long ndv = cst!.ndv > 0L ? cst!.ndv : 1L;
                     if (hasEq) {
-                        long est = rcCnt / ndv;
-                        score = (isPaged ? 760 : 730) + CubeSqlOptimizer.EstRowsToBonus(est, 200, 10);
+                        long est = isNativeInt ? cst!.EstimateEqRows(eqI) : (rcCnt / ndv);
+                        score = (isPaged ? 760 : 730) + CubeSqlOptimizer.EstRowsToBonus(est, 240, 15);
                         candKind = CubeExecPlan.ACCESS_IDX_EQ;
                     } else if (hasIn) {
-                        int inCnt = inI != null ? inI!.Count : (inS != null ? inS!.Count : 1);
-                        long est = (rcCnt * (long)inCnt) / ndv;
-                        score = (isPaged ? 700 : 680) + CubeSqlOptimizer.EstRowsToBonus(est, 160, 8);
+                        long est = 0L;
+                        if (isNativeInt && inI != null) {
+                            for (int k = 0; k < inI!.Count; k = k + 1) {
+                                est = est + cst!.EstimateEqRows(inI![k]);
+                            }
+                        } else {
+                            int inCnt = inI != null ? inI!.Count : (inS != null ? inS!.Count : 1);
+                            est = (rcCnt * (long)inCnt) / ndv;
+                        }
+                        score = (isPaged ? 740 : 710) + CubeSqlOptimizer.EstRowsToBonus(est, 220, 14);
                         candKind = CubeExecPlan.ACCESS_IDX_IN;
                     } else if (hasLo && hasHi) {
-                        long est = rcCnt / 4L;
-                        if (cst!.hasIntRange && cst!.maxInt > cst!.minInt) {
-                            long cLo = lo < cst!.minInt ? cst!.minInt : lo;
-                            long cHi = hi > cst!.maxInt ? cst!.maxInt : hi;
-                            long span = cst!.maxInt - cst!.minInt + 1L;
-                            long qSpan = cHi >= cLo ? (cHi - cLo + 1L) : 0L;
-                            if (qSpan > span) { qSpan = span; }
-                            est = (rcCnt * qSpan) / span;
-                        }
-                        score = (isPaged ? 720 : 690) + CubeSqlOptimizer.EstRowsToBonus(est, 200, 10);
+                        long est = cst!.EstimateRangeRows(lo, hi);
+                        score = (isPaged ? 750 : 720) + CubeSqlOptimizer.EstRowsToBonus(est, 240, 15);
                         candKind = CubeExecPlan.ACCESS_IDX_RANGE;
                     } else if (hasLo || hasHi) {
                         score = isPaged ? 420 : 350;

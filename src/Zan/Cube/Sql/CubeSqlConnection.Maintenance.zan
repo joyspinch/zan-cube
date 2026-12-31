@@ -1,14 +1,69 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Zan.Data;
 
 namespace Zan.Cube;
 
 // SQL 维护与代价统计扩展：
 // 1. 在线 VACUUM [table] 空间回收与紧凑整理（.ztab / .zblob / .zwal 回收、索引与分页索引重建、idDense/idMax 一致性保障）
-// 2. ANALYZE [table] 统计信息采样与持久化（__sql_stat1:<table>）、sqlite_stat1 虚拟表与 PRAGMA cube_stats 查询
+// 2. 在线热备份与 VACUUM [main] INTO 'target_path' 一致快照导出（自动隔离未提交 DDL 并紧凑化目标副本）
+// 3. ANALYZE [table] 统计信息采样与持久化（NDV / NULL / min-max / Top-K MCV / 8 桶等高直方图）、sqlite_stat1 与 PRAGMA cube_stats
 public partial class CubeSqlConnection {
     private static const int MAX_ANALYZE_NDV_TRACK = 65536;
+    private static const int MAX_HIST_SAMPLES = 4096;
+    private static const int MAX_MCV_COUNT = 4;
+
+    public void BackupTo(string targetPath) {
+        lock (this.syncLock) {
+            this.EnsureConnectedLocked();
+            this.ExecVacuumIntoLocked(targetPath, false);
+        }
+    }
+
+    private void ExecVacuumIntoLocked(string targetPath, bool compactTarget) {
+        if (this.inTxn) {
+            this.lastError = "cannot VACUUM from within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (targetPath == null || targetPath.Length == 0) {
+            this.lastError = "backup target path is empty";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string normSrc = Path.Normalize(this.dbKey);
+        string normDst = Path.Normalize(targetPath);
+        if (normSrc == normDst) {
+            this.lastError = "cannot backup database onto itself";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (File.Exists(normDst) || File.Exists(normDst + ".m0") || File.Exists(normDst + ".m1")) {
+            this.lastError = "output file already exists: " + targetPath;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        string parentDir = Path.GetDirectoryName(normDst);
+        if (parentDir != null && parentDir.Length > 0 && !Directory.Exists(parentDir)) {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.db!.Backup(normDst);
+            }
+        } else {
+            this.db!.Backup(normDst);
+        }
+
+        // 打开独立快照：自动清理其他连接遗留的未提交 DDL，若为 VACUUM INTO 则执行物理紧凑整理
+        CubeSqlConnection bak = CubeSqlConnection.Open(normDst);
+        try {
+            if (compactTarget) {
+                bak.Execute("VACUUM");
+            }
+        } finally {
+            bak.Close();
+        }
+    }
 
     private void ExecVacuumLocked(string tableName) {
         if (this.inTxn) {
@@ -95,6 +150,36 @@ public partial class CubeSqlConnection {
         this.BumpSharedMetaVersionLocked();
     }
 
+    private static void SiftDownLong(List<long> arr, int root, int n) {
+        int r = root;
+        while (true) {
+            int child = r * 2 + 1;
+            if (child >= n) { break; }
+            if (child + 1 < n && arr[child + 1] > arr[child]) {
+                child = child + 1;
+            }
+            if (arr[r] >= arr[child]) { break; }
+            long tmp = arr[r];
+            arr[r] = arr[child];
+            arr[child] = tmp;
+            r = child;
+        }
+    }
+
+    private static void SortLongList(List<long> arr) {
+        int n = arr.Count;
+        if (n <= 1) { return; }
+        for (int i = n / 2 - 1; i >= 0; i = i - 1) {
+            CubeSqlConnection.SiftDownLong(arr, i, n);
+        }
+        for (int end = n - 1; end > 0; end = end - 1) {
+            long tmp = arr[0];
+            arr[0] = arr[end];
+            arr[end] = tmp;
+            CubeSqlConnection.SiftDownLong(arr, 0, end);
+        }
+    }
+
     private void ExecAnalyzeLocked(string tableName) {
         ZanDatabase d = this.db!;
         List<string> targets = new List<string>();
@@ -136,14 +221,18 @@ public partial class CubeSqlConnection {
         long[] maxInts = new long[colCount];
         bool[] isIntCol = new bool[colCount];
         bool[] isIndexedCol = new bool[colCount];
-        Dict<string, bool>[] distinctSets = new Dict<string, bool>[colCount];
+        Dict<string, long>[] valueFreqs = new Dict<string, long>[colCount];
+        List<long>[] intSamples = new List<long>[colCount];
+        long[] intSeen = new long[colCount];
         bool[] ndvCapped = new bool[colCount];
 
         for (int c = 0; c < colCount; c = c + 1) {
             RecordColumn col = schema.columns[c];
             isIntCol[c] = col.dataType == RecordDataType.Int64 || col.dataType == RecordDataType.Int32;
             isIndexedCol[c] = rt.GetPagedIndex(col.name) != null || rt.HasIndex(col.name);
-            distinctSets[c] = new Dict<string, bool>();
+            valueFreqs[c] = new Dict<string, long>();
+            intSamples[c] = new List<long>();
+            intSeen[c] = 0L;
             ndvCapped[c] = false;
         }
 
@@ -165,21 +254,36 @@ public partial class CubeSqlConnection {
                         if (iv < minInts[c]) { minInts[c] = iv; }
                         if (iv > maxInts[c]) { maxInts[c] = iv; }
                     }
-                    if (!ndvCapped[c]) {
-                        string k = Convert.ToString(iv);
-                        if (!distinctSets[c].ContainsKey(k)) {
-                            if (distinctSets[c].Count < CubeSqlConnection.MAX_ANALYZE_NDV_TRACK) {
-                                distinctSets[c][k] = true;
-                            } else {
-                                ndvCapped[c] = true;
-                            }
+                    string k = Convert.ToString(iv);
+                    long prevCnt = 0L;
+                    if (valueFreqs[c].TryGetValue(k, out prevCnt)) {
+                        valueFreqs[c][k] = prevCnt + 1L;
+                    } else if (!ndvCapped[c]) {
+                        if (valueFreqs[c].Count < CubeSqlConnection.MAX_ANALYZE_NDV_TRACK) {
+                            valueFreqs[c][k] = 1L;
+                        } else {
+                            ndvCapped[c] = true;
                         }
                     }
-                } else if (!ndvCapped[c]) {
+                    long seenIdx = intSeen[c];
+                    intSeen[c] = seenIdx + 1L;
+                    if (seenIdx < (long)CubeSqlConnection.MAX_HIST_SAMPLES) {
+                        intSamples[c].Add(iv);
+                    } else {
+                        long h = (seenIdx * 2654435761L) & 2147483647L;
+                        long slot = h % (seenIdx + 1L);
+                        if (slot < (long)CubeSqlConnection.MAX_HIST_SAMPLES) {
+                            intSamples[c][(int)slot] = iv;
+                        }
+                    }
+                } else {
                     string k = CubeSqlConnection.ColValueKey(row, col);
-                    if (!distinctSets[c].ContainsKey(k)) {
-                        if (distinctSets[c].Count < CubeSqlConnection.MAX_ANALYZE_NDV_TRACK) {
-                            distinctSets[c][k] = true;
+                    long prevCnt = 0L;
+                    if (valueFreqs[c].TryGetValue(k, out prevCnt)) {
+                        valueFreqs[c][k] = prevCnt + 1L;
+                    } else if (!ndvCapped[c]) {
+                        if (valueFreqs[c].Count < CubeSqlConnection.MAX_ANALYZE_NDV_TRACK) {
+                            valueFreqs[c][k] = 1L;
                         } else {
                             ndvCapped[c] = true;
                         }
@@ -193,7 +297,7 @@ public partial class CubeSqlConnection {
         string enc = Convert.ToString(totalRows);
         for (int c = 0; c < colCount; c = c + 1) {
             RecordColumn col = schema.columns[c];
-            long ndv = (long)distinctSets[c].Count;
+            long ndv = (long)valueFreqs[c].Count;
             if (ndvCapped[c] && totalRows > ndv) {
                 ndv = totalRows;
             }
@@ -205,6 +309,68 @@ public partial class CubeSqlConnection {
             st.minInt = minInts[c];
             st.maxInt = maxInts[c];
             st.isIndexed = isIndexedCol[c];
+
+            string mcvStr = "";
+            string histStr = "";
+            if (isIntCol[c] && totalRows >= 20L) {
+                long minMcvFreq = totalRows / 20L;
+                if (minMcvFreq < 2L) { minMcvFreq = 2L; }
+                List<long> topVals = new List<long>();
+                List<long> topFreqs = new List<long>();
+                foreach (string vk in valueFreqs[c]) {
+                    long fq = valueFreqs[c][vk];
+                    if (fq < minMcvFreq) { continue; }
+                    long iv = Convert.ToInt64(vk);
+                    int insPos = topFreqs.Count;
+                    for (int ti = 0; ti < topFreqs.Count; ti = ti + 1) {
+                        if (fq > topFreqs[ti]) { insPos = ti; break; }
+                    }
+                    if (insPos < CubeSqlConnection.MAX_MCV_COUNT) {
+                        topVals.Add(iv);
+                        topFreqs.Add(fq);
+                        for (int sh = topFreqs.Count - 1; sh > insPos; sh = sh - 1) {
+                            topVals[sh] = topVals[sh - 1];
+                            topFreqs[sh] = topFreqs[sh - 1];
+                        }
+                        topVals[insPos] = iv;
+                        topFreqs[insPos] = fq;
+                        if (topFreqs.Count > CubeSqlConnection.MAX_MCV_COUNT) {
+                            topVals.RemoveAt(topVals.Count - 1);
+                            topFreqs.RemoveAt(topFreqs.Count - 1);
+                        }
+                    }
+                }
+                if (topVals.Count > 0) {
+                    long mcvSum = 0L;
+                    for (int mi = 0; mi < topVals.Count; mi = mi + 1) {
+                        mcvSum = mcvSum + topFreqs[mi];
+                        if (mi > 0) { mcvStr = mcvStr + ","; }
+                        mcvStr = mcvStr + Convert.ToString(topVals[mi]) + ":" + Convert.ToString(topFreqs[mi]);
+                    }
+                    st.mcvIntVals = topVals;
+                    st.mcvFreqs = topFreqs;
+                    st.mcvTotalFreq = mcvSum;
+                }
+            }
+
+            if (isIntCol[c] && intSamples[c].Count >= 16) {
+                List<long> smp = intSamples[c];
+                CubeSqlConnection.SortLongList(smp);
+                int sn = smp.Count;
+                long[] hb = new long[9];
+                hb[0] = minInts[c];
+                for (int b = 1; b < 8; b = b + 1) {
+                    int idx = (b * (sn - 1)) / 8;
+                    hb[b] = smp[idx];
+                }
+                hb[8] = maxInts[c];
+                st.histBounds = hb;
+                for (int b = 0; b < 9; b = b + 1) {
+                    if (b > 0) { histStr = histStr + ","; }
+                    histStr = histStr + Convert.ToString(hb[b]);
+                }
+            }
+
             tblStats[CubeSqlParser.AsciiLower(col.name)] = st;
 
             enc = enc + "\x1e" + col.name
@@ -213,7 +379,9 @@ public partial class CubeSqlConnection {
                 + "\x1f" + (hasMinMax[c] ? "1" : "0")
                 + "\x1f" + Convert.ToString(minInts[c])
                 + "\x1f" + Convert.ToString(maxInts[c])
-                + "\x1f" + (isIndexedCol[c] ? "1" : "0");
+                + "\x1f" + (isIndexedCol[c] ? "1" : "0")
+                + "\x1f" + mcvStr
+                + "\x1f" + histStr;
         }
         this.colStatsCache[tableName] = tblStats;
         this.db!.kv!.Put("__sql_stat1:" + tableName, enc);
@@ -243,6 +411,37 @@ public partial class CubeSqlConnection {
                     st.minInt = Convert.ToInt64(f[4]);
                     st.maxInt = Convert.ToInt64(f[5]);
                     st.isIndexed = f.Count > 6 ? (f[6] == "1") : false;
+                    if (f.Count > 7 && f[7].Length > 0) {
+                        List<string> pairs = f[7].Split(",");
+                        List<long> mv = new List<long>();
+                        List<long> mf = new List<long>();
+                        long mSum = 0L;
+                        for (int pi = 0; pi < pairs.Count; pi = pi + 1) {
+                            List<string> kvp = pairs[pi].Split(":");
+                            if (kvp.Count == 2 && kvp[0].Length > 0 && kvp[1].Length > 0) {
+                                long iv = Convert.ToInt64(kvp[0]);
+                                long fq = Convert.ToInt64(kvp[1]);
+                                mv.Add(iv);
+                                mf.Add(fq);
+                                mSum = mSum + fq;
+                            }
+                        }
+                        if (mv.Count > 0) {
+                            st.mcvIntVals = mv;
+                            st.mcvFreqs = mf;
+                            st.mcvTotalFreq = mSum;
+                        }
+                    }
+                    if (f.Count > 8 && f[8].Length > 0) {
+                        List<string> bStrs = f[8].Split(",");
+                        if (bStrs.Count == 9) {
+                            long[] hb = new long[9];
+                            for (int bi = 0; bi < 9; bi = bi + 1) {
+                                hb[bi] = Convert.ToInt64(bStrs[bi]);
+                            }
+                            st.histBounds = hb;
+                        }
+                    }
                     parsed[CubeSqlParser.AsciiLower(f[0])] = st;
                 }
             }

@@ -425,9 +425,16 @@ public class CubeSqlParser {
         if (this.MatchKw("VACUUM")) {
             CubeSqlPlan vp = new CubeSqlPlan(CubeSqlPlan.STMT_VACUUM);
             if (this.MatchKw("MAIN")) {
-                // VACUUM main 等价于全库 VACUUM
+                // VACUUM main [INTO 'path']
             } else if (this.curKind == CubeSqlParser.TOK_IDENT && !this.IsKw("INTO")) {
                 vp.tableName = this.ExpectIdent();
+            }
+            if (this.MatchKw("INTO")) {
+                if (this.curKind != CubeSqlParser.TOK_STR) {
+                    this.SyntaxError("expected string literal target path after VACUUM INTO");
+                }
+                vp.backupPath = this.curText;
+                this.Advance();
             }
             return vp;
         }

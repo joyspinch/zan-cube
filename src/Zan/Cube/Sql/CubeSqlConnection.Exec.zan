@@ -384,7 +384,11 @@ public partial class CubeSqlConnection {
             return 0;
         }
         if (sk == CubeSqlPlan.STMT_VACUUM) {
-            this.ExecVacuumLocked(plan.tableName);
+            if (plan.backupPath.Length > 0) {
+                this.ExecVacuumIntoLocked(plan.backupPath, true);
+            } else {
+                this.ExecVacuumLocked(plan.tableName);
+            }
             return 0;
         }
         if (sk == CubeSqlPlan.STMT_ANALYZE) {

@@ -1,0 +1,212 @@
+using System;
+using System.IO;
+using Zan.Cube;
+using Zan.Data;
+
+// Tier 4 一致性测试：
+// 1. 在线热备份与 VACUUM [main] INTO 'target_path' / BackupTo（事务内拒绝、覆盖拒绝、自备份拒绝、快照隔离、紧凑回收、integrity_check）
+// 2. ANALYZE 倾斜感知 CBO：Top-K MCV 区分热点值与冷门值、8 桶等高直方图区分密集区间与稀疏长尾区间、冷重启持久化复现
+namespace CubeBackupAndCboHistogramTest;
+
+public class Program {
+    private static int failures = 0;
+
+    private static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Program.failures = Program.failures + 1;
+        }
+    }
+
+    private static long TableDiskBytes(string basePath, string tbl) {
+        long total = 0L;
+        string pTab = basePath + "." + tbl + ".ztab";
+        string pBlob = basePath + "." + tbl + ".zblob";
+        if (File.Exists(pTab)) { total = total + File.GetSize64(pTab); }
+        if (File.Exists(pBlob)) { total = total + File.GetSize64(pBlob); }
+        return total;
+    }
+
+    private static string MakePayload(int id) {
+        StringBuilder sb = new StringBuilder();
+        string chunk = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+        for (int i = 0; i < 32; i = i + 1) {
+            sb.Append(chunk);
+        }
+        sb.Append("#");
+        sb.Append(Convert.ToString(id));
+        return sb.ToString();
+    }
+
+    private static string ExplainDetail(CubeSqlConnection conn, string sql) {
+        DbResult r = conn.Query(sql);
+        if (r.RowCount() <= 0) { return ""; }
+        return r.GetString(0, 3);
+    }
+
+    private static void TestVacuumIntoAndBackup(string dir) {
+        string livePath = dir + "/live.db";
+        string bak1 = dir + "/bak_vacuum_into.db";
+        string bak2 = dir + "/bak_main_into.db";
+        string bak3 = dir + "/bak_api.db";
+
+        CubeSqlConnection conn = CubeSqlConnection.Open(livePath);
+        conn.Execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, cat INTEGER, payload TEXT)");
+        conn.Execute("CREATE INDEX idx_docs_cat ON docs(cat)");
+
+        conn.BeginTransaction();
+        for (int i = 1; i <= 300; i = i + 1) {
+            conn.Execute("INSERT INTO docs (id, cat, payload) VALUES (?, ?, ?)", DbParams.Of(i, i % 10, Program.MakePayload(i)));
+        }
+        conn.Commit();
+
+        conn.Execute("DELETE FROM docs WHERE id > 60");
+        conn.Execute("ANALYZE docs");
+        long liveBytesBefore = Program.TableDiskBytes(livePath, "docs");
+
+        // 1. 事务内 VACUUM INTO 必须拒绝
+        conn.BeginTransaction();
+        bool caughtTxn = false;
+        try {
+            conn.Execute("VACUUM INTO '" + bak1 + "'");
+        } catch (DbException ex) {
+            caughtTxn = ex.Message.Contains("transaction");
+        }
+        conn.Rollback();
+        Program.Check(caughtTxn, "VACUUM INTO inside transaction should be rejected");
+
+        // 2. 自备份必须拒绝
+        bool caughtSelf = false;
+        try {
+            conn.Execute("VACUUM INTO '" + livePath + "'");
+        } catch (DbException ex) {
+            caughtSelf = ex.Message.Contains("itself");
+        }
+        Program.Check(caughtSelf, "VACUUM INTO self should be rejected");
+
+        // 3. 执行 VACUUM INTO、VACUUM main INTO 与 BackupTo
+        conn.Execute("VACUUM INTO '" + bak1 + "'");
+        conn.Execute("VACUUM main INTO '" + bak2 + "'");
+        conn.BackupTo(bak3);
+
+        // 4. 目标已存在必须拒绝
+        bool caughtExists = false;
+        try {
+            conn.Execute("VACUUM INTO '" + bak1 + "'");
+        } catch (DbException ex) {
+            caughtExists = ex.Message.Contains("exists");
+        }
+        Program.Check(caughtExists, "VACUUM INTO existing target should be rejected");
+
+        // 5. 备份后继续修改主库，验证快照完全隔离
+        conn.BeginTransaction();
+        conn.Execute("DELETE FROM docs WHERE id <= 30");
+        for (int i = 301; i <= 350; i = i + 1) {
+            conn.Execute("INSERT INTO docs (id, cat, payload) VALUES (?, ?, ?)", DbParams.Of(i, 99, "POST_BACKUP_" + Convert.ToString(i)));
+        }
+        conn.Commit();
+        Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM docs") == "80", "live db should have 80 rows after post-backup mutations");
+        conn.Close();
+
+        // 6. 校验 VACUUM INTO 快照：完整、隔离、紧凑、统计信息保留
+        long bak1Bytes = Program.TableDiskBytes(bak1, "docs");
+        Program.Check(bak1Bytes > 0L && bak1Bytes * 2L < liveBytesBefore,
+            "VACUUM INTO snapshot should be compacted (<50% of pre-vacuum live size): bak1=" + Convert.ToString(bak1Bytes) + " live=" + Convert.ToString(liveBytesBefore));
+
+        CubeSqlConnection c1 = CubeSqlConnection.Open(bak1);
+        Program.Check(c1.ExecuteScalar("PRAGMA integrity_check") == "ok", "bak1 integrity_check should be ok");
+        Program.Check(c1.ExecuteScalar("SELECT COUNT(*) FROM docs") == "60", "bak1 should have exact 60 rows");
+        Program.Check(c1.ExecuteScalar("SELECT id FROM docs WHERE id = 15") == "15", "bak1 row 15 should remain intact");
+        Program.Check(c1.ExecuteScalar("SELECT id FROM docs WHERE id = 60") == "60", "bak1 row 60 should remain intact");
+        Program.Check(c1.ExecuteScalar("SELECT COUNT(*) FROM docs WHERE cat = 5") == "6", "bak1 indexed query cat=5 should return 6");
+        Program.Check(Convert.ToInt64(c1.ExecuteScalar("SELECT COUNT(*) FROM sqlite_stat1 WHERE tbl = 'docs'")) >= 1L, "bak1 should preserve sqlite_stat1");
+        c1.Close();
+
+        CubeSqlConnection c2 = CubeSqlConnection.Open(bak2);
+        Program.Check(c2.ExecuteScalar("PRAGMA integrity_check") == "ok", "bak2 integrity_check should be ok");
+        Program.Check(c2.ExecuteScalar("SELECT COUNT(*) FROM docs") == "60", "bak2 should have exact 60 rows");
+        c2.Close();
+
+        CubeSqlConnection c3 = CubeSqlConnection.Open(bak3);
+        Program.Check(c3.ExecuteScalar("PRAGMA integrity_check") == "ok", "bak3 integrity_check should be ok");
+        Program.Check(c3.ExecuteScalar("SELECT COUNT(*) FROM docs") == "60", "bak3 should have exact 60 rows");
+        c3.Close();
+    }
+
+    private static void VerifySkewPlans(CubeSqlConnection conn, string phase) {
+        // 1. MCV 热点值：priority = 0 占 95% (1900行)，region_id = 3 占 10% (200行) -> 必须选 region_id
+        string pHot = Program.ExplainDetail(conn, "EXPLAIN QUERY PLAN SELECT id FROM orders WHERE priority = 0 AND region_id = 3");
+        Program.Check(pHot.Contains("(region_id=?)"), phase + ": hot MCV priority=0 should choose region_id, got: " + pHot);
+
+        // 2. MCV 冷门值：priority = 25 仅 2 行，region_id = 3 有 200 行 -> 必须选 priority
+        string pRare = Program.ExplainDetail(conn, "EXPLAIN QUERY PLAN SELECT id FROM orders WHERE priority = 25 AND region_id = 3");
+        Program.Check(pRare.Contains("(priority=?)"), phase + ": rare non-MCV priority=25 should choose priority, got: " + pRare);
+
+        // 3. 直方图密集区间：ts BETWEEN 1010 AND 1090 命中约 1500+ 行，region_id = 3 仅 200 行 -> 必须选 region_id
+        string pDense = Program.ExplainDetail(conn, "EXPLAIN QUERY PLAN SELECT id FROM orders WHERE ts BETWEEN 1010 AND 1090 AND region_id = 3");
+        Program.Check(pDense.Contains("(region_id=?)"), phase + ": dense ts range [1010,1090] should choose region_id, got: " + pDense);
+
+        // 4. 直方图稀疏长尾区间：ts BETWEEN 100 AND 200 仅 11 行，region_id = 3 有 200 行 -> 必须选 ts
+        string pSparse = Program.ExplainDetail(conn, "EXPLAIN QUERY PLAN SELECT id FROM orders WHERE ts BETWEEN 100 AND 200 AND region_id = 3");
+        Program.Check(pSparse.Contains("(ts RANGE)"), phase + ": sparse ts range [100,200] should choose ts, got: " + pSparse);
+
+        // 5. 结果精确性校验
+        Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE priority = 0 AND region_id = 3") == "190", phase + ": hot query exact count");
+        Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE priority = 25 AND region_id = 3") == "0", phase + ": rare query exact count (id 1925/1975 mod 10 != 2)");
+        Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE priority = 22 AND region_id = 3") == "2", phase + ": rare query priority=22 & region_id=3 exact count");
+        Program.Check(conn.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE ts BETWEEN 100 AND 200 AND region_id = 3") == "1", phase + ": sparse range exact count (only i=1912)");
+    }
+
+    private static void TestSkewCboMcvAndHistogram(string dir) {
+        string dbPath = dir + "/skew_cbo.db";
+        CubeSqlConnection conn = CubeSqlConnection.Open(dbPath);
+        conn.Execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, priority INTEGER, region_id INTEGER, ts INTEGER)");
+        conn.Execute("CREATE INDEX idx_ord_pri ON orders(priority)");
+        conn.Execute("CREATE INDEX idx_ord_reg ON orders(region_id)");
+        conn.Execute("CREATE INDEX idx_ord_ts ON orders(ts)");
+
+        conn.BeginTransaction();
+        for (int i = 1; i <= 2000; i = i + 1) {
+            long pri = i <= 1900 ? 0L : (long)(((i - 1901) % 50) + 1);
+            long reg = (long)((i % 10) + 1);
+            long ts = i <= 1900 ? (long)(1000 + (i % 100)) : (long)((i - 1901) * 10);
+            DbParams ps = new DbParams();
+            ps.AddInt((long)i);
+            ps.AddInt(pri);
+            ps.AddInt(reg);
+            ps.AddInt(ts);
+            conn.Execute("INSERT INTO orders (id, priority, region_id, ts) VALUES (?, ?, ?, ?)", ps);
+        }
+        conn.Commit();
+
+        conn.Execute("ANALYZE orders");
+        Program.VerifySkewPlans(conn, "warm");
+        conn.Close();
+
+        // 冷重启后从持久化 __sql_stat1 反序列化 MCV 与 8 桶直方图，计划必须完全一致
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(dbPath);
+        Program.VerifySkewPlans(conn2, "cold_reopen");
+        conn2.Close();
+    }
+
+    public static int Main(string[] args) {
+        string baseTmp = Path.GetTempPath();
+        if (baseTmp == null || baseTmp.Length == 0) { baseTmp = "."; }
+        string dir = Path.Combine(baseTmp, "cube_r13_test_" + Guid.New());
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        try {
+            Program.TestVacuumIntoAndBackup(dir);
+            Program.TestSkewCboMcvAndHistogram(dir);
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+
+        if (Program.failures > 0) {
+            Console.WriteLine("cube_backup_and_cbo_histogram FAILED: " + Convert.ToString(Program.failures) + " failures");
+            return 1;
+        }
+        Console.WriteLine("cube_backup_and_cbo_histogram PASSED");
+        return 0;
+    }
+}

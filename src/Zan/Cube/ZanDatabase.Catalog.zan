@@ -500,9 +500,9 @@ internal class BackupPersistence {
 
     private static bool IsSystemContainerBoundary(string dir, string parent) {
         if (parent == null || parent.Length == 0 || parent == dir) { return true; }
-        // POSIX 多租户与系统级顶层挂载容器 (/Users, /home, /private) 位于用户可写子树之上，
-        // 在最小权限/0711 或沙箱隔离环境下仅具遍历(+x)权限而不可打开刷盘，且备份过程绝不会在其中增删顶级目录项。
-        if (parent == "/Users" || parent == "/home" || parent == "/private") { return true; }
+        // POSIX 多租户与系统级顶层挂载容器 (/Users, /home, /private, /var, /tmp, /) 位于用户可写子树之上，
+        // 在最小权限/0711、符号链接或沙箱隔离环境下不可打开刷盘，且备份过程绝不会在其中增删顶级目录项。
+        if (parent == "/Users" || parent == "/home" || parent == "/private" || parent == "/var" || parent == "/tmp" || parent == "/") { return true; }
         return false;
     }
 

@@ -62,6 +62,7 @@ public class CubeSqlPlan {
     public string pragmaName;
     public string pragmaVal;
     public string savepointName;
+    public string backupPath;
 
     // 预分析快路径标记（编译期判定，执行期零分支解析）
     public bool hasAggregate;
@@ -114,6 +115,7 @@ public class CubeSqlPlan {
         this.pragmaName = "";
         this.pragmaVal = "";
         this.savepointName = "";
+        this.backupPath = "";
         this.hasAggregate = false;
         this.fastPkEq = false;
         this.fastPkCol = "";
