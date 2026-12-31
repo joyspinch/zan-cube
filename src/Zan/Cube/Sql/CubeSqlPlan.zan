@@ -47,6 +47,8 @@ public class CubeSqlPlan {
     public string indexCol;
     public List<string>? indexCols;
     public bool isUniqueIndex;
+    public string indexWhereSql;
+    public CubeSqlPred? indexWherePred;
     public CubeSqlColDef? alterColDef;
     public bool ifNotExists;
     public bool ifExists;
@@ -60,6 +62,7 @@ public class CubeSqlPlan {
     public bool distinct;
     public List<CubeSqlColDef>? colDefs;
     public List<string>? tablePkCols;
+    public List<string>? tableCheckExprs;
     public List<string>? insertCols;
     public List<List<CubeSqlVal>>? insertRows;
     public List<CubeSqlSetItem>? setItems;
@@ -107,6 +110,8 @@ public class CubeSqlPlan {
         this.indexCol = "";
         this.indexCols = null;
         this.isUniqueIndex = false;
+        this.indexWhereSql = "";
+        this.indexWherePred = null;
         this.alterColDef = null;
         this.ifNotExists = false;
         this.ifExists = false;
@@ -120,6 +125,7 @@ public class CubeSqlPlan {
         this.distinct = false;
         this.colDefs = null;
         this.tablePkCols = null;
+        this.tableCheckExprs = null;
         this.insertCols = null;
         this.insertRows = null;
         this.setItems = null;

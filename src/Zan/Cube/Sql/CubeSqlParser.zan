@@ -17,6 +17,7 @@ public class CubeSqlParser {
     private string src;
     private int len;
     private int pos;
+    private int tokStartPos;
     private int curKind;
     private string curText;
     private string curUpper;
@@ -29,6 +30,7 @@ public class CubeSqlParser {
         this.src = sql != null ? sql : "";
         this.len = this.src.Length;
         this.pos = 0;
+        this.tokStartPos = 0;
         this.curKind = CubeSqlParser.TOK_EOF;
         this.curText = "";
         this.curUpper = "";
@@ -141,6 +143,16 @@ public class CubeSqlParser {
         return plan;
     }
 
+    public static CubeSqlPred ParsePredOnly(string exprSql) {
+        CubeSqlParser p = new CubeSqlParser(exprSql);
+        CubeSqlPred pred = p.ParsePredOr();
+        while (p.MatchPunct(";")) { }
+        if (p.curKind != CubeSqlParser.TOK_EOF) {
+            p.SyntaxError("unexpected token '" + p.curText + "' in predicate expression");
+        }
+        return pred;
+    }
+
     private void SyntaxError(string msg) {
         throw new DbException("CubeSql syntax error: " + msg, 1, DbProvider.SQLite);
     }
@@ -173,6 +185,7 @@ public class CubeSqlParser {
 
     private void Advance() {
         this.SkipWhitespaceAndComments();
+        this.tokStartPos = this.pos;
         this.curText = "";
         this.curUpper = "";
         this.curInt = 0L;
@@ -476,6 +489,18 @@ public class CubeSqlParser {
         return plan;
     }
 
+    private string ParseCheckClauseSql() {
+        this.ExpectPunct("(");
+        int exprStart = this.tokStartPos;
+        CubeSqlPred _validated = this.ParsePredOr();
+        int exprEnd = this.tokStartPos;
+        this.ExpectPunct(")");
+        if (exprEnd <= exprStart) {
+            this.SyntaxError("empty CHECK expression");
+        }
+        return this.src.Substring(exprStart, exprEnd - exprStart).Trim();
+    }
+
     private CubeSqlPlan ParseCreate() {
         bool uniqueIdx = this.MatchKw("UNIQUE");
         if (this.MatchKw("INDEX")) {
@@ -501,6 +526,13 @@ public class CubeSqlParser {
             if (icols.Count == 0) { this.SyntaxError("expected column name in CREATE INDEX"); }
             plan.indexCol = icols[0];
             if (icols.Count >= 2) { plan.indexCols = icols; }
+            if (this.MatchKw("WHERE")) {
+                int wStart = this.tokStartPos;
+                CubeSqlPred wp = this.ParsePredOr();
+                int wEnd = this.curKind == CubeSqlParser.TOK_EOF ? this.len : this.tokStartPos;
+                plan.indexWherePred = wp;
+                plan.indexWhereSql = wEnd > wStart ? this.src.Substring(wStart, wEnd - wStart).Trim() : "";
+            }
             return plan;
         }
         if (uniqueIdx) { this.SyntaxError("expected INDEX after UNIQUE"); }
@@ -535,9 +567,13 @@ public class CubeSqlParser {
                 this.MatchPunct(",");
                 continue;
             }
-            // 表级 CHECK 约束暂不支持：建表时明确拒绝，避免静默放行违规数据
-            if (this.IsKw("CHECK")) {
-                throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
+            // 表级 CHECK (...) 约束
+            if (this.MatchKw("CHECK")) {
+                string chkExpr = this.ParseCheckClauseSql();
+                if (tplan.tableCheckExprs == null) { tplan.tableCheckExprs = new List<string>(); }
+                tplan.tableCheckExprs!.Add(chkExpr);
+                this.MatchPunct(",");
+                continue;
             }
             // 表级 UNIQUE(col) 支持单列绑定；多列复合 UNIQUE(a,b) 暂不支持时明确拒绝
             if (this.IsKw("UNIQUE")) {
@@ -566,14 +602,18 @@ public class CubeSqlParser {
                 this.MatchPunct(",");
                 continue;
             }
-            // 跳过 FOREIGN KEY(...) 与命名 CONSTRAINT（其中 CHECK / 复合 UNIQUE 同样拒绝）
+            // 命名 CONSTRAINT name CHECK (...) / FOREIGN KEY(...)
             if (this.IsKw("FOREIGN") || this.IsKw("CONSTRAINT")) {
                 bool isNamedConstraint = this.IsKw("CONSTRAINT");
                 this.Advance();
                 if (isNamedConstraint && this.curKind == CubeSqlParser.TOK_IDENT) {
                     this.Advance();
-                    if (this.IsKw("CHECK")) {
-                        throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
+                    if (this.MatchKw("CHECK")) {
+                        string chkExpr = this.ParseCheckClauseSql();
+                        if (tplan.tableCheckExprs == null) { tplan.tableCheckExprs = new List<string>(); }
+                        tplan.tableCheckExprs!.Add(chkExpr);
+                        this.MatchPunct(",");
+                        continue;
                     }
                     if (this.IsKw("UNIQUE")) {
                         throw new DbException("unsupported table-level UNIQUE constraint", 1, DbProvider.SQLite);
@@ -640,6 +680,7 @@ public class CubeSqlParser {
         bool isUnique = false;
         bool hasDefault = false;
         CubeSqlVal? defaultVal = null;
+        List<string>? colChecks = null;
         while (this.curKind != CubeSqlParser.TOK_EOF && !this.IsPunct(",") && !this.IsPunct(")") && !this.IsPunct(";")) {
             if (this.MatchKw("PRIMARY")) {
                 this.MatchKw("KEY");
@@ -651,7 +692,9 @@ public class CubeSqlParser {
             } else if (this.MatchKw("UNIQUE")) {
                 isUnique = true;
             } else if (this.MatchKw("CHECK")) {
-                throw new DbException("unsupported constraint: CHECK", 1, DbProvider.SQLite);
+                string chkExpr = this.ParseCheckClauseSql();
+                if (colChecks == null) { colChecks = new List<string>(); }
+                colChecks!.Add(chkExpr);
             } else if (this.MatchKw("DEFAULT")) {
                 hasDefault = true;
                 if (this.MatchPunct("(")) {
@@ -676,6 +719,7 @@ public class CubeSqlParser {
         cd.isUnique = isUnique;
         cd.hasDefault = hasDefault;
         cd.defaultVal = defaultVal;
+        cd.checkExprs = colChecks;
         return cd;
     }
 

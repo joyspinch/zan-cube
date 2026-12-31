@@ -35,10 +35,11 @@ public partial class CubeSqlConnection {
     private void ResolveOnConflictTargetLocked(
         CubeSqlPlan plan, RecordTable rt, RecordSchema schema,
         List<string> pkCols, List<CubeSqlColMeta> metas,
-        out bool matchesPk, out string matchUniqueColLow, out string matchCompIdxName) {
+        out bool matchesPk, out string matchUniqueColLow, out string matchCompIdxName, out string matchPartialIdxName) {
         matchesPk = false;
         matchUniqueColLow = "";
         matchCompIdxName = "";
+        matchPartialIdxName = "";
         List<string>? targetCols = plan.onConflictCols;
         if (targetCols == null || targetCols.Count == 0) { return; }
 
@@ -70,7 +71,14 @@ public partial class CubeSqlConnection {
                 }
             }
         }
-        if (!matchesPk && matchUniqueColLow.Length == 0 && matchCompIdxName.Length == 0) {
+        List<CubePartialIndexMeta> pidxs = this.GetTablePartialIndexesLocked(plan.tableName);
+        for (int pi = 0; pi < pidxs.Count; pi = pi + 1) {
+            if (pidxs[pi].isUnique && CubeSqlConnection.MatchColSetIgnoreCase(targetCols, pidxs[pi].cols)) {
+                matchPartialIdxName = pidxs[pi].name;
+                break;
+            }
+        }
+        if (!matchesPk && matchUniqueColLow.Length == 0 && matchCompIdxName.Length == 0 && matchPartialIdxName.Length == 0) {
             this.lastError = "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint";
             throw new DbException(this.lastError!, 1, DbProvider.SQLite);
         }
@@ -326,7 +334,7 @@ public partial class CubeSqlConnection {
         List<RecordRow> prepRows, List<bool> prepDeleted, List<int> prepReplaceIds,
         List<RecordRow>? curStaged0, CubeDbTx? tx,
         int selfPrepIdx, int selfStageIdx, int selfPhysId, Dict<int, bool>? extraDelPhysSet) {
-        // 1. NOT NULL 校验
+        // 1. NOT NULL 与 CHECK 约束校验
         for (int i = 0; i < metas.Count; i = i + 1) {
             CubeSqlColMeta m = metas[i];
             if (!m.notNull) { continue; }
@@ -336,6 +344,7 @@ public partial class CubeSqlConnection {
                 throw new DbException(this.lastError!, 19, DbProvider.SQLite);
             }
         }
+        this.ValidateCheckConstraintsLocked(tableName, schema, updRow, selfPhysId);
         // 2. PK 唯一性校验（排除自身）
         if (pkCols.Count > 0) {
             for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
@@ -451,6 +460,53 @@ public partial class CubeSqlConnection {
                     }
                     if (!replacedByPrep) {
                         this.lastError = "UNIQUE constraint failed: " + tableName + "." + compName;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+            }
+        }
+        // 5. 部分 UNIQUE 索引校验（排除自身）
+        List<CubePartialIndexMeta> pidxs = this.GetTablePartialIndexesLocked(tableName);
+        if (pidxs.Count > 0) {
+            DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+            for (int pii = 0; pii < pidxs.Count; pii = pii + 1) {
+                CubePartialIndexMeta pidx = pidxs[pii];
+                if (!pidx.isUnique) { continue; }
+                if (!CubeSqlConnection.EvalPred(pidx.wherePred, updRow, selfPhysId, schema, emptyPrms)) { continue; }
+                if (CubeSqlConnection.RowHasNullInCols(updRow, schema, pidx.cols)) { continue; }
+                for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                    if (pi == selfPrepIdx || prepDeleted[pi]) { continue; }
+                    if (!CubeSqlConnection.EvalPred(pidx.wherePred, prepRows[pi], 0, schema, emptyPrms)) { continue; }
+                    if (!CubeSqlConnection.RowHasNullInCols(prepRows[pi], schema, pidx.cols)
+                        && CubeSqlConnection.RowMatchesPkCols(prepRows[pi], updRow, schema, pidx.cols)) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + pidx.name;
+                        throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                    }
+                }
+                if (curStaged0 != null) {
+                    for (int si = 0; si < curStaged0.Count; si = si + 1) {
+                        if (si == selfStageIdx) { continue; }
+                        bool replacedByPrep = false;
+                        for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                            if (!prepDeleted[pi] && prepReplaceIds[pi] == -(si + 1)) { replacedByPrep = true; break; }
+                        }
+                        if (replacedByPrep) { continue; }
+                        if (!CubeSqlConnection.EvalPred(pidx.wherePred, curStaged0[si], curStaged0[si].id, schema, emptyPrms)) { continue; }
+                        if (!CubeSqlConnection.RowHasNullInCols(curStaged0[si], schema, pidx.cols)
+                            && CubeSqlConnection.RowMatchesPkCols(curStaged0[si], updRow, schema, pidx.cols)) {
+                            this.lastError = "UNIQUE constraint failed: " + tableName + "." + pidx.name;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+                int pHit = this.FindExistingRowByPartialUniqueLocked(rt, tableName, schema, updRow, pidx, selfPhysId, tx, extraDelPhysSet);
+                if (pHit > 0) {
+                    bool replacedByPrep = false;
+                    for (int pi = 0; pi < prepRows.Count; pi = pi + 1) {
+                        if (!prepDeleted[pi] && prepReplaceIds[pi] == pHit) { replacedByPrep = true; break; }
+                    }
+                    if (!replacedByPrep) {
+                        this.lastError = "UNIQUE constraint failed: " + tableName + "." + pidx.name;
                         throw new DbException(this.lastError!, 19, DbProvider.SQLite);
                     }
                 }

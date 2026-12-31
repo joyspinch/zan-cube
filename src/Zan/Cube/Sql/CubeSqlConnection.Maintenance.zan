@@ -56,9 +56,6 @@ public partial class CubeSqlConnection {
             throw new DbException(this.lastError!, 19, DbProvider.SQLite);
         }
 
-        // 底层就地演进 Schema（保留行号、墓碑、现有 NULL 位图与 .zblob 零迁移）
-        rt.AddColumn(cd!.name, cd!.dataType, cd!.fixedLen);
-
         CubeSqlColMeta cm = new CubeSqlColMeta(cd!.name);
         cm.notNull = cd!.notNull;
         cm.isUnique = cd!.isUnique;
@@ -69,6 +66,80 @@ public partial class CubeSqlConnection {
             cm.defaultDouble = cd!.defaultVal!.dval;
             cm.defaultText = cd!.defaultVal!.sval;
         }
+
+        // 若新列含 CHECK 约束，在演进 Schema 前先在临时 Schema 上校验列名与现有回填行（确保失败时零副作用）
+        if (cd!.checkExprs != null && cd!.checkExprs!.Count > 0) {
+            RecordSchema testSchema = new RecordSchema();
+            for (int oc = 0; oc < oldSchema.columns.Count; oc = oc + 1) {
+                RecordColumn ec = oldSchema.columns[oc];
+                if (ec.dataType == RecordDataType.Int32) { testSchema.AddInt32(ec.name); }
+                else if (ec.dataType == RecordDataType.Int64) { testSchema.AddInt64(ec.name); }
+                else if (ec.dataType == RecordDataType.Float32) { testSchema.AddFloat32(ec.name); }
+                else if (ec.dataType == RecordDataType.Float64) { testSchema.AddFloat64(ec.name); }
+                else if (ec.dataType == RecordDataType.Bool) { testSchema.AddBool(ec.name); }
+                else if (ec.dataType == RecordDataType.FixedStr && ec.fixedLen > 0) { testSchema.AddFixedStr(ec.name, ec.fixedLen); }
+                else if (ec.dataType == RecordDataType.Blob) { testSchema.AddBlob(ec.name); }
+                else { testSchema.AddVarStr(ec.name); }
+            }
+            if (cd!.dataType == RecordDataType.Int32) { testSchema.AddInt32(cd!.name); }
+            else if (cd!.dataType == RecordDataType.Int64) { testSchema.AddInt64(cd!.name); }
+            else if (cd!.dataType == RecordDataType.Float32) { testSchema.AddFloat32(cd!.name); }
+            else if (cd!.dataType == RecordDataType.Float64) { testSchema.AddFloat64(cd!.name); }
+            else if (cd!.dataType == RecordDataType.Bool) { testSchema.AddBool(cd!.name); }
+            else if (cd!.dataType == RecordDataType.FixedStr && cd!.fixedLen > 0) { testSchema.AddFixedStr(cd!.name, cd!.fixedLen); }
+            else if (cd!.dataType == RecordDataType.Blob) { testSchema.AddBlob(cd!.name); }
+            else { testSchema.AddVarStr(cd!.name); }
+
+            List<CubeSqlPred> newChkPreds = new List<CubeSqlPred>(cd!.checkExprs!.Count);
+            for (int ci = 0; ci < cd!.checkExprs!.Count; ci = ci + 1) {
+                CubeSqlPred cp = CubeSqlParser.ParsePredOnly(cd!.checkExprs![ci]);
+                this.ValidatePredColumnsLocked(cp, testSchema, plan.tableName);
+                newChkPreds.Add(cp);
+            }
+            if (existingRows > 0) {
+                RecordColumn? tNewCol = testSchema.FindColumn(cd!.name);
+                DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+                bool checkFailed = false;
+                rt.ScanZeroAlloc((int id, RecordRow curRow) => {
+                    RecordRow testRow = new RecordRow(testSchema);
+                    for (int oc = 0; oc < oldSchema.columns.Count; oc = oc + 1) {
+                        RecordColumn srcCol = oldSchema.columns[oc];
+                        RecordColumn dstCol = testSchema.columns[oc];
+                        if (curRow.IsNullCol(srcCol.colIndex)) {
+                            testRow.SetNullCol(dstCol.colIndex, true);
+                        } else {
+                            testRow.SetNullCol(dstCol.colIndex, false);
+                            int dt = srcCol.dataType;
+                            if (dt == RecordDataType.Int64) { testRow.SetInt64Fast(dstCol, curRow.GetInt64Fast(srcCol)); }
+                            else if (dt == RecordDataType.Int32) { testRow.SetInt32Fast(dstCol, curRow.GetInt32Fast(srcCol)); }
+                            else if (dt == RecordDataType.Float64) { testRow.SetFloat64(dstCol.name, curRow.GetFloat64(srcCol.name)); }
+                            else if (dt == RecordDataType.Float32) { testRow.SetFloat32(dstCol.name, curRow.GetFloat32(srcCol.name)); }
+                            else if (dt == RecordDataType.Bool) { testRow.SetBool(dstCol.name, curRow.GetBool(srcCol.name)); }
+                            else if (dt == RecordDataType.VarStr) { testRow.SetVarStrFast(dstCol, curRow.GetStr(srcCol.name)); }
+                            else { testRow.SetStrFast(dstCol, curRow.GetStr(srcCol.name)); }
+                        }
+                    }
+                    if (tNewCol != null) {
+                        if (hasNonNullDefault) { CubeSqlConnection.ApplyDefaultToRow(testRow, tNewCol!, cm); }
+                        else { testRow.SetNullCol(tNewCol!.colIndex, true); }
+                    }
+                    for (int ci = 0; ci < newChkPreds.Count; ci = ci + 1) {
+                        if (CubeSqlConnection.EvalPredTri(newChkPreds[ci], testRow, id, testSchema, emptyPrms) == 0) {
+                            checkFailed = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                if (checkFailed) {
+                    this.lastError = "CHECK constraint failed: " + plan.tableName;
+                    throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                }
+            }
+        }
+
+        // 底层就地演进 Schema（保留行号、墓碑、现有 NULL 位图与 .zblob 零迁移）
+        rt.AddColumn(cd!.name, cd!.dataType, cd!.fixedLen);
 
         RecordSchema newSchema = rt.Schema();
         RecordColumn? newCol = newSchema.FindColumn(cd!.name);
@@ -107,6 +178,9 @@ public partial class CubeSqlConnection {
             metas.Add(cm);
         }
         this.SaveTableColMetaLocked(plan.tableName, metas);
+        if (cd!.checkExprs != null && cd!.checkExprs!.Count > 0) {
+            this.AppendTableCheckExprsLocked(plan.tableName, cd!.checkExprs!);
+        }
 
         this.planCache.Clear();
         this.colStatsCache.Remove(plan.tableName);

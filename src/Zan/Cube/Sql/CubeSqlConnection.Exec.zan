@@ -453,6 +453,7 @@ public partial class CubeSqlConnection {
             return 0;
         }
         if (sk == CubeSqlPlan.STMT_DROP_INDEX) {
+            this.ExecDropIndexLocked(plan);
             return 0;
         }
         if (sk == CubeSqlPlan.STMT_INSERT) {
@@ -785,12 +786,18 @@ public partial class CubeSqlConnection {
         List<CubeSqlColDef>? defs = plan.colDefs;
         List<string> pkCols = new List<string>();
         List<CubeSqlColMeta> metas = new List<CubeSqlColMeta>();
+        List<string> allChecks = new List<string>();
         int addedCols = 0;
         if (defs != null) {
             for (int i = 0; i < defs.Count; i = i + 1) {
                 CubeSqlColDef cd = defs[i];
                 if (cd.isPrimaryKey) {
                     pkCols.Add(cd.name);
+                }
+                if (cd.checkExprs != null) {
+                    for (int ci = 0; ci < cd.checkExprs!.Count; ci = ci + 1) {
+                        allChecks.Add(cd.checkExprs![ci]);
+                    }
                 }
                 CubeSqlColMeta cm = new CubeSqlColMeta(cd.name);
                 cm.notNull = cd.notNull;
@@ -813,6 +820,15 @@ public partial class CubeSqlConnection {
                 else { schema.AddVarStr(cd.name); }
                 addedCols = addedCols + 1;
             }
+        }
+        if (plan.tableCheckExprs != null) {
+            for (int ti = 0; ti < plan.tableCheckExprs!.Count; ti = ti + 1) {
+                allChecks.Add(plan.tableCheckExprs![ti]);
+            }
+        }
+        for (int chi = 0; chi < allChecks.Count; chi = chi + 1) {
+            CubeSqlPred cp = CubeSqlParser.ParsePredOnly(allChecks[chi]);
+            this.ValidatePredColumnsLocked(cp, schema, plan.tableName);
         }
         List<string>? tPks = plan.tablePkCols;
         if (tPks != null) {
@@ -885,6 +901,9 @@ public partial class CubeSqlConnection {
             }
         }
         this.SaveTableColMetaLocked(plan.tableName, metas);
+        if (allChecks.Count > 0) {
+            this.SaveTableCheckExprsLocked(plan.tableName, allChecks);
+        }
         this.BumpSharedMetaVersionLocked();
         if (this.inTxn) {
             if (this.txnCreatedTables == null) {
@@ -1078,6 +1097,10 @@ public partial class CubeSqlConnection {
     }
 
     private void ExecCreateIndexLocked(CubeSqlPlan plan) {
+        if (plan.indexWhereSql.Length > 0 || plan.indexWherePred != null) {
+            this.ExecCreatePartialIndexLocked(plan);
+            return;
+        }
         RecordTable rt = this.RequireTableLocked(plan.tableName);
         RecordSchema schema = rt.Schema();
         if (plan.indexCols != null && plan.indexCols!.Count >= 2) {
@@ -1117,6 +1140,7 @@ public partial class CubeSqlConnection {
             } else {
                 rt.EnsureCompositeIndex(colArr);
             }
+            this.RegisterFullIndexLocked(plan.indexName, plan.tableName, plan.indexCol, false);
             this.BumpSharedMetaVersionLocked();
             return;
         }
@@ -1190,6 +1214,7 @@ public partial class CubeSqlConnection {
         } else {
             rt.EnsureIndex(col.name);
         }
+        this.RegisterFullIndexLocked(plan.indexName, plan.tableName, col.name, plan.isUniqueIndex);
         this.BumpSharedMetaVersionLocked();
     }
 
@@ -1267,6 +1292,8 @@ public partial class CubeSqlConnection {
             }
         }
         this.ValidateCompositeUniqueForRowLocked(rt, tableName, schema, row, excludeId, tx);
+        this.ValidateCheckConstraintsLocked(tableName, schema, row, excludeId);
+        this.ValidatePartialUniqueForRowLocked(rt, tableName, schema, row, excludeId, excludeId, tx, null);
     }
 
     private void ValidateCompositeUniqueForRowLocked(

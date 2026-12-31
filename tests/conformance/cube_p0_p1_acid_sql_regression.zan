@@ -651,10 +651,12 @@ public class Program {
         conn.Commit();
         Assert(conn.Query("SELECT v FROM y").GetInt(0, 0) == 42, "subsequent BEGIN/COMMIT after rolled-back table query must succeed");
 
-        // 2. 拒绝不支持的 CHECK(...) 与复合 UNIQUE(a, b)，支持单列表级 UNIQUE(a)
+        // 2. 支持 CHECK(...) 真实执行与单列表级 UNIQUE(a)，拒绝尚未支持的表级复合 UNIQUE(a, b)
+        conn.Execute("CREATE TABLE ok_chk (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0))");
+        conn.Execute("INSERT INTO ok_chk (v) VALUES (1)");
         AssertThrows(() => {
-            conn.Execute("CREATE TABLE bad_chk (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0))");
-        }, "CHECK", "CHECK constraint must be rejected");
+            conn.Execute("INSERT INTO ok_chk (v) VALUES (0)");
+        }, "CHECK", "CHECK constraint must reject violating row");
 
         AssertThrows(() => {
             conn.Execute("CREATE TABLE bad_u2 (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, UNIQUE (a, b))");

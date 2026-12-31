@@ -1,0 +1,415 @@
+using System;
+using System.Collections.Generic;
+using Zan.Data;
+
+namespace Zan.Cube;
+
+internal class CubePartialIndexMeta {
+    public string name;
+    public string tableName;
+    public List<string> cols;
+    public bool isUnique;
+    public string whereSql;
+    public CubeSqlPred? wherePred;
+
+    public CubePartialIndexMeta(string name, string tableName, List<string> cols, bool isUnique, string whereSql, CubeSqlPred? wherePred) {
+        this.name = name != null ? name : "";
+        this.tableName = tableName != null ? tableName : "";
+        this.cols = cols;
+        this.isUnique = isUnique;
+        this.whereSql = whereSql != null ? whereSql : "";
+        this.wherePred = wherePred;
+    }
+}
+
+// CubeSqlConnection 约束与部分索引子系统：
+// 1. SQL CHECK (expr) 约束（列级 / 表级 / 命名 CONSTRAINT / ALTER TABLE ADD COLUMN）
+//    遵循 SQL 三值逻辑（TRUE=1 与 UNKNOWN=-1 均放行，仅 FALSE=0 抛出 Code=19 CHECK constraint failed）
+// 2. SQL 部分索引 CREATE [UNIQUE] INDEX ... ON tbl (cols...) WHERE pred 与 DROP INDEX [IF EXISTS]
+//    仅对满足 WHERE 谓词（EvalPred == true）的行执行部分唯一约束，且与无条件全表索引隔离防止漏行
+public partial class CubeSqlConnection {
+    private static DbParams emptyCheckParams = new DbParams();
+
+    private void ValidatePredColumnsLocked(CubeSqlPred? pred, RecordSchema schema, string tableName) {
+        if (pred == null) { return; }
+        int k = pred.kind;
+        if (k == CubeSqlPred.PRED_AND || k == CubeSqlPred.PRED_OR) {
+            this.ValidatePredColumnsLocked(pred.left, schema, tableName);
+            this.ValidatePredColumnsLocked(pred.right, schema, tableName);
+            return;
+        }
+        if (k == CubeSqlPred.PRED_NOT) {
+            this.ValidatePredColumnsLocked(pred.left, schema, tableName);
+            return;
+        }
+        if (pred.col.Length > 0 && schema.FindColumn(pred.col) == null && !CubeSqlConnection.IsRowIdCol(pred.col)) {
+            this.lastError = "no such column: " + pred.col;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        if (pred.rhsCol.Length > 0 && schema.FindColumn(pred.rhsCol) == null && !CubeSqlConnection.IsRowIdCol(pred.rhsCol)) {
+            this.lastError = "no such column: " + pred.rhsCol;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+    }
+
+    private List<CubeSqlPred> GetTableCheckPredsLocked(string tableName) {
+        List<CubeSqlPred> cached;
+        if (this.checkPredsCache.TryGetValue(tableName, out cached)) { return cached; }
+        List<CubeSqlPred> preds = new List<CubeSqlPred>();
+        string raw = this.db!.kv!.Get("__sql_checks:" + tableName);
+        if (raw != null && raw.Length > 0) {
+            List<string> parts = raw.Split("\x1e");
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string ex = parts[i].Trim();
+                if (ex.Length == 0) { continue; }
+                preds.Add(CubeSqlParser.ParsePredOnly(ex));
+            }
+        }
+        this.checkPredsCache[tableName] = preds;
+        return preds;
+    }
+
+    private void SaveTableCheckExprsLocked(string tableName, List<string> exprs) {
+        if (exprs.Count == 0) {
+            this.db!.kv!.Delete("__sql_checks:" + tableName);
+            this.checkPredsCache[tableName] = new List<CubeSqlPred>();
+            this.BumpSharedMetaVersionLocked();
+            return;
+        }
+        string enc = "";
+        List<CubeSqlPred> parsed = new List<CubeSqlPred>(exprs.Count);
+        for (int i = 0; i < exprs.Count; i = i + 1) {
+            string ex = exprs[i].Trim();
+            if (ex.Length == 0) { continue; }
+            parsed.Add(CubeSqlParser.ParsePredOnly(ex));
+            if (enc.Length > 0) { enc = enc + "\x1e"; }
+            enc = enc + ex;
+        }
+        this.db!.kv!.Put("__sql_checks:" + tableName, enc);
+        this.checkPredsCache[tableName] = parsed;
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private void AppendTableCheckExprsLocked(string tableName, List<string> newExprs) {
+        if (newExprs.Count == 0) { return; }
+        List<string> all = new List<string>();
+        string raw = this.db!.kv!.Get("__sql_checks:" + tableName);
+        if (raw != null && raw.Length > 0) {
+            List<string> existing = raw.Split("\x1e");
+            for (int i = 0; i < existing.Count; i = i + 1) {
+                string ex = existing[i].Trim();
+                if (ex.Length > 0) { all.Add(ex); }
+            }
+        }
+        for (int i = 0; i < newExprs.Count; i = i + 1) {
+            string ex = newExprs[i].Trim();
+            if (ex.Length > 0) { all.Add(ex); }
+        }
+        this.SaveTableCheckExprsLocked(tableName, all);
+    }
+
+    private void ValidateCheckConstraintsLocked(string tableName, RecordSchema schema, RecordRow row, int rowId) {
+        List<CubeSqlPred> preds = this.GetTableCheckPredsLocked(tableName);
+        if (preds.Count == 0) { return; }
+        DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+        for (int i = 0; i < preds.Count; i = i + 1) {
+            int tri = CubeSqlConnection.EvalPredTri(preds[i], row, rowId, schema, emptyPrms);
+            if (tri == 0) {
+                this.lastError = "CHECK constraint failed: " + tableName;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+    }
+
+    private List<CubePartialIndexMeta> GetTablePartialIndexesLocked(string tableName) {
+        List<CubePartialIndexMeta> cached;
+        if (this.partialIdxCache.TryGetValue(tableName, out cached)) { return cached; }
+        List<CubePartialIndexMeta> list = new List<CubePartialIndexMeta>();
+        string raw = this.db!.kv!.Get("__sql_pidx:" + tableName);
+        if (raw != null && raw.Length > 0) {
+            List<string> lines = raw.Split("\x1e");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string ln = lines[i];
+                if (ln.Length == 0) { continue; }
+                List<string> f = ln.Split("\x1f");
+                if (f.Count < 4) { continue; }
+                string iname = f[0];
+                bool uniq = f[1] == "1";
+                List<string> rawCols = f[2].Split(",");
+                List<string> cols = new List<string>(rawCols.Count);
+                for (int c = 0; c < rawCols.Count; c = c + 1) {
+                    string cn = rawCols[c].Trim();
+                    if (cn.Length > 0) { cols.Add(cn); }
+                }
+                string wsql = f[3].Trim();
+                CubeSqlPred? wpred = wsql.Length > 0 ? CubeSqlParser.ParsePredOnly(wsql) : null;
+                list.Add(new CubePartialIndexMeta(iname, tableName, cols, uniq, wsql, wpred));
+            }
+        }
+        this.partialIdxCache[tableName] = list;
+        return list;
+    }
+
+    private bool HasAnyPartialUniqueLocked(string tableName) {
+        List<CubePartialIndexMeta> list = this.GetTablePartialIndexesLocked(tableName);
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].isUnique) { return true; }
+        }
+        return false;
+    }
+
+    private void SaveTablePartialIndexesLocked(string tableName, List<CubePartialIndexMeta> items) {
+        this.partialIdxCache[tableName] = items;
+        if (items.Count == 0) {
+            this.db!.kv!.Delete("__sql_pidx:" + tableName);
+            this.BumpSharedMetaVersionLocked();
+            return;
+        }
+        string enc = "";
+        for (int i = 0; i < items.Count; i = i + 1) {
+            CubePartialIndexMeta it = items[i];
+            if (i > 0) { enc = enc + "\x1e"; }
+            string colJoin = "";
+            for (int c = 0; c < it.cols.Count; c = c + 1) {
+                if (c > 0) { colJoin = colJoin + ","; }
+                colJoin = colJoin + it.cols[c];
+            }
+            enc = enc + it.name + "\x1f" + (it.isUnique ? "1" : "0") + "\x1f" + colJoin + "\x1f" + it.whereSql;
+        }
+        this.db!.kv!.Put("__sql_pidx:" + tableName, enc);
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private static bool RowHasNullInCols(RecordRow row, RecordSchema schema, List<string> cols) {
+        for (int i = 0; i < cols.Count; i = i + 1) {
+            RecordColumn? c = schema.FindColumn(cols[i]);
+            if (c == null || row.IsNullCol(c.colIndex)) { return true; }
+        }
+        return false;
+    }
+
+    private void RegisterFullIndexLocked(string indexName, string tableName, string colSpec, bool isUnique) {
+        if (indexName == null || indexName.Length == 0 || this.db == null || this.db!.kv == null) { return; }
+        string low = CubeSqlParser.AsciiLower(indexName);
+        string kind = isUnique ? "full_uniq" : "full";
+        this.db!.kv!.Put("__sql_idx_reg:" + low, tableName + "\x1f" + kind + "\x1f" + colSpec);
+    }
+
+    private static void CleanupIndexRegistryForTableStatic(ZanDatabase d, string tableName) {
+        if (d.kv == null) { return; }
+        List<KvEntry> entries = new List<KvEntry>();
+        int n = d.kv!.ScanPrefix("__sql_idx_reg:", 0, entries);
+        if (n <= 0) { return; }
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            List<string> f = entries[i].val.Split("\x1f");
+            if (f.Count >= 1 && f[0] == tableName) {
+                d.kv!.Delete(entries[i].key);
+            }
+        }
+    }
+
+    private void ExecCreatePartialIndexLocked(CubeSqlPlan plan) {
+        if (this.inTxn) {
+            this.lastError = "cannot CREATE partial INDEX within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecCreatePartialIndexCoreLocked(plan, true);
+            }
+        } else {
+            this.ExecCreatePartialIndexCoreLocked(plan, false);
+        }
+    }
+
+    private void ExecCreatePartialIndexCoreLocked(CubeSqlPlan plan, bool holdingCommitLock) {
+        RecordTable rt = this.RequireTableInternalLocked(plan.tableName, holdingCommitLock);
+        RecordSchema schema = rt.Schema();
+        List<string> cols = new List<string>();
+        if (plan.indexCols != null && plan.indexCols!.Count >= 2) {
+            for (int i = 0; i < plan.indexCols!.Count; i = i + 1) {
+                RecordColumn? rc = schema.FindColumn(plan.indexCols![i]);
+                if (rc == null) {
+                    this.lastError = "no such column: " + plan.indexCols![i];
+                    throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+                }
+                cols.Add(rc.name);
+            }
+        } else {
+            RecordColumn? rc = schema.FindColumn(plan.indexCol);
+            if (rc == null) {
+                this.lastError = "no such column: " + plan.indexCol;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+            cols.Add(rc.name);
+        }
+
+        CubeSqlPred? wp = plan.indexWherePred;
+        if (wp == null && plan.indexWhereSql.Length > 0) {
+            wp = CubeSqlParser.ParsePredOnly(plan.indexWhereSql);
+        }
+        this.ValidatePredColumnsLocked(wp, schema, plan.tableName);
+
+        string idxLow = CubeSqlParser.AsciiLower(plan.indexName);
+        string existingReg = this.db!.kv!.Get("__sql_idx_reg:" + idxLow);
+        if (existingReg != null && existingReg.Length > 0) {
+            if (plan.ifNotExists) { return; }
+            this.lastError = "index already exists: " + plan.indexName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+
+        this.partialIdxCache.Remove(plan.tableName);
+        List<CubePartialIndexMeta> list = this.GetTablePartialIndexesLocked(plan.tableName);
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (CubeSqlParser.AsciiLower(list[i].name) == idxLow) {
+                if (plan.ifNotExists) { return; }
+                this.lastError = "index already exists: " + plan.indexName;
+                throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+            }
+        }
+
+        if (plan.isUniqueIndex) {
+            DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+            Dict<string, bool> seen = new Dict<string, bool>();
+            bool hasDup = false;
+            rt.ScanZeroAlloc((int id, RecordRow row) => {
+                if (!CubeSqlConnection.EvalPred(wp, row, id, schema, emptyPrms)) { return true; }
+                if (CubeSqlConnection.RowHasNullInCols(row, schema, cols)) { return true; }
+                string key = CubeSqlConnection.PkValueKey(row, schema, cols);
+                if (seen.ContainsKey(key)) { hasDup = true; return false; }
+                seen[key] = true;
+                return true;
+            });
+            if (hasDup) {
+                this.lastError = "UNIQUE constraint failed: " + plan.tableName + "." + plan.indexName;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+
+        CubePartialIndexMeta meta = new CubePartialIndexMeta(plan.indexName, plan.tableName, cols, plan.isUniqueIndex, plan.indexWhereSql, wp);
+        list.Add(meta);
+        this.SaveTablePartialIndexesLocked(plan.tableName, list);
+        this.db!.kv!.Put("__sql_idx_reg:" + idxLow, plan.tableName + "\x1fpartial\x1f" + plan.indexName);
+        this.db!.kv!.Checkpoint();
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private void ExecDropIndexLocked(CubeSqlPlan plan) {
+        if (this.inTxn) {
+            this.lastError = "cannot DROP INDEX within a transaction";
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        CubeSharedDbEntry? se = this.sharedEntry;
+        if (se != null) {
+            lock (se.sqlCommitLock) {
+                this.ExecDropIndexCoreLocked(plan, true);
+            }
+        } else {
+            this.ExecDropIndexCoreLocked(plan, false);
+        }
+    }
+
+    private void ExecDropIndexCoreLocked(CubeSqlPlan plan, bool holdingCommitLock) {
+        string idxLow = CubeSqlParser.AsciiLower(plan.indexName);
+        string reg = this.db!.kv!.Get("__sql_idx_reg:" + idxLow);
+        if (reg == null || reg.Length == 0) {
+            if (plan.ifExists) { return; }
+            this.lastError = "no such index: " + plan.indexName;
+            throw new DbException(this.lastError!, 1, DbProvider.SQLite);
+        }
+        List<string> f = reg.Split("\x1f");
+        if (f.Count >= 2) {
+            string tname = f[0];
+            string kind = f[1];
+            if (kind == "partial") {
+                this.partialIdxCache.Remove(tname);
+                List<CubePartialIndexMeta> list = this.GetTablePartialIndexesLocked(tname);
+                List<CubePartialIndexMeta> kept = new List<CubePartialIndexMeta>();
+                for (int i = 0; i < list.Count; i = i + 1) {
+                    if (CubeSqlParser.AsciiLower(list[i].name) != idxLow) {
+                        kept.Add(list[i]);
+                    }
+                }
+                this.SaveTablePartialIndexesLocked(tname, kept);
+            } else if (kind == "full_uniq" && f.Count >= 3 && this.TableExistsInternalLocked(tname, holdingCommitLock)) {
+                string colSpec = f[2];
+                List<CubeSqlColMeta> metas = this.LoadFreshCommittedColMetaLocked(tname);
+                CubeSqlColMeta? m = CubeSqlConnection.FindColMeta(metas, colSpec);
+                if (m != null) {
+                    m.isUnique = false;
+                    this.SaveTableColMetaLocked(tname, metas);
+                }
+            }
+        }
+        this.db!.kv!.Delete("__sql_idx_reg:" + idxLow);
+        this.db!.kv!.Checkpoint();
+        this.BumpSharedMetaVersionLocked();
+    }
+
+    private int FindExistingRowByPartialUniqueLocked(
+        RecordTable rt, string tableName, RecordSchema schema, RecordRow candidate,
+        CubePartialIndexMeta pidx, int excludeId, CubeDbTx? tx, Dict<int, bool>? excludeSet = null) {
+        if (!pidx.isUnique || pidx.cols.Count == 0) { return 0; }
+        if (CubeSqlConnection.RowHasNullInCols(candidate, schema, pidx.cols)) { return 0; }
+        DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+        int foundId = 0;
+        if (tx != null) {
+            tx.ScanCommittedSnapshot(tableName, (int id, RecordRow cur) => {
+                if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { return true; }
+                if (!CubeSqlConnection.EvalPred(pidx.wherePred, cur, id, schema, emptyPrms)) { return true; }
+                if (!CubeSqlConnection.RowHasNullInCols(cur, schema, pidx.cols)
+                    && CubeSqlConnection.RowMatchesPkCols(cur, candidate, schema, pidx.cols)) {
+                    foundId = id;
+                    return false;
+                }
+                return true;
+            });
+            return foundId;
+        }
+        rt.ScanZeroAlloc((int id, RecordRow row) => {
+            if (id == excludeId || (excludeSet != null && excludeSet.ContainsKey(id))) { return true; }
+            if (!CubeSqlConnection.EvalPred(pidx.wherePred, row, id, schema, emptyPrms)) { return true; }
+            if (!CubeSqlConnection.RowHasNullInCols(row, schema, pidx.cols)
+                && CubeSqlConnection.RowMatchesPkCols(row, candidate, schema, pidx.cols)) {
+                foundId = id;
+                return false;
+            }
+            return true;
+        });
+        return foundId;
+    }
+
+    private void ValidatePartialUniqueForRowLocked(
+        RecordTable rt, string tableName, RecordSchema schema, RecordRow row, int rowId,
+        int excludeId, CubeDbTx? tx, Dict<int, bool>? excludeSet = null) {
+        List<CubePartialIndexMeta> pidxs = this.GetTablePartialIndexesLocked(tableName);
+        if (pidxs.Count == 0) { return; }
+        DbParams emptyPrms = CubeSqlConnection.emptyCheckParams;
+        for (int i = 0; i < pidxs.Count; i = i + 1) {
+            CubePartialIndexMeta pidx = pidxs[i];
+            if (!pidx.isUnique) { continue; }
+            if (!CubeSqlConnection.EvalPred(pidx.wherePred, row, rowId, schema, emptyPrms)) { continue; }
+            if (CubeSqlConnection.RowHasNullInCols(row, schema, pidx.cols)) { continue; }
+            if (tx != null) {
+                List<RecordRow>? staged = tx.GetStagedInserts(tableName);
+                if (staged != null) {
+                    for (int si = 0; si < staged.Count; si = si + 1) {
+                        if (staged[si] == row) { continue; }
+                        if (!CubeSqlConnection.EvalPred(pidx.wherePred, staged[si], staged[si].id, schema, emptyPrms)) { continue; }
+                        if (!CubeSqlConnection.RowHasNullInCols(staged[si], schema, pidx.cols)
+                            && CubeSqlConnection.RowMatchesPkCols(staged[si], row, schema, pidx.cols)) {
+                            this.lastError = "UNIQUE constraint failed: " + tableName + "." + pidx.name;
+                            throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+                        }
+                    }
+                }
+            }
+            int hit = this.FindExistingRowByPartialUniqueLocked(rt, tableName, schema, row, pidx, excludeId, tx, excludeSet);
+            if (hit > 0) {
+                this.lastError = "UNIQUE constraint failed: " + tableName + "." + pidx.name;
+                throw new DbException(this.lastError!, 19, DbProvider.SQLite);
+            }
+        }
+    }
+}

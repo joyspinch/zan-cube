@@ -134,6 +134,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
     private Dict<string, List<CubeSqlColMeta>> colMetaCache;
     private Dict<string, bool> hasNullsCache;
     private Dict<string, Dict<string, CubeColStats>> colStatsCache;
+    private Dict<string, List<CubeSqlPred>> checkPredsCache;
+    private Dict<string, List<CubePartialIndexMeta>> partialIdxCache;
     private CubeDbTx? activeTx;
     private bool activeTxHasOps;
     private List<string>? txnCreatedTables;
@@ -173,6 +175,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.colMetaCache = new Dict<string, List<CubeSqlColMeta>>();
         this.hasNullsCache = new Dict<string, bool>();
         this.colStatsCache = new Dict<string, Dict<string, CubeColStats>>();
+        this.checkPredsCache = new Dict<string, List<CubeSqlPred>>();
+        this.partialIdxCache = new Dict<string, List<CubePartialIndexMeta>>();
         this.activeTx = null;
         this.activeTxHasOps = false;
         this.txnCreatedTables = null;
@@ -307,6 +311,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             d.kv!.Delete("__sql_meta:" + tname);
             d.kv!.Delete("__sql_has_nulls:" + tname);
             d.kv!.Delete("__sql_stat1:" + tname);
+            d.kv!.Delete("__sql_checks:" + tname);
+            d.kv!.Delete("__sql_pidx:" + tname);
+            CubeSqlConnection.CleanupIndexRegistryForTableStatic(d, tname);
             d.kv!.Delete(k);
             d.DropRecordTable(tname);
         }
@@ -567,6 +574,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.colMetaCache.Clear();
             this.hasNullsCache.Clear();
             this.colStatsCache.Clear();
+            this.checkPredsCache.Clear();
+            this.partialIdxCache.Clear();
             Dict<string, string>? tvm = this.tempViews;
             if (tvm != null) { tvm.Clear(); this.tempViews = null; }
             keyToRelease = this.dbKey;
@@ -666,6 +675,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.colMetaCache.Clear();
         this.hasNullsCache.Clear();
         this.colStatsCache.Clear();
+        this.checkPredsCache.Clear();
+        this.partialIdxCache.Clear();
         this.seenMetaVersion = ver;
     }
 
@@ -723,6 +734,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             this.db!.kv!.Delete("__sql_meta:" + name);
             this.db!.kv!.Delete("__sql_has_nulls:" + name);
             this.db!.kv!.Delete("__sql_stat1:" + name);
+            this.db!.kv!.Delete("__sql_checks:" + name);
+            this.db!.kv!.Delete("__sql_pidx:" + name);
+            CubeSqlConnection.CleanupIndexRegistryForTableStatic(this.db!, name);
             this.db!.kv!.Delete("__sql_uncommitted_tbl:" + name);
             this.db!.DropRecordTable(name);
         }
@@ -770,7 +784,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
                 if (rt.IsUniqueIndex(cn)) { hasCompUnique = true; break; }
             }
         }
-        if (pkCols.Count == 0 && !hasAnyUnique && !hasCompUnique) { return; }
+        this.partialIdxCache.Remove(tableName);
+        bool hasPartialUniq = this.HasAnyPartialUniqueLocked(tableName);
+        if (pkCols.Count == 0 && !hasAnyUnique && !hasCompUnique && !hasPartialUniq) { return; }
 
         for (int r = 0; r < candRows.Count; r = r + 1) {
             RecordRow row = candRows[r];
@@ -796,6 +812,9 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
             }
             if (hasCompUnique) {
                 this.ValidateCompositeUniqueForRowLocked(rt, tableName, schema, row, 0, null, excludeSet);
+            }
+            if (hasPartialUniq) {
+                this.ValidatePartialUniqueForRowLocked(rt, tableName, schema, row, 0, 0, null, excludeSet);
             }
         }
     }
@@ -945,9 +964,19 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         if (!this.inTxn) { return; }
         CubeSharedDbEntry? se = this.sharedEntry;
         // 常规 DML 事务（无 DDL、无纯 bulkRows 旁路）走领导者-跟随者成组提交：多线程合并单次 WriteAt + 单次 fsync
+        bool anyStagedPartialUniq = false;
+        if (this.activeTx != null && this.activeTx!.stages != null) {
+            foreach (string stn in this.activeTx!.stages) {
+                if (this.activeTx!.stages[stn].OpCount() > 0 && this.HasAnyPartialUniqueLocked(stn)) {
+                    anyStagedPartialUniq = true;
+                    break;
+                }
+            }
+        }
         bool canGroupCommit = se != null
             && this.activeTx != null
             && this.activeTxHasOps
+            && !anyStagedPartialUniq
             && (this.bulkRows == null || this.bulkRows!.Count == 0)
             && (this.txnCreatedTables == null || this.txnCreatedTables!.Count == 0)
             && (this.txnDroppedTables == null || this.txnDroppedTables!.Count == 0)
@@ -1151,6 +1180,8 @@ public partial class CubeSqlConnection : IDbConnection, IReaderExecutor, IPoolSe
         this.colMetaCache.Remove(name);
         this.hasNullsCache.Remove(name);
         this.colStatsCache.Remove(name);
+        this.checkPredsCache.Remove(name);
+        this.partialIdxCache.Remove(name);
     }
 
     private int GetEffectiveSharedDurModeLocked() {

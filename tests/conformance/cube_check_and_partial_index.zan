@@ -1,0 +1,262 @@
+using System;
+using System.IO;
+using Zan.Data;
+using Zan.Cube;
+
+namespace CubeCheckAndPartialIndexTest;
+
+public class Program {
+    private static int passed = 0;
+    private static int failed = 0;
+
+    private static void Assert(bool cond, string name) {
+        if (cond) {
+            Program.passed = Program.passed + 1;
+        } else {
+            Program.failed = Program.failed + 1;
+            Console.WriteLine("[FAIL] " + name);
+        }
+    }
+
+    private static int ExpectDbError(CubeSqlConnection conn, string sql) {
+        try {
+            conn.Execute(sql);
+            return 0;
+        } catch (DbException ex) {
+            return ex.Code > 0 ? ex.Code : 1;
+        }
+    }
+
+    private static void TestCheckConstraintsBasic(string dir) {
+        string path = dir + "/chk_basic";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            // Invalid column in CHECK must fail at CREATE TABLE time
+            int badCol = Program.ExpectDbError(conn, "CREATE TABLE bad_chk (id INTEGER PRIMARY KEY, a INT CHECK (no_such_col > 0))");
+            Program.Assert(badCol > 0, "chk_create_invalid_col_rejected");
+
+            // Column-level, table-level, named CONSTRAINT CHECK, IN, BETWEEN, column-to-column
+            conn.Execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INT CHECK (age >= 0), status TEXT CONSTRAINT chk_status CHECK (status IN ('draft', 'active', 'archived')), rating INT CHECK (rating BETWEEN 1 AND 5), min_val INT, max_val INT, CONSTRAINT chk_range CHECK (min_val <= max_val))");
+
+            // Valid row
+            conn.Execute("INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (1, 'p1', 10, 'active', 4, 10, 20)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products") == "1", "chk_valid_insert");
+
+            // SQL 3-valued logic: NULL makes predicate UNKNOWN (-1), which MUST pass CHECK
+            conn.Execute("INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (2, 'p2', NULL, NULL, NULL, NULL, 5)");
+            conn.Execute("INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (3, 'p3', 0, 'draft', 1, 10, NULL)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products") == "3", "chk_null_unknown_passes");
+
+            // Violating column-level CHECK -> Code=19
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (4, 'p4', -1, 'active', 3, 1, 2)") == 19, "chk_col_age_fail_19");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (4, 'p4', 1, 'deleted', 3, 1, 2)") == 19, "chk_in_fail_19");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (4, 'p4', 1, 'active', 6, 1, 2)") == 19, "chk_between_fail_19");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (4, 'p4', 1, 'active', 3, 30, 10)") == 19, "chk_table_range_fail_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products") == "3", "chk_failed_inserts_no_rows");
+
+            // Multi-row INSERT failing CHECK on row 2 must roll back row 1 atomically
+            int multiErr = Program.ExpectDbError(conn, "INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (10, 'ok1', 5, 'active', 5, 1, 10), (11, 'bad2', 5, 'active', 5, 20, 10)");
+            Program.Assert(multiErr == 19, "chk_multirow_fail_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products WHERE id = 10") == "0", "chk_multirow_atomic_rollback");
+
+            // Fast PK UPDATE violating CHECK -> Code=19 & unchanged
+            int updPkErr = Program.ExpectDbError(conn, "UPDATE products SET age = -5 WHERE id = 1");
+            Program.Assert(updPkErr == 19, "chk_upd_pk_fail_19");
+            Program.Assert(conn.ExecuteScalar("SELECT age FROM products WHERE id = 1") == "10", "chk_upd_pk_unchanged");
+
+            // General batch UPDATE violating CHECK on second row -> atomic rollback
+            int updBatchErr = Program.ExpectDbError(conn, "UPDATE products SET min_val = 15 WHERE id IN (1, 2)");
+            Program.Assert(updBatchErr == 19, "chk_upd_batch_fail_19");
+            Program.Assert(conn.ExecuteScalar("SELECT min_val FROM products WHERE id = 1") == "10", "chk_upd_batch_atomic_rollback");
+
+            // INSERT ... ON CONFLICT DO UPDATE violating CHECK -> Code=19 & atomic rollback
+            int upsertErr = Program.ExpectDbError(conn, "INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (20, 'ok20', 2, 'active', 3, 1, 2), (1, 'p1', 10, 'active', 9, 10, 20) ON CONFLICT (id) DO UPDATE SET rating = excluded.rating");
+            Program.Assert(upsertErr == 19, "chk_upsert_fail_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM products WHERE id = 20") == "0", "chk_upsert_atomic_no_partial");
+            Program.Assert(conn.ExecuteScalar("SELECT rating FROM products WHERE id = 1") == "4", "chk_upsert_orig_intact");
+
+            // SAVEPOINT + ROLLBACK TO
+            conn.Execute("BEGIN");
+            conn.Execute("UPDATE products SET age = 12 WHERE id = 1");
+            conn.Execute("SAVEPOINT sp_chk");
+            conn.Execute("UPDATE products SET age = 99 WHERE id = 1");
+            Program.Assert(Program.ExpectDbError(conn, "UPDATE products SET age = -2 WHERE id = 1") == 19, "chk_in_sp_fail_19");
+            Program.Assert(conn.ExecuteScalar("SELECT age FROM products WHERE id = 1") == "99", "chk_in_sp_kept");
+            conn.Execute("ROLLBACK TO sp_chk");
+            Program.Assert(conn.ExecuteScalar("SELECT age FROM products WHERE id = 1") == "12", "chk_after_rb_sp");
+            conn.Execute("COMMIT");
+        } finally {
+            conn.Close();
+        }
+
+        // Cold reopen preserves CHECK enforcement & integrity
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(path);
+        try {
+            Program.Assert(conn2.ExecuteScalar("SELECT age FROM products WHERE id = 1") == "12", "chk_reopen_val");
+            Program.Assert(Program.ExpectDbError(conn2, "INSERT INTO products (id, name, age, status, rating, min_val, max_val) VALUES (99, 'bad', -3, 'active', 3, 1, 2)") == 19, "chk_reopen_enforced");
+            Program.Assert(conn2.ExecuteScalar("PRAGMA integrity_check") == "ok", "chk_reopen_integrity_ok");
+        } finally {
+            conn2.Close();
+        }
+    }
+
+    private static void TestAlterTableAddColumnCheck(string dir) {
+        string path = dir + "/chk_alter";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT)");
+            conn.Execute("INSERT INTO accounts (id, name) VALUES (1, 'Alice'), (2, 'Bob')");
+
+            // Adding column whose DEFAULT violates CHECK must fail atomically (column not added)
+            int badAlter = Program.ExpectDbError(conn, "ALTER TABLE accounts ADD COLUMN balance INT DEFAULT -10 CHECK (balance >= 0)");
+            Program.Assert(badAlter == 19, "alter_chk_bad_default_throws_19");
+            int insMissing = Program.ExpectDbError(conn, "INSERT INTO accounts (id, name, balance) VALUES (99, 'X', 1)");
+            Program.Assert(insMissing > 0, "alter_chk_bad_default_not_added");
+
+            // Adding column with valid DEFAULT succeeds and enforces CHECK on future writes
+            conn.Execute("ALTER TABLE accounts ADD COLUMN balance INT DEFAULT 100 CHECK (balance >= 0)");
+            Program.Assert(conn.ExecuteScalar("SELECT balance FROM accounts WHERE id = 1") == "100", "alter_chk_valid_default_applied");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO accounts (id, name, balance) VALUES (3, 'Cara', -1)") == 19, "alter_chk_enforced_insert");
+            Program.Assert(Program.ExpectDbError(conn, "UPDATE accounts SET balance = -5 WHERE id = 2") == 19, "alter_chk_enforced_update");
+            conn.Execute("INSERT INTO accounts (id, name, balance) VALUES (3, 'Cara', 50)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM accounts") == "3", "alter_chk_valid_insert_ok");
+        } finally {
+            conn.Close();
+        }
+
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(path);
+        try {
+            Program.Assert(Program.ExpectDbError(conn2, "INSERT INTO accounts (id, name, balance) VALUES (4, 'Dan', -1)") == 19, "alter_chk_reopen_enforced");
+            Program.Assert(conn2.ExecuteScalar("PRAGMA integrity_check") == "ok", "alter_chk_reopen_integrity_ok");
+        } finally {
+            conn2.Close();
+        }
+    }
+
+    private static void TestPartialUniqueIndexes(string dir) {
+        string path = dir + "/pidx_basic";
+        CubeSqlConnection conn = CubeSqlConnection.Open(path);
+        try {
+            conn.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, deleted INT)");
+            conn.Execute("CREATE UNIQUE INDEX idx_users_active_email ON users (email) WHERE deleted = 0");
+
+            // Active unique email inserted
+            conn.Execute("INSERT INTO users (id, email, deleted) VALUES (1, 'a@x.com', 0)");
+
+            // Duplicates allowed when predicate is FALSE (deleted = 1) or UNKNOWN (deleted IS NULL)
+            conn.Execute("INSERT INTO users (id, email, deleted) VALUES (2, 'a@x.com', 1)");
+            conn.Execute("INSERT INTO users (id, email, deleted) VALUES (3, 'a@x.com', 1)");
+            conn.Execute("INSERT INTO users (id, email, deleted) VALUES (4, 'a@x.com', NULL)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM users WHERE email = 'a@x.com'") == "4", "pidx_nonmatching_dups_allowed");
+
+            // Duplicate active row (deleted = 0) rejected with Code=19
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO users (id, email, deleted) VALUES (5, 'a@x.com', 0)") == 19, "pidx_active_dup_rejected_19");
+
+            // SQL NULL in indexed column allows multiple active rows (NULL != NULL)
+            conn.Execute("INSERT INTO users (id, email, deleted) VALUES (6, NULL, 0)");
+            conn.Execute("INSERT INTO users (id, email, deleted) VALUES (7, NULL, 0)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM users WHERE email IS NULL") == "2", "pidx_null_key_dups_allowed");
+
+            // Multi-row INSERT with intra-batch active duplicate rolls back atomically
+            int batchErr = Program.ExpectDbError(conn, "INSERT INTO users (id, email, deleted) VALUES (10, 'b@x.com', 0), (11, 'b@x.com', 0)");
+            Program.Assert(batchErr == 19, "pidx_multirow_dup_19");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM users WHERE email = 'b@x.com'") == "0", "pidx_multirow_atomic_rollback");
+
+            // UPDATE flipping a deleted row to active when another active row has same email -> Code=19
+            Program.Assert(Program.ExpectDbError(conn, "UPDATE users SET deleted = 0 WHERE id = 2") == 19, "pidx_update_flip_active_19");
+            Program.Assert(conn.ExecuteScalar("SELECT deleted FROM users WHERE id = 2") == "1", "pidx_update_flip_unchanged");
+
+            // Soft-deleting row 1 then restoring row 2 succeeds
+            conn.Execute("UPDATE users SET deleted = 1 WHERE id = 1");
+            conn.Execute("UPDATE users SET deleted = 0 WHERE id = 2");
+            Program.Assert(conn.ExecuteScalar("SELECT id FROM users WHERE email = 'a@x.com' AND deleted = 0") == "2", "pidx_soft_delete_and_restore");
+
+            // Non-matching SELECT returns all rows (partial index must NOT hide non-matching rows)
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM users") == "6", "pidx_select_all_rows_intact");
+
+            // ON CONFLICT DO NOTHING & ON CONFLICT (email) DO UPDATE with partial unique index
+            int ign = conn.Execute("INSERT INTO users (id, email, deleted) VALUES (20, 'a@x.com', 0), (21, 'c@x.com', 0) ON CONFLICT DO NOTHING");
+            Program.Assert(ign == 1, "pidx_on_conflict_do_nothing_count");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM users WHERE id = 21") == "1", "pidx_on_conflict_do_nothing_inserted");
+
+            int upd = conn.Execute("INSERT INTO users (id, email, deleted) VALUES (22, 'c@x.com', 0) ON CONFLICT (email) DO UPDATE SET deleted = 1");
+            Program.Assert(upd == 1, "pidx_on_conflict_do_update_count");
+            Program.Assert(conn.ExecuteScalar("SELECT deleted FROM users WHERE id = 21") == "1", "pidx_on_conflict_do_update_applied");
+
+            // Composite partial unique index + CREATE UNIQUE INDEX ... WHERE failing on existing duplicates
+            conn.Execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant INT, sku TEXT, active INT)");
+            conn.Execute("INSERT INTO orders (id, tenant, sku, active) VALUES (1, 10, 'S1', 1), (2, 10, 'S1', 0), (3, 10, 'S1', 1)");
+            int createConflict = Program.ExpectDbError(conn, "CREATE UNIQUE INDEX idx_orders_active ON orders (tenant, sku) WHERE active = 1");
+            Program.Assert(createConflict == 19, "pidx_create_on_existing_dups_19");
+
+            conn.Execute("UPDATE orders SET active = 0 WHERE id = 3");
+            conn.Execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_active ON orders (tenant, sku) WHERE active = 1");
+            // IF NOT EXISTS is idempotent
+            conn.Execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_active ON orders (tenant, sku) WHERE active = 1");
+            Program.Assert(Program.ExpectDbError(conn, "INSERT INTO orders (id, tenant, sku, active) VALUES (4, 10, 'S1', 1)") == 19, "pidx_comp_active_dup_19");
+            conn.Execute("INSERT INTO orders (id, tenant, sku, active) VALUES (4, 10, 'S1', 0)");
+            Program.Assert(conn.ExecuteScalar("SELECT COUNT(*) FROM orders") == "4", "pidx_comp_inactive_dup_ok");
+        } finally {
+            conn.Close();
+        }
+
+        // Cold reopen preserves partial index enforcement, then DROP INDEX removes it
+        CubeSqlConnection conn2 = CubeSqlConnection.Open(path);
+        try {
+            Program.Assert(Program.ExpectDbError(conn2, "INSERT INTO orders (id, tenant, sku, active) VALUES (5, 10, 'S1', 1)") == 19, "pidx_reopen_enforced");
+
+            conn2.Execute("DROP INDEX idx_orders_active");
+            // Dropping again without IF EXISTS fails; with IF EXISTS succeeds
+            Program.Assert(Program.ExpectDbError(conn2, "DROP INDEX idx_orders_active") > 0, "drop_index_missing_fails");
+            conn2.Execute("DROP INDEX IF EXISTS idx_orders_active");
+
+            // After DROP INDEX, duplicate active row is now allowed
+            conn2.Execute("INSERT INTO orders (id, tenant, sku, active) VALUES (5, 10, 'S1', 1)");
+            Program.Assert(conn2.ExecuteScalar("SELECT COUNT(*) FROM orders WHERE tenant = 10 AND sku = 'S1' AND active = 1") == "2", "pidx_after_drop_dup_allowed");
+            Program.Assert(conn2.ExecuteScalar("PRAGMA integrity_check") == "ok", "pidx_reopen_integrity_ok");
+        } finally {
+            conn2.Close();
+        }
+    }
+
+    private static void TestPartialUniqueConcurrent(string dir) {
+        string path = dir + "/pidx_conc";
+        CubeSqlConnection c1 = CubeSqlConnection.Open(path);
+        CubeSqlConnection c2 = CubeSqlConnection.Open(path);
+        try {
+            c1.Execute("CREATE TABLE leases (id INTEGER PRIMARY KEY, res TEXT, active INT)");
+            c1.Execute("CREATE UNIQUE INDEX idx_leases_active ON leases (res) WHERE active = 1");
+
+            c1.Execute("BEGIN");
+            c2.Execute("BEGIN");
+            c1.Execute("INSERT INTO leases (id, res, active) VALUES (1, 'lock-A', 1)");
+            c2.Execute("INSERT INTO leases (id, res, active) VALUES (2, 'lock-A', 1)");
+            c1.Execute("COMMIT");
+
+            int c2Err = Program.ExpectDbError(c2, "COMMIT");
+            Program.Assert(c2Err == 19, "pidx_concurrent_commit_conflict_19");
+            try { c2.Execute("ROLLBACK"); } catch (DbException ex) { }
+
+            Program.Assert(c1.ExecuteScalar("SELECT COUNT(*) FROM leases WHERE res = 'lock-A' AND active = 1") == "1", "pidx_concurrent_only_one_committed");
+        } finally {
+            c1.Close();
+            c2.Close();
+        }
+    }
+
+    public static int Main(string[] args) {
+        string dir = "/tmp/cube_r16_check_pidx";
+        if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        Directory.CreateDirectory(dir);
+        try {
+            Program.TestCheckConstraintsBasic(dir);
+            Program.TestAlterTableAddColumnCheck(dir);
+            Program.TestPartialUniqueIndexes(dir);
+            Program.TestPartialUniqueConcurrent(dir);
+        } finally {
+            if (Directory.Exists(dir)) { Directory.DeleteRecursive(dir); }
+        }
+        Console.WriteLine("cube_check_and_partial_index: passed=" + Convert.ToString(Program.passed) + " failed=" + Convert.ToString(Program.failed));
+        return Program.failed == 0 ? 0 : 1;
+    }
+}
