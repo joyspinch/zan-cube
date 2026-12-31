@@ -16,7 +16,7 @@ public class TenantSearchHighlighter {
             else if (c == 62) { sb.Append("&gt;"); }
             else if (c == 34) { sb.Append("&quot;"); }
             else if (c == 39) { sb.Append("&#39;"); }
-            else { sb.Append(s.Substring(i, 1)); }
+            else { sb.Append(new StringView((nint)s + (nint)i, 1)); }
         }
         return sb.ToString();
     }

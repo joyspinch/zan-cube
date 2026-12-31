@@ -553,7 +553,7 @@ internal static class CubeSqlDateTime {
         int n = fmt.Length;
         for (int i = 0; i < n; i = i + 1) {
             if (fmt[i] != '%' || i + 1 >= n) {
-                sb.Append(fmt.Substring(i, 1));
+                sb.Append(new StringView((nint)fmt + (nint)i, 1));
                 continue;
             }
             i = i + 1;
@@ -609,7 +609,7 @@ internal static class CubeSqlDateTime {
                 sb.Append(CubeSqlAdvanced.FormatNumber(jd));
             } else {
                 sb.Append("%");
-                sb.Append(fmt.Substring(i, 1));
+                sb.Append(new StringView((nint)fmt + (nint)i, 1));
             }
         }
         return sb.ToString();

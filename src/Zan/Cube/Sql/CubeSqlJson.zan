@@ -405,14 +405,14 @@ internal class CubeJsonParser {
             if (c < 32) { this.failed = true; return ""; } // RFC 8259 forbids unescaped control chars
             if (c == 34) { // "
                 if (this.pos > segStart) {
-                    sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                    sb.Append(new StringView((nint)this.src + (nint)segStart, this.pos - segStart));
                 }
                 this.pos = this.pos + 1;
                 return sb.ToString();
             }
             if (c == 92) { // backslash
                 if (this.pos > segStart) {
-                    sb.Append(this.src.Substring(segStart, this.pos - segStart));
+                    sb.Append(new StringView((nint)this.src + (nint)segStart, this.pos - segStart));
                 }
                 this.pos = this.pos + 1;
                 if (this.pos >= this.len) { this.failed = true; return ""; }
@@ -518,10 +518,10 @@ internal static class CubeSqlJson {
             else if (c < 32) {
                 string hex = "0123456789abcdef";
                 sb.Append("\\u00");
-                sb.Append(hex.Substring((c >> 4) & 15, 1));
-                sb.Append(hex.Substring(c & 15, 1));
+                sb.Append(new StringView((nint)hex + (nint)((c >> 4) & 15), 1));
+                sb.Append(new StringView((nint)hex + (nint)(c & 15), 1));
             } else {
-                sb.Append(s.Substring(i, 1));
+                sb.Append(new StringView((nint)s + (nint)i, 1));
             }
         }
         sb.Append("\"");
@@ -655,12 +655,12 @@ internal static class CubeSqlJson {
                     while (i < n) {
                         int qc = p[i] & 255;
                         if (qc == 92 && i + 1 < n) {
-                            kb.Append(p.Substring(i + 1, 1));
+                            kb.Append(new StringView((nint)p + (nint)(i + 1), 1));
                             i = i + 2;
                             continue;
                         }
                         if (qc == 34) { i = i + 1; closed = true; break; }
-                        kb.Append(p.Substring(i, 1));
+                        kb.Append(new StringView((nint)p + (nint)i, 1));
                         i = i + 1;
                     }
                     if (!closed) { throw new DbException("JSON path error: unclosed quote", 1, DbProvider.SQLite); }

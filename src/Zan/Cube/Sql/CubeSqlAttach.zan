@@ -493,12 +493,12 @@ public partial class CubeSqlConnection {
             int startPos = toks[sIdx].start;
             int afterDot = toks[sIdx + 1].end;
             if (startPos > cur) {
-                sb.Append(sql.Substring(cur, startPos - cur));
+                sb.Append(new StringView((nint)sql + (nint)cur, startPos - cur));
             }
             cur = afterDot;
         }
         if (cur < sql.Length) {
-            sb.Append(sql.Substring(cur));
+            sb.Append(new StringView((nint)sql + (nint)cur, sql.Length - cur));
         }
         return sb.ToString();
     }

@@ -250,7 +250,7 @@ public class CubeSqlParser {
                     this.pos = this.pos + 1;
                     break;
                 }
-                sb.Append(this.src.Substring(this.pos, 1));
+                sb.Append(new StringView((nint)this.src + (nint)this.pos, 1));
                 this.pos = this.pos + 1;
             }
             this.curKind = CubeSqlParser.TOK_STR;

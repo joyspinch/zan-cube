@@ -238,7 +238,7 @@ internal static class CubeFts5Engine {
                         if (i + 1 < n && q[i + 1] == '"') { sb.Append("\""); i = i + 2; }
                         else { i = i + 1; break; }
                     } else {
-                        sb.Append(q.Substring(i, 1));
+                        sb.Append(new StringView((nint)q + (nint)i, 1));
                         i = i + 1;
                     }
                 }
@@ -621,15 +621,15 @@ internal static class CubeFts5Engine {
             if (!termSet.ContainsKey(sp.term)) { continue; }
             if (sp.byteStart < cursor) { continue; }
             if (sp.byteStart > cursor) {
-                sb.Append(text.Substring(cursor, sp.byteStart - cursor));
+                sb.Append(new StringView((nint)text + (nint)cursor, sp.byteStart - cursor));
             }
             sb.Append(openTag);
-            sb.Append(text.Substring(sp.byteStart, sp.byteLen));
+            sb.Append(new StringView((nint)text + (nint)sp.byteStart, sp.byteLen));
             sb.Append(closeTag);
             cursor = sp.byteStart + sp.byteLen;
         }
         if (cursor < text.Length) {
-            sb.Append(text.Substring(cursor));
+            sb.Append(new StringView((nint)text + (nint)cursor, text.Length - cursor));
         }
         return sb.ToString();
     }
@@ -678,15 +678,15 @@ internal static class CubeFts5Engine {
             CubeFts5TokenSpan sp = spans[i];
             if (!termSet.ContainsKey(sp.term)) { continue; }
             if (sp.byteStart > cursor) {
-                sb.Append(text.Substring(cursor, sp.byteStart - cursor));
+                sb.Append(new StringView((nint)text + (nint)cursor, sp.byteStart - cursor));
             }
             sb.Append(openTag);
-            sb.Append(text.Substring(sp.byteStart, sp.byteLen));
+            sb.Append(new StringView((nint)text + (nint)sp.byteStart, sp.byteLen));
             sb.Append(closeTag);
             cursor = sp.byteStart + sp.byteLen;
         }
         if (cursor < winByteEnd) {
-            sb.Append(text.Substring(cursor, winByteEnd - cursor));
+            sb.Append(new StringView((nint)text + (nint)cursor, winByteEnd - cursor));
         }
         if (endTok < spans.Count - 1) { sb.Append(ellipsis); }
         return sb.ToString();
