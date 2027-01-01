@@ -1620,7 +1620,8 @@ public partial class CubeSqlConnection {
                 CubeSqlPlan pm = this.GetOrParsePlanLocked("SELECT * FROM " + tblName, "SELECT * FROM " + tblName);
                 return CubeSqlMemTable.FromDbResult(this.QueryPlanLocked(pm, new DbParams()));
             }
-            return CubeSqlMemTable.FromDbResult(targetConn!.Query("SELECT * FROM " + tblName));
+            CubeSqlPlan pt = targetConn!.GetOrParsePlanLocked("SELECT * FROM " + tblName, "SELECT * FROM " + tblName);
+            return CubeSqlMemTable.FromDbResult(targetConn!.QueryPlanLocked(pt, new DbParams()));
         }
 
         string name = CubeSqlAdvanced.UnquoteIdent(toks[0].text);
